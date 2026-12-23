@@ -22,7 +22,7 @@
 | ID | Title | Status | Owner Node | Tier | Schemas | Decisions | Contracts |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `CAP-001` | Standalone Pure-Stdlib SDID Configuration & CLI Dispatch | `implemented` | `config_core` | `core` | spec/schemas/sdid_config.schema.json | DEC-001 | - |
-| `CAP-002` | Twin-Loop SDID Validation, Design Development Primitives & Rule0Plugin Adapter | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-001 | - |
+| `CAP-002` | Twin-Loop SDID Validation, Design Development Primitives & Rule0Plugin Adapter | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-001, DEC-002 | - |
 | `CAP-003` | Append-Only Experiment Ledger, Environment Provenance & Split-Leakage Auditing | `implemented` | `ledger_engine` | `domain` | - | DEC-001 | - |
 
 ## Decisions & Reopen Triggers
@@ -30,11 +30,19 @@
 | ID | Title | Status | Capabilities | Evidence Refs | Reopen Triggers |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `DEC-001` | Standalone Twin-Loop SDID Architecture with Orthogonal Opt-In Design Development and Rule0Plugin Interoperability | `accepted` | CAP-001, CAP-002, CAP-003 | doc:standards/EVAL_AND_OUTPUT_AUDIT.md, doc:standards/EXPERIMENT_LEDGER.md, doc:standards/ML_HILL_CLIMBING.md, doc:standards/SDID.md | Empirical adoption shows structured flat goal constraints need multi-dimensional Pareto dominance or statistical confidence interval schemas; Cross-node operating_envelope budget rollups require non-additive aggregation operators beyond linear sum and min/max bounds |
+| `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `pending_decision` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0#224 | Human decision resolves rwalsh849/rule0#224 before tagging public `sdid v0.1.0`; Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
+
+### Decision Lineage & Operating Envelopes
+
+| Decision ID | Extends | Supersedes | Operating Envelope |
+| :--- | :--- | :--- | :--- |
+| `DEC-002` | DEC-001 | - | - |
 
 ## Pending Decisions & Open Questions
 
 | Decision ID | Kind | Item | Blocking For | Default In Code | Options | Tracking Issue |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `DEC-002` | `pending_decision` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `preprod` | Optional `development_track` in `{"engineering", "research"}` on `system_graph.json` nodes (defaults implicitly to `"engineering"` and omitted from compiled `spec_graph.json` when undeclared) | Option A (Recommended): Keep optional `development_track` (`engineering` \| `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes; Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` (`eval_ref`/`resolution_mode`) and `spec.probe_dirs`; Option C: Support a 3-value `development_track` (`engineering` \| `research` \| `hybrid`) for single nodes mixing strict embodiment code and active empirical research | rwalsh849/rule0#224 |
 
 ## Anti-Spec Registry
 
@@ -45,8 +53,11 @@
 | `DEC-001` | `accepted` | Never implement Design Development as a mutually exclusive workflow_mode that disables or relaxes spec_first, module_globs, import-boundary enforcement, or 3-Way Parity on shipped strict_src_dirs code |
 | `DEC-001` | `accepted` | Never introduce a hard runtime dependency on rule0 or third-party packages inside sdid |
 | `DEC-001` | `accepted` | Never use eval() or exec() to parse project_goals or objective expressions inside pure-stdlib sdid |
+| `DEC-002` | `pending_decision` | Never make `development_track` a required key on `system_graph.json` nodes or alter compiled `spec_graph.json` / `SPEC_INDEX.md` bytes for classic SDID repositories that omit it |
+| `DEC-002` | `pending_decision` | Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code |
 
 ## Historical PR / Issue Reconstruction Traceability
 
 | Source Type | Ref | Capabilities | Decisions |
 | :--- | :--- | :--- | :--- |
+| `issue` | `rwalsh849/rule0#224` | - | DEC-002 |
