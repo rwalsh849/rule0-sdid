@@ -418,7 +418,7 @@ def audit_spec_module_coverage_impl(
     ignore_globs = cfg.spec.module_coverage_ignore_globs
     probe_prefixes = tuple(
         str(p).replace("\\", "/").strip().lstrip("./").rstrip("/")
-        for p in cfg.spec.probe_dirs
+        for p in getattr(cfg.spec, "probe_dirs", ())
         if str(p).strip()
     )
     eff_check_ambiguous = (
@@ -878,7 +878,7 @@ def audit_unmapped_source_roots_impl(
         haz_top = str(cfg.spec.hazards_dir).replace("\\", "/").strip("/").split("/", 1)[0]
         if haz_top:
             skip_top_dirs.add(haz_top)
-    for pd in cfg.spec.probe_dirs:
+    for pd in getattr(cfg.spec, "probe_dirs", ()):
         p_top = str(pd or "").replace("\\", "/").strip("/").split("/", 1)[0]
         if p_top:
             skip_top_dirs.add(p_top)

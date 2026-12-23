@@ -504,7 +504,13 @@ def audit_spec_first_pr_backstop(
     source_exts = {str(ext).lower() for ext in (cfg.spec.source_extensions or DEFAULT_SPEC_SOURCE_EXTENSIONS)}
     ignore_globs = cfg.spec.module_coverage_ignore_globs or DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS
     skip_dirs = set(cfg.rule0.skip_dirs)
-    exempt_prefixes = (spec_rel, hazards_rel, pending_rel, *cfg.test_audit.test_dirs, *cfg.spec.probe_dirs)
+    exempt_prefixes = (
+        spec_rel,
+        hazards_rel,
+        pending_rel,
+        *cfg.test_audit.test_dirs,
+        *getattr(cfg.spec, "probe_dirs", ()),
+    )
 
     # Fast pre-filter (DEC-017): short-circuit only when cached mode is allowed AND neither governed code nor spec/tests/config changed
     quick_entries, quick_err = _collect_diff_entries_against_base(root, merge_base, cfg)
