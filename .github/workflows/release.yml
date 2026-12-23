@@ -1,0 +1,295 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (vX.Y.Z) to validate, build, and publish"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Release Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify PyPI-compatible pyproject.toml metadata (no PEP 508 direct URLs)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          import tomllib
+
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = data.get("project", {})
+          bad = []
+          direct_re = re.compile(r"@\s*(?:https?://|git\+|file://)", re.IGNORECASE)
+          for dep in project.get("dependencies", []) or []:
+              if direct_re.search(str(dep)):
+                  bad.append(f"project.dependencies: {dep!r}")
+          for group, deps in (project.get("optional-dependencies", {}) or {}).items():
+              for dep in deps or []:
+                  if direct_re.search(str(dep)):
+                      bad.append(f"project.optional-dependencies.{group}: {dep!r}")
+          if bad:
+              sys.stderr.write("ERROR: PyPI rejects PEP 508 direct URL dependencies:\n  - " + "\n  - ".join(bad) + "\n")
+              raise SystemExit(1)
+          print(f"OK: pyproject.toml metadata valid for PyPI ({project.get('name')}=={project.get('version')})")
+          PY
+
+      - name: Verify strict self-spec (SDID)
+        run: |
+          python3 -m sdid.spec --repo-root . \
+            --check --check-index-fresh \
+            --check-graph-imports --strict-undeclared-deps \
+            --check-module-coverage --disallow-ambiguous-ownership \
+            --fail-on-blocking-decisions preprod \
+            --fail-on-blocking-decisions release
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -q
+
+  release:
+    name: Build, Attest & Publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag version parity & extract CHANGELOG release notes
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ast
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          import tomllib
+
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+          if event_name == "workflow_dispatch":
+              raw_tag = os.environ.get("DISPATCH_TAG", "").strip()
+          else:
+              ref_type = os.environ.get("REF_TYPE", "").strip()
+              if ref_type != "tag":
+                  sys.stderr.write(f"ERROR: Expected tag push (got ref_type={ref_type!r}).\n")
+                  raise SystemExit(1)
+              raw_tag = os.environ.get("REF_NAME", "").strip()
+
+          m = re.match(r"^v(\d+\.\d+\.\d+)$", raw_tag)
+          if not m:
+              sys.stderr.write(f"ERROR: Release tag must match vX.Y.Z, got {raw_tag!r}.\n")
+              raise SystemExit(1)
+          tag_version = m.group(1)
+
+          pyproject_data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproject_data.get("project", {})
+          pyproject_name = str(project.get("name", "")).strip()
+          pyproject_ver = str(project.get("version", "")).strip()
+
+          init_tree = ast.parse(Path("sdid/__init__.py").read_text(encoding="utf-8"), filename="sdid/__init__.py")
+          init_ver = ""
+          for node in init_tree.body:
+              if (
+                  isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+                  and isinstance(node.value, ast.Constant)
+                  and isinstance(node.value.value, str)
+              ):
+                  init_ver = node.value.value.strip()
+                  break
+
+          mismatches = []
+          if pyproject_name != "rule0-sdid":
+              mismatches.append(f"pyproject.toml [project].name={pyproject_name!r} != 'rule0-sdid'")
+          for label, found in (
+              ("pyproject.toml [project].version", pyproject_ver),
+              ("sdid/__init__.py __version__", init_ver),
+          ):
+              if found != tag_version:
+                  mismatches.append(f"{label}={found!r} != tag {tag_version!r}")
+          if mismatches:
+              sys.stderr.write("ERROR: Tag version parity check failed:\n  - " + "\n  - ".join(mismatches) + "\n")
+              raise SystemExit(1)
+
+          changelog_lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          heading_re = re.compile(rf"^##\s+{re.escape(tag_version)}(?:\s|$)")
+          start_idx = None
+          for idx, line in enumerate(changelog_lines):
+              if heading_re.match(line.strip()):
+                  start_idx = idx
+                  break
+          if start_idx is None:
+              sys.stderr.write(f"ERROR: CHANGELOG.md is missing section '## {tag_version}'.\n")
+              raise SystemExit(1)
+
+          section_lines = [changelog_lines[start_idx]]
+          body_lines = []
+          for line in changelog_lines[start_idx + 1 :]:
+              if line.strip().startswith("## "):
+                  break
+              section_lines.append(line)
+              body_lines.append(line)
+
+          has_upgrade_notes = any(
+              re.match(r"^###\s+Upgrade\s+Notes\b", ln.strip(), re.IGNORECASE)
+              for ln in body_lines
+          )
+          if not has_upgrade_notes:
+              sys.stderr.write(
+                  f"ERROR: CHANGELOG.md section '## {tag_version}' is missing required '### Upgrade Notes'.\n"
+              )
+              raise SystemExit(1)
+
+          notes_text = "\n".join(section_lines).strip() + "\n"
+          runner_temp = Path(os.environ.get("RUNNER_TEMP") or ".").resolve()
+          notes_path = runner_temp / f"RELEASE_NOTES_{tag_version}.md"
+          notes_path.write_text(notes_text, encoding="utf-8")
+
+          gh_output = os.environ.get("GITHUB_OUTPUT")
+          if not gh_output:
+              sys.stderr.write("ERROR: GITHUB_OUTPUT environment variable is required.\n")
+              raise SystemExit(1)
+          with Path(gh_output).open("a", encoding="utf-8") as fh:
+              fh.write(f"release_tag={raw_tag}\n")
+              fh.write(f"version={tag_version}\n")
+              fh.write(f"notes_path={notes_path}\n")
+          PY
+
+      - name: Build sdist, wheel, and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --upgrade build twine
+          rm -rf dist build
+          python3 -m build --sdist --wheel --outdir dist
+          python3 -m twine check --strict dist/*.tar.gz dist/*.whl
+          (
+            cd dist
+            shopt -s nullglob
+            sdists=(*.tar.gz)
+            wheels=(*.whl)
+            if [ "${#sdists[@]}" -ne 1 ] || [ "${#wheels[@]}" -ne 1 ]; then
+              echo "ERROR: Expected exactly 1 sdist and 1 wheel in dist/, found sdists=${#sdists[@]} wheels=${#wheels[@]}" >&2
+              exit 1
+            fi
+            sha256sum "${sdists[@]}" "${wheels[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Smoke-test built wheel in isolated venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "ERROR: RUNNER_TEMP must be set for isolated wheel smoke verification." >&2
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/wheel-smoke-venv"
+          trap 'rm -rf "$RUNNER_TEMP/wheel-smoke-venv"' EXIT
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 wheel in dist/, found ${#wheels[@]}" >&2
+            exit 1
+          fi
+          python3 -m venv "$RUNNER_TEMP/wheel-smoke-venv"
+          "$RUNNER_TEMP/wheel-smoke-venv/bin/python" -m pip install --no-cache-dir --no-deps --no-index dist/*.whl
+          (
+            cd "$RUNNER_TEMP"
+            unset PYTHONPATH
+            "$RUNNER_TEMP/wheel-smoke-venv/bin/sdid" version
+            "$RUNNER_TEMP/wheel-smoke-venv/bin/sdid" spec --repo-root "$GITHUB_WORKSPACE" --check --check-index-fresh
+            "$RUNNER_TEMP/wheel-smoke-venv/bin/sdid" ledger --help >/dev/null
+            "$RUNNER_TEMP/wheel-smoke-venv/bin/sdid" split-audit --help >/dev/null
+            "$RUNNER_TEMP/wheel-smoke-venv/bin/python" -c '
+import importlib.metadata as md
+eps = list(md.entry_points(group="rule0.plugins"))
+assert any(ep.name == "sdid" and ep.value == "sdid.rule0_plugin:create_plugin" for ep in eps), eps
+print("OK: rule0.plugins entry point verified:", eps)
+'
+          )
+
+      - name: Upload attested Python distributions for downstream PyPI job
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: "rule0-sdid ${{ steps.meta.outputs.release_tag }}"
+          body_path: ${{ steps.meta.outputs.notes_path }}
+          files: dist/*
+          fail_on_unmatched_files: true
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: release
+    if: vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rule0-sdid
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download attested Python distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Publish package distributions to PyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@release/v1

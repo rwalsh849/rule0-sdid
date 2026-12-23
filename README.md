@@ -16,8 +16,11 @@ Pure Python (`>= 3.12`) standard-library toolkit (`dependencies = []`, `0s` star
 ## Quick Start
 
 ```bash
-# Install standalone (zero dependencies)
-pip install -e .
+# Install standalone from PyPI (distribution name: rule0-sdid; CLI & Python package: sdid)
+pip install rule0-sdid
+
+# Or install paired with rule0 (starting in rule0 v1.0.1)
+pip install "rule0[sdid]"
 
 # Validate specs and compile deterministic indexes
 sdid spec --repo-root . --check --check-index-fresh
@@ -33,6 +36,6 @@ sdid split-audit --help
 
 ## Pairing with `rule0`
 
-- **Pip / `uv` install:** Install both `rule0` and `sdid` in the same environment — `rule0` discovers `sdid` automatically via the `rule0.plugins` entry point.
+- **Pip / `uv` install:** Run `pip install "rule0[sdid]"` (or `pip install rule0 rule0-sdid`) — `rule0` discovers `sdid` automatically via the `rule0.plugins` entry point.
 - **Git submodules (zero install):** Mount `.rule0` and `.sdid` and add `"plugin_modules": [".sdid/sdid/rule0_plugin.py"]` under `"rule0"` in `.agents/rule0.json`.
 - **Config overlays:** `sdid` reads `.agents/sdid.json` first and falls back seamlessly to `.agents/rule0.json` (preferring `plugins.sdid` overrides, then top-level `spec`/`ledger` keys).

@@ -2,6 +2,18 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.1.1 (2026-12-23)
+
+PyPI packaging release (`rule0-sdid`) with automated release workflow, wheel smoke verification, and OIDC Trusted Publishing.
+
+### Changed
+- Renamed PyPI distribution metadata `[project].name` from `sdid` to `rule0-sdid` to avoid colliding with an existing unrelated `sdid` package on PyPI. Python imports (`import sdid`), CLI commands (`sdid spec`, `sdid ledger`, `sdid split-audit`), and the `rule0.plugins` entry point (`sdid = "sdid.rule0_plugin:create_plugin"`) remain 100% unchanged.
+- Added automated `.github/workflows/release.yml` covering strict self-spec & unit test gates, PEP 508 PyPI-metadata validation, sdist/wheel + `SHA256SUMS.txt` build, isolated wheel smoke test, provenance attestation, GitHub Release publishing, and PyPI OIDC Trusted Publishing.
+
+### Upgrade Notes
+- **PyPI consumers:** Install via `pip install rule0-sdid` or `pip install "rule0[sdid]"` (starting in `rule0 v1.0.1`). Do not run `pip install sdid` (that is an unrelated package on PyPI).
+- **Existing Git / submodule consumers:** No code, config, CLI, or import changes required (`sdid` module, `sdid` CLI, and `rule0.plugin_modules: [".sdid/sdid/rule0_plugin.py"]` are unchanged).
+
 ## 0.1.0 (2026-12-23)
 
 Initial standalone extraction of `sdid` from `rule0` with Twin-Loop Design Development primitives.
