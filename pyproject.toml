@@ -39,11 +39,11 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/rwalsh849/sdid"
-Repository = "https://github.com/rwalsh849/sdid"
-Documentation = "https://github.com/rwalsh849/sdid#readme"
-Issues = "https://github.com/rwalsh849/sdid/issues"
-Changelog = "https://github.com/rwalsh849/sdid/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/rwalsh849/rule0-sdid"
+Repository = "https://github.com/rwalsh849/rule0-sdid"
+Documentation = "https://github.com/rwalsh849/rule0-sdid#readme"
+Issues = "https://github.com/rwalsh849/rule0-sdid/issues"
+Changelog = "https://github.com/rwalsh849/rule0-sdid/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repo_name": "sdid",
-  "github_repo": "rwalsh849/sdid",
+  "github_repo": "rwalsh849/rule0-sdid",
   "rule0": {
     "scan_dirs": ["sdid"],
     "strict_src_dirs": ["sdid"]
