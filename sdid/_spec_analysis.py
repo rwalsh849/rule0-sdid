@@ -1,0 +1,1183 @@
+"""Glob matching, AST import/coverage audits, index rendering, hazard readouts, and context slicing for `rule0.spec`.
+
+Pure Python standard library; depends only on `rule0.config`, `rule0._spec_yaml`, and `rule0._spec_pending`.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from sdid._spec_brownfield import match_module_glob
+from sdid._spec_decision_meta import (
+    render_decision_lineage_and_alternatives_index_lines,
+    render_decision_metadata_context_lines,
+)
+from sdid._spec_yaml import (
+    DEC_FLAT_MAPPING_KEYS,
+    SpecGuardError,
+    ensure_path_inside_root,
+    parse_yaml_subset_frontmatter,
+    resolve_inside_root,
+)
+from sdid.config import ProjectConfig, load_config
+
+_RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
+
+POLYGLOT_PROJECT_MANIFESTS: Tuple[str, ...] = (
+    "Cargo.toml", "go.mod", "package.json", "pom.xml",
+    "build.gradle", "build.gradle.kts", "pyproject.toml", "CMakeLists.txt",
+)
+
+POLYGLOT_SOURCE_EXTENSIONS: Tuple[str, ...] = (
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".java",
+    ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".kt", ".swift", ".cs",
+)
+
+_DEFAULT_NON_CODE_TOP_DIRS: frozenset[str] = frozenset(
+    {
+        "tests", "test", "docs", "doc", "spec", "examples", "scripts",
+        "enforcement", "adapters", "skills", "standards", "benchmarks",
+        "fixtures", "assets", "static", "public", "migrations", "vendor", "third_party",
+    }
+)
+
+_POLYGLOT_BUILD_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git", "__pycache__", "node_modules", "target", "dist", "build",
+        "out", "vendor", ".next", ".nuxt", ".gradle", ".cargo", ".venv",
+    }
+)
+
+HAZARD_SEVERITY_ORDER: Dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def md_cell(val: str) -> str:
+    return val.replace("|", "\\|").replace("\n", " ").strip()
+
+
+def group_hazards_by_node(hazards_map: Mapping[str, Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    by_node: Dict[str, List[Dict[str, Any]]] = {}
+    for haz in hazards_map.values():
+        for nid in haz.get("affected_nodes") or ():
+            by_node.setdefault(nid, []).append(dict(haz))
+    for nid in by_node:
+        by_node[nid].sort(key=lambda h: (HAZARD_SEVERITY_ORDER.get(h["severity"], 99), h["id"]))
+    return {nid: by_node[nid] for nid in sorted(by_node)}
+
+
+def render_hazards_markdown(validated: Mapping[str, Any]) -> str:
+    """Render a subsystem-grouped Hazard / FMEA safety-case Markdown table."""
+    hazards_map = validated.get("hazards") or {}
+    if not hazards_map:
+        return "OK: 0 hazards registered."
+    by_node = group_hazards_by_node(hazards_map)
+    lines: List[str] = [f"# Hazard / FMEA Safety-Case Readout ({len(hazards_map)} hazards)", ""]
+    for nid, items in by_node.items():
+        lines.extend(
+            [
+                f"## Node: `{nid}`",
+                "",
+                "| ID | Severity | Status | Title | Mitigated By | Contracts | Verification Tests | Tracking Issues |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for haz in items:
+            lines.append(
+                f"| `{md_cell(haz['id'])}` | `{md_cell(haz['severity'])}` | `{md_cell(haz['status'])}` | "
+                f"{md_cell(haz['title'])} | "
+                f"{md_cell(', '.join(haz['mitigated_by_decisions']) or '-')} | "
+                f"{md_cell(', '.join(haz['mitigating_contracts']) or '-')} | "
+                f"{md_cell(', '.join(haz['verification_tests']) or '-')} | "
+                f"{md_cell(', '.join(haz['tracking_issues']) or '-')} |"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _walk_spec_source_files(
+    base_dir: Path,
+    skip_dirs: Set[str],
+    extensions: Sequence[str] = (".py",),
+) -> List[Path]:
+    found: List[Path] = []
+    if not base_dir.is_dir():
+        return found
+    ext_set = {ext.lower() for ext in extensions}
+    for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in skip_dirs and not (Path(dirpath) / d).is_symlink()
+        )
+        for fn in sorted(filenames):
+            if Path(fn).suffix.lower() in ext_set:
+                cand = Path(dirpath) / fn
+                if not cand.is_symlink():
+                    found.append(cand)
+    return found
+
+
+def _is_non_package_source_root(root: Path, norm_root: str) -> bool:
+    """Return True only when ``norm_root`` is a repo-local directory with no ``__init__.py`` on itself or ancestors."""
+    parts = [p for p in norm_root.replace("\\", "/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    cand_dir = root.joinpath(*parts)
+    if not cand_dir.is_dir():
+        return False
+    try:
+        ensure_path_inside_root(cand_dir, root, source="source_roots")
+    except SpecGuardError:
+        return False
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if (cur / "__init__.py").is_file():
+            return False
+    return True
+
+
+def _module_to_candidate_relpaths(
+    mod_name: str,
+    source_roots: Sequence[str] = (),
+    *,
+    repo_root: Optional[Path] = None,
+    is_relative: bool = False,
+) -> Tuple[str, ...]:
+    parts = [p for p in mod_name.split(".") if p]
+    if not parts:
+        return ()
+    joined = "/".join(parts)
+    candidates: List[str] = [f"{joined}.py", f"{joined}/__init__.py"]
+    if is_relative or not source_roots or parts[0] in sys.stdlib_module_names:
+        return tuple(candidates)
+    seen: Set[str] = set(candidates)
+    for raw_root in source_roots:
+        prefix = str(raw_root or "").replace("\\", "/").strip("/")
+        if not prefix or prefix == ".":
+            continue
+        for cand in (f"{prefix}/{joined}.py", f"{prefix}/{joined}/__init__.py"):
+            if cand in seen:
+                continue
+            if repo_root is not None and not (repo_root / cand).is_file():
+                continue
+            seen.add(cand)
+            candidates.append(cand)
+    return tuple(candidates)
+
+
+def _resolve_relative_import_module(file_rel_posix: str, level: int, module: Optional[str]) -> str:
+    parts = file_rel_posix.replace("\\", "/").split("/")
+    if not parts:
+        return module or ""
+    pkg_parts = parts[:-1]
+    if level > 1:
+        trim = level - 1
+        pkg_parts = pkg_parts[:-trim] if trim <= len(pkg_parts) else []
+    if module:
+        return ".".join([*pkg_parts, module]) if pkg_parts else module
+    return ".".join(pkg_parts)
+
+
+def audit_spec_graph_imports_impl(
+    repo_root: Path,
+    *,
+    validate_system_graph_fn: Callable[[Path, Path, str, List[str]], Dict[str, Dict[str, Any]]],
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+    strict_undeclared_deps: Optional[bool] = None,
+) -> List[str]:
+    """Enforce `spec/architecture/system_graph.json` import boundaries against Python AST imports.
+
+    Nodes with `module_globs` map source files under `config.rule0.scan_dirs` to architectural nodes.
+    Any Python import from a file owned by node A into a module owned by node B where B is in A's
+    `forbidden_deps` fails closed with `[SpecForbiddenImport]` unless annotated with `# rule0-ok:`.
+    When `strict_undeclared_deps` (or `config.spec.enforce_declared_depends_on`) is True, any cross-node
+    import (`A != B`) where B is not declared in A's `depends_on` (and not already reported as
+    `[SpecForbiddenImport]`) also fails closed with `[SpecUndeclaredImport]`.
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    eff_strict = cfg.spec.enforce_declared_depends_on if strict_undeclared_deps is None else bool(strict_undeclared_deps)
+    errors: List[str] = []
+
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="graph_imports")
+    except SpecGuardError as exc:
+        return [f"[SpecGraphImports] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecGraphImports] Spec directory does not exist: {eff_spec_dir}"]
+
+    spec_rel = spec_path.relative_to(root).as_posix()
+    nodes_by_id = validate_system_graph_fn(spec_path, root, spec_rel, errors)
+    if errors:
+        return errors
+
+    node_globs: Dict[str, Tuple[str, ...]] = {
+        nid: tuple(node.get("module_globs") or ())
+        for nid, node in nodes_by_id.items()
+        if node.get("module_globs")
+    }
+    if not node_globs:
+        return []
+
+    def _matching_nodes(rel_posix: str) -> Set[str]:
+        matched: Set[str] = set()
+        for nid, globs in node_globs.items():
+            if any(match_module_glob(rel_posix, g) for g in globs):
+                matched.add(nid)
+        return matched
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    seen: Set[Path] = set()
+    py_files: List[Path] = []
+    for raw_dir in cfg.rule0.scan_dirs:
+        base = (root / raw_dir).resolve()
+        if base.is_file() and base.suffix == ".py" and base not in seen:
+            seen.add(base)
+            py_files.append(base)
+        elif base.is_dir():
+            for fp in _walk_spec_source_files(base, skip_dirs, (".py",)):
+                if fp not in seen:
+                    seen.add(fp)
+                    py_files.append(fp)
+
+    source_roots: List[str] = []
+    for raw_src_root in (*cfg.rule0.strict_src_dirs, *cfg.rule0.scan_dirs):
+        norm_root = str(raw_src_root or "").replace("\\", "/").strip("/")
+        if (
+            norm_root
+            and norm_root != "."
+            and norm_root not in source_roots
+            and _is_non_package_source_root(root, norm_root)
+        ):
+            source_roots.append(norm_root)
+
+    violations: List[str] = []
+    for fp in sorted(py_files):
+        rel = fp.relative_to(root).as_posix()
+        src_nodes = _matching_nodes(rel)
+        if not src_nodes:
+            continue
+        forbidden_targets: Dict[str, Set[str]] = {}
+        declared_targets: Dict[str, Set[str]] = {}
+        for sn in src_nodes:
+            fdeps = set(nodes_by_id[sn].get("forbidden_deps") or ())
+            if fdeps:
+                forbidden_targets[sn] = fdeps
+            declared_targets[sn] = set(nodes_by_id[sn].get("depends_on") or ())
+        if not forbidden_targets and not eff_strict:
+            continue
+
+        text = fp.read_text(encoding="utf-8-sig", errors="replace")
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError as exc:
+            violations.append(f"[SpecGraphImports] SyntaxError in {rel}:{exc.lineno}: {exc.msg}")
+            continue
+
+        file_findings: Dict[Tuple[str, int, str, str, str], Tuple[int, bool, str]] = {}
+        for node in ast.walk(tree):
+            imported_mods: List[Tuple[int, str, bool, bool]] = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_mods.append((node.lineno, alias.name, False, False))
+            elif isinstance(node, ast.ImportFrom):
+                lvl = int(getattr(node, "level", 0) or 0)
+                is_rel = lvl > 0
+                base_mod = (
+                    _resolve_relative_import_module(rel, lvl, node.module)
+                    if is_rel
+                    else (node.module or "")
+                )
+                if base_mod:
+                    imported_mods.append((node.lineno, base_mod, is_rel, False))
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_mods.append((node.lineno, f"{base_mod}.{alias.name}", is_rel, True))
+
+            for lineno, mod, is_rel, is_alias in imported_mods:
+                line_txt = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                if _RULE0_OK_RE.search(line_txt):
+                    continue
+                dst_nodes: Set[str] = set()
+                for cand_rel in _module_to_candidate_relpaths(
+                    mod,
+                    source_roots=source_roots,
+                    repo_root=root,
+                    is_relative=is_rel,
+                ):
+                    dst_nodes.update(_matching_nodes(cand_rel))
+                if not dst_nodes:
+                    continue
+                specificity = mod.count(".")
+                for sn in sorted(src_nodes):
+                    fdeps = forbidden_targets.get(sn, set())
+                    for dn in sorted(dst_nodes & fdeps):
+                        key = (rel, lineno, sn, dn, "forbidden")
+                        prev = file_findings.get(key)
+                        if prev is None or (specificity, is_alias) > (prev[0], prev[1]):
+                            file_findings[key] = (specificity, is_alias, mod)
+                    if eff_strict:
+                        declared = declared_targets.get(sn, set())
+                        for dn in sorted(dst_nodes):
+                            if dn == sn or dn in fdeps or dn in declared:
+                                continue
+                            key = (rel, lineno, sn, dn, "undeclared")
+                            prev = file_findings.get(key)
+                            if prev is None or (specificity, is_alias) > (prev[0], prev[1]):
+                                file_findings[key] = (specificity, is_alias, mod)
+
+        for (f_rel, lineno, sn, dn, kind), (_specificity, _is_alias, mod) in sorted(
+            file_findings.items(), key=lambda item: (item[0][1], item[0][2], item[0][3], item[0][4])
+        ):
+            if kind == "forbidden":
+                violations.append(
+                    f"[SpecForbiddenImport] {f_rel}:{lineno} (node '{sn}') imports `{mod}` "
+                    f"(node '{dn}'), which is forbidden by {spec_rel}/architecture/system_graph.json"
+                )
+            else:
+                violations.append(
+                    f"[SpecUndeclaredImport] {f_rel}:{lineno} (node '{sn}') imports `{mod}` "
+                    f"(node '{dn}'), which is not declared in '{sn}'.depends_on in {spec_rel}/architecture/system_graph.json"
+                )
+
+    return violations
+
+
+def audit_spec_module_coverage_impl(
+    repo_root: Path,
+    *,
+    validate_system_graph_fn: Callable[[Path, Path, str, List[str]], Dict[str, Dict[str, Any]]],
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+    check_ambiguous: Optional[bool] = None,
+) -> List[str]:
+    """Fail closed when source modules under `rule0.strict_src_dirs` lack `system_graph.json` ownership.
+
+    Every source file matching `spec.source_extensions` (default `[".py"]`) under
+    `config.rule0.strict_src_dirs` (excluding `spec.module_coverage_ignore_globs`) must match
+    at least one node's `module_globs` in `spec/architecture/system_graph.json`.
+    When `check_ambiguous` (or `config.spec.enforce_unique_module_ownership`) is True, modules matching
+    more than one node also fail closed with `[SpecAmbiguousModuleOwnership]`.
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    errors: List[str] = []
+
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="module_coverage")
+    except SpecGuardError as exc:
+        return [f"[SpecModuleCoverage] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecModuleCoverage] Spec directory does not exist: {eff_spec_dir}"]
+
+    spec_rel = spec_path.relative_to(root).as_posix()
+    nodes_by_id = validate_system_graph_fn(spec_path, root, spec_rel, errors)
+    if errors:
+        return errors
+
+    node_globs: Dict[str, Tuple[str, ...]] = {
+        nid: tuple(nodes_by_id[nid].get("module_globs") or ())
+        for nid in sorted(nodes_by_id)
+        if nodes_by_id[nid].get("module_globs")
+    }
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    source_exts = {ext.lower() for ext in cfg.spec.source_extensions}
+    seen: Set[Path] = set()
+    source_files: List[Tuple[str, Path]] = []
+    for raw_dir in cfg.rule0.strict_src_dirs:
+        base = (root / raw_dir).resolve()
+        candidates: List[Path] = []
+        if base.is_file() and base.suffix.lower() in source_exts:
+            candidates.append(base)
+        elif base.is_dir():
+            candidates.extend(_walk_spec_source_files(base, skip_dirs, cfg.spec.source_extensions))
+        for fp in candidates:
+            if fp in seen:
+                continue
+            try:
+                rel = fp.relative_to(root).as_posix()
+            except ValueError:
+                errors.append(f"[SpecModuleCoverage] Source file escapes repo_root: {fp}")
+                continue
+            seen.add(fp)
+            source_files.append((rel, fp))
+
+    if errors:
+        return errors
+
+    ignore_globs = cfg.spec.module_coverage_ignore_globs
+    probe_prefixes = tuple(
+        str(p).replace("\\", "/").strip().lstrip("./").rstrip("/")
+        for p in cfg.spec.probe_dirs
+        if str(p).strip()
+    )
+    eff_check_ambiguous = (
+        cfg.spec.enforce_unique_module_ownership if check_ambiguous is None else bool(check_ambiguous)
+    )
+
+    violations: List[str] = []
+    for rel, _fp in sorted(source_files, key=lambda item: item[0]):
+        if any(rel == pfx or rel.startswith(pfx + "/") for pfx in probe_prefixes):
+            continue
+        if any(match_module_glob(rel, pat) for pat in ignore_globs):
+            continue
+        matched_nodes = sorted(
+            nid for nid, globs in node_globs.items() if any(match_module_glob(rel, g) for g in globs)
+        )
+        if not matched_nodes:
+            violations.append(
+                f"[SpecModuleCoverage] {rel} matches 0 nodes in {spec_rel}/architecture/system_graph.json "
+                "(register in a node's module_globs or exclude via spec.module_coverage_ignore_globs)"
+            )
+        elif eff_check_ambiguous and len(matched_nodes) > 1:
+            violations.append(
+                f"[SpecAmbiguousModuleOwnership] {rel} matches {len(matched_nodes)} nodes in "
+                f"{spec_rel}/architecture/system_graph.json: {matched_nodes}"
+            )
+
+    return violations
+
+
+def _compact_node_summary(node: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "id": node["id"],
+        "name": node["name"],
+        "tier": node["tier"],
+        "purpose": node["purpose"],
+    }
+    if node.get("module_globs"):
+        out["module_globs"] = list(node["module_globs"])
+    return out
+
+
+def _resolve_context_target_path(raw_target: str, root: Path) -> str:
+    """Resolve a target path strictly inside ``root`` without requiring it to exist on disk."""
+    if "\x00" in raw_target:
+        raise SpecGuardError(f"Target {raw_target!r} contains NUL byte")
+    cand = Path(raw_target)
+    if cand.is_absolute() or (len(raw_target) >= 2 and raw_target[1] == ":"):
+        resolved = cand.resolve()
+        try:
+            return resolved.relative_to(root).as_posix()
+        except ValueError as exc:
+            raise SpecGuardError(f"Target {raw_target!r} escapes repo_root") from exc
+    resolved = resolve_inside_root(raw_target, root, field="context_for", source="ContextQuery")
+    return resolved.relative_to(root).as_posix()
+
+
+
+
+def build_spec_context_from_validated(
+    root: Path,
+    targets: Sequence[str],
+    validated: Mapping[str, Any],
+    *,
+    include_bodies: bool = False,
+) -> Dict[str, Any]:
+    """Slice a validated spec mapping into the minimal subgraph for ``targets``."""
+    if not validated["ok"]:
+        return {
+            "ok": False,
+            "errors": validated["errors"],
+            "spec_dir": validated["spec_dir"],
+        }
+
+    nodes = validated["nodes"]
+    caps = validated["capabilities"]
+    decs = validated["decisions"]
+    hazards = validated.get("hazards") or {}
+    schemas = validated["schemas"]
+    contracts = set(validated["contracts"])
+
+    caps_by_path = {c["path"]: cid for cid, c in caps.items()}
+    decs_by_path = {d["path"]: did for did, d in decs.items()}
+    hazards_by_path = {h["path"]: hid for hid, h in hazards.items()}
+
+    matched_node_ids: Set[str] = set()
+    matched_cap_ids: Set[str] = set()
+    matched_dec_ids: Set[str] = set()
+    matched_haz_ids: Set[str] = set()
+    resolved_targets: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    for raw_target in targets:
+        target = str(raw_target).strip()
+        if not target:
+            errors.append("[ContextQuery] Empty --context-for target")
+            continue
+
+        if target in nodes:
+            matched_node_ids.add(target)
+            matched_cap_ids.update(nodes[target]["capabilities"])
+            resolved_targets.append({"target": target, "matched_by": "node_id", "matches": [target]})
+            continue
+        if target in caps:
+            matched_cap_ids.add(target)
+            matched_node_ids.add(caps[target]["owner_node"])
+            resolved_targets.append({"target": target, "matched_by": "capability_id", "matches": [target]})
+            continue
+        if target in decs:
+            matched_dec_ids.add(target)
+            for cid in decs[target]["capabilities"]:
+                matched_cap_ids.add(cid)
+                if cid in caps:
+                    matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "matched_by": "decision_id", "matches": [target]})
+            continue
+        if target in hazards:
+            matched_haz_ids.add(target)
+            matched_node_ids.update(hazards[target]["affected_nodes"])
+            matched_cap_ids.update(hazards[target]["capabilities"])
+            matched_dec_ids.update(hazards[target]["mitigated_by_decisions"])
+            resolved_targets.append({"target": target, "matched_by": "hazard_id", "matches": [target]})
+            continue
+
+        try:
+            rel_posix = _resolve_context_target_path(target, root)
+        except SpecGuardError as exc:
+            errors.append(f"[ContextQuery] {exc}")
+            continue
+
+        path_matched = False
+        glob_hits = sorted(
+            nid
+            for nid, node in nodes.items()
+            if any(match_module_glob(rel_posix, g) for g in (node.get("module_globs") or ()))
+        )
+        if glob_hits:
+            path_matched = True
+            for nid in glob_hits:
+                matched_node_ids.add(nid)
+                matched_cap_ids.update(nodes[nid]["capabilities"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "module_glob", "matches": glob_hits})
+
+        if rel_posix in caps_by_path:
+            path_matched = True
+            cid = caps_by_path[rel_posix]
+            matched_cap_ids.add(cid)
+            matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "capability_path", "matches": [cid]})
+
+        if rel_posix in decs_by_path:
+            path_matched = True
+            did = decs_by_path[rel_posix]
+            matched_dec_ids.add(did)
+            for cid in decs[did]["capabilities"]:
+                matched_cap_ids.add(cid)
+                if cid in caps:
+                    matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "decision_path", "matches": [did]})
+
+        if rel_posix in hazards_by_path:
+            path_matched = True
+            hid = hazards_by_path[rel_posix]
+            matched_haz_ids.add(hid)
+            matched_node_ids.update(hazards[hid]["affected_nodes"])
+            matched_cap_ids.update(hazards[hid]["capabilities"])
+            matched_dec_ids.update(hazards[hid]["mitigated_by_decisions"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "hazard_path", "matches": [hid]})
+
+        if rel_posix in schemas:
+            path_matched = True
+            ref_caps = sorted(cid for cid, cap in caps.items() if rel_posix in cap["schemas"])
+            for cid in ref_caps:
+                matched_cap_ids.add(cid)
+                matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "schema_path", "matches": ref_caps})
+
+        if rel_posix in contracts:
+            path_matched = True
+            ref_caps = sorted(cid for cid, cap in caps.items() if rel_posix in cap["contracts"])
+            for cid in ref_caps:
+                matched_cap_ids.add(cid)
+                matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "contract_path", "matches": ref_caps})
+
+        if not path_matched:
+            errors.append(
+                f"[ContextQuery] Target {raw_target!r} matched 0 nodes, capabilities, decisions, "
+                f"hazards, schemas, or contracts in {validated['spec_dir']}"
+            )
+
+    if errors:
+        return {"ok": False, "errors": errors, "spec_dir": validated["spec_dir"], "targets": resolved_targets}
+
+    # Expand decisions, schemas, and contracts strictly from the matched capabilities
+    matched_schema_paths: Set[str] = set()
+    matched_contract_paths: Set[str] = set()
+    for cid in sorted(matched_cap_ids):
+        cap = caps.get(cid)
+        if not cap:
+            continue
+        matched_dec_ids.update(cap["decisions"])
+        matched_schema_paths.update(cap["schemas"])
+        matched_contract_paths.update(cap["contracts"])
+
+    # Automatically inject all hazards linked to matched nodes or capabilities
+    for hid, haz in hazards.items():
+        if (set(haz["affected_nodes"]) & matched_node_ids) or (set(haz["capabilities"]) & matched_cap_ids):
+            matched_haz_ids.add(hid)
+    for hid in sorted(matched_haz_ids):
+        if hid in hazards:
+            matched_contract_paths.update(hazards[hid]["mitigating_contracts"])
+
+    # Also keep directly queried schema/contract paths even if unreferenced by any capability
+    for entry in resolved_targets:
+        if entry["matched_by"] == "schema_path":
+            matched_schema_paths.add(entry["normalized"])
+        elif entry["matched_by"] == "contract_path":
+            matched_contract_paths.add(entry["normalized"])
+
+    # Neighbor topology around matched nodes
+    depends_on_ids: Set[str] = set()
+    dependent_ids: Set[str] = set()
+    forbidden_ids: Set[str] = set()
+    forbidden_by_ids: Set[str] = set()
+
+    for nid in matched_node_ids:
+        node = nodes[nid]
+        depends_on_ids.update(dep for dep in node["depends_on"] if dep not in matched_node_ids)
+        forbidden_ids.update(fdep for fdep in node["forbidden_deps"] if fdep in nodes)
+    for other_id, other_node in nodes.items():
+        if other_id not in matched_node_ids and any(dep in matched_node_ids for dep in other_node["depends_on"]):
+            dependent_ids.add(other_id)
+        if any(fdep in matched_node_ids for fdep in other_node["forbidden_deps"]):
+            forbidden_by_ids.add(other_id)
+
+    cap_list: List[Dict[str, Any]] = []
+    for cid in sorted(matched_cap_ids):
+        if cid not in caps:
+            continue
+        c_copy = dict(caps[cid])
+        if include_bodies:
+            c_path = resolve_inside_root(c_copy["path"], root, field="capability_path", source="ContextQuery")
+            c_copy["body"] = parse_yaml_subset_frontmatter(
+                c_path.read_text(encoding="utf-8"), source=c_copy["path"]
+            ).body.strip()
+        cap_list.append(c_copy)
+
+    dec_list: List[Dict[str, Any]] = []
+    for did in sorted(matched_dec_ids):
+        if did not in decs:
+            continue
+        d_copy = dict(decs[did])
+        if include_bodies:
+            d_path = resolve_inside_root(d_copy["path"], root, field="decision_path", source="ContextQuery")
+            d_copy["body"] = parse_yaml_subset_frontmatter(
+                d_path.read_text(encoding="utf-8"), source=d_copy["path"], flat_mapping_keys=DEC_FLAT_MAPPING_KEYS
+            ).body.strip()
+        dec_list.append(d_copy)
+
+    anti_specs: List[Dict[str, str]] = []
+    for d_item in dec_list:
+        for anti in d_item["anti_specs"]:
+            anti_specs.append({"decision_id": d_item["id"], "status": d_item["status"], "anti_spec": anti})
+    anti_specs.sort(key=lambda item: (item["decision_id"], item["anti_spec"]))
+
+    pending_slice = [dict(item) for item in (validated.get("pending_decisions") or ()) if item["decision_id"] in matched_dec_ids]
+
+    def _attach_body(copy_obj: Dict[str, Any], field_name: str) -> Dict[str, Any]:
+        if include_bodies:
+            p = resolve_inside_root(copy_obj["path"], root, field=field_name, source="ContextQuery")
+            copy_obj["body"] = parse_yaml_subset_frontmatter(p.read_text(encoding="utf-8"), source=copy_obj["path"]).body.strip()
+        return copy_obj
+
+    haz_list = [
+        _attach_body(dict(hazards[hid]), "hazard_path")
+        for hid in sorted(
+            matched_haz_ids,
+            key=lambda h: (HAZARD_SEVERITY_ORDER.get(hazards[h]["severity"], 99), h) if h in hazards else (99, h),
+        )
+        if hid in hazards
+    ]
+
+    return {
+        "ok": True, "errors": [], "spec_dir": validated["spec_dir"], "targets": resolved_targets,
+        "nodes": [dict(nodes[nid]) for nid in sorted(matched_node_ids)],
+        "neighbors": {
+            "depends_on": [_compact_node_summary(nodes[nid]) for nid in sorted(depends_on_ids)],
+            "dependent_nodes": [_compact_node_summary(nodes[nid]) for nid in sorted(dependent_ids)],
+            "forbidden_deps": [_compact_node_summary(nodes[nid]) for nid in sorted(forbidden_ids)],
+            "forbidden_by": [_compact_node_summary(nodes[nid]) for nid in sorted(forbidden_by_ids)],
+        },
+        "capabilities": cap_list, "decisions": dec_list, "hazards": haz_list,
+        "schemas": [dict(schemas[sp]) for sp in sorted(matched_schema_paths) if sp in schemas],
+        "contracts": sorted(matched_contract_paths), "anti_specs": anti_specs, "pending_decisions": pending_slice,
+    }
+
+
+def render_context_markdown(ctx: Mapping[str, Any]) -> str:
+    """Render a compact, agent-friendly Markdown summary of a `query_spec_context()` slice."""
+    target_labels = ", ".join(t["target"] for t in ctx.get("targets", ()))
+    lines: List[str] = [f"# SDID Context Slice ({target_labels})", ""]
+
+    nodes = list(ctx.get("nodes") or ())
+    neighbors = ctx.get("neighbors") or {}
+    lines.append("## Nodes")
+    if not nodes:
+        lines.append("- None")
+    for node in nodes:
+        globs = ", ".join(node.get("module_globs") or ()) or "-"
+        lines.append(f"- `{node['id']}` (`{node['tier']}`) — {node['purpose']} (globs: `{globs}`)")
+
+    for label, key in (
+        ("Depends On", "depends_on"),
+        ("Dependent Nodes", "dependent_nodes"),
+        ("Forbidden Deps (Do Not Import)", "forbidden_deps"),
+        ("Forbidden By", "forbidden_by"),
+    ):
+        items = list(neighbors.get(key) or ())
+        if items:
+            formatted = ", ".join(
+                f"`{it['id']}`" + (f" (`{', '.join(it['module_globs'])}`)" if it.get("module_globs") else "")
+                for it in items
+            )
+            lines.append(f"- **{label}:** {formatted}")
+
+    lines.extend(["", "## Capabilities"])
+    caps = list(ctx.get("capabilities") or ())
+    if not caps:
+        lines.append("- None")
+    for cap in caps:
+        lines.append(
+            f"- `{cap['id']}` (`{cap['status']}`) — {cap['title']} (`{cap['path']}`)"
+        )
+        if cap.get("schemas"):
+            lines.append(f"  - schemas: {', '.join(f'`{s}`' for s in cap['schemas'])}")
+        if cap.get("contracts"):
+            lines.append(f"  - contracts: {', '.join(f'`{c}`' for c in cap['contracts'])}")
+        if cap.get("body"):
+            lines.extend(["", cap["body"], ""])
+
+    lines.extend(["", "## Decisions"])
+    decs = list(ctx.get("decisions") or ())
+    if not decs:
+        lines.append("- None")
+    for dec in decs:
+        lines.append(f"- `{dec['id']}` (`{dec['status']}`) — {dec['title']} (`{dec['path']}`)")
+        lines.extend(render_decision_metadata_context_lines(dec))
+        if dec.get("reopen_triggers"):
+            lines.append(f"  - reopen_triggers: {'; '.join(dec['reopen_triggers'])}")
+        if dec.get("evidence_refs"):
+            lines.append(f"  - evidence_refs: {', '.join(dec['evidence_refs'])}")
+        if dec.get("body"):
+            lines.extend(["", dec["body"], ""])
+
+    lines.extend(["", "## Anti-Specs (Do Not Rebuild)"])
+    antis = list(ctx.get("anti_specs") or ())
+    if not antis:
+        lines.append("- None")
+    for anti in antis:
+        lines.append(f"- `{anti['decision_id']}` (`{anti['status']}`): {anti['anti_spec']}")
+
+    lines.extend(["", "## Pending Decisions & Open Questions"])
+    pend = list(ctx.get("pending_decisions") or ())
+    if not pend:
+        lines.append("- None")
+    for item in pend:
+        ti = f" [tracking_issue: {item['tracking_issue']}]" if item.get("tracking_issue") else ""
+        lines.append(
+            f"- `{item['decision_id']}` ({item['kind']}:{item['item_id']}) "
+            f"[blocking_for={item['blocking_for']}] {item['summary']} "
+            f"| default_in_code: {item['default_in_code']} "
+            f"| options: {'; '.join(item['options'])}{ti}"
+        )
+
+    hazards = list(ctx.get("hazards") or ())
+    if hazards:
+        lines.extend(["", "## Hazards (FMEA — Do Not Reintroduce)"])
+        for haz in hazards:
+            lines.append(
+                f"- `{haz['id']}` (`{haz['severity']}`, `{haz['status']}`) — {haz['title']} (`{haz['path']}`)"
+            )
+            if haz.get("mitigated_by_decisions"):
+                lines.append(f"  - mitigated_by_decisions: {', '.join(haz['mitigated_by_decisions'])}")
+            if haz.get("verification_tests"):
+                lines.append(f"  - verification_tests: {', '.join(haz['verification_tests'])}")
+            if haz.get("negative_verification_tests"):
+                lines.append(f"  - negative_verification_tests: {', '.join(haz['negative_verification_tests'])}")
+            if haz.get("reopen_triggers"):
+                lines.append(f"  - reopen_triggers: {'; '.join(haz['reopen_triggers'])}")
+            if haz.get("tracking_issues"):
+                lines.append(f"  - tracking_issues: {', '.join(haz['tracking_issues'])}")
+            if haz.get("body"):
+                lines.extend(["", haz["body"], ""])
+
+    schemas = list(ctx.get("schemas") or ())
+    contracts = list(ctx.get("contracts") or ())
+    if schemas or contracts:
+        lines.extend(["", "## Schemas & Contracts"])
+        for sch in schemas:
+            lines.append(f"- Schema `{sch['path']}` ({sch['title']}, `{sch['type']}`)")
+        for ctr in contracts:
+            lines.append(f"- Contract `{ctr}`")
+
+    return "\n".join(lines)
+
+
+
+def audit_unmapped_source_roots_impl(
+    repo_root: Path,
+    *,
+    validate_system_graph_fn: Callable[[Path, Path, str, List[str]], Dict[str, Dict[str, Any]]],
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed when top-level polyglot source roots carry unmapped non-Python source files.
+
+    Detects top-level directories containing a recognized project manifest (`Cargo.toml`, `go.mod`,
+    `package.json`, `pom.xml`, `build.gradle`, `pyproject.toml`, `CMakeLists.txt`, etc.) AND source
+    files (`.rs`, `.ts`, `.tsx`, `.js`, `.jsx`, `.go`, `.java`, `.cpp`, `.c`, `.h`, `.hpp`, etc.)
+    not covered by `spec.source_extensions`, any node's `module_globs` in `system_graph.json`, or
+    `spec.module_coverage_ignore_globs`.
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    errors: List[str] = []
+
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="polyglot_roots")
+    except SpecGuardError as exc:
+        return [f"[SpecUnmappedSourceRoot] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecUnmappedSourceRoot] Spec directory does not exist: {eff_spec_dir}"]
+
+    spec_rel = spec_path.relative_to(root).as_posix()
+    nodes_by_id = validate_system_graph_fn(spec_path, root, spec_rel, errors)
+    if errors:
+        return errors
+
+    all_node_globs: Tuple[str, ...] = tuple(
+        g
+        for nid in sorted(nodes_by_id)
+        for g in (nodes_by_id[nid].get("module_globs") or ())
+    )
+    configured_exts = {ext.lower() for ext in cfg.spec.source_extensions}
+    ignore_globs = cfg.spec.module_coverage_ignore_globs
+    polyglot_ext_set = {ext.lower() for ext in POLYGLOT_SOURCE_EXTENSIONS}
+    walk_skip_dirs = set(cfg.rule0.skip_dirs) | set(_POLYGLOT_BUILD_SKIP_DIRS)
+
+    skip_top_dirs: Set[str] = set(_DEFAULT_NON_CODE_TOP_DIRS) | set(cfg.rule0.skip_dirs)
+    skip_top_dirs.add(spec_rel.split("/", 1)[0])
+    for td in cfg.test_audit.test_dirs:
+        top = str(td or "").replace("\\", "/").strip("/").split("/", 1)[0]
+        if top:
+            skip_top_dirs.add(top)
+    if cfg.spec.hazards_dir:
+        haz_top = str(cfg.spec.hazards_dir).replace("\\", "/").strip("/").split("/", 1)[0]
+        if haz_top:
+            skip_top_dirs.add(haz_top)
+    for pd in cfg.spec.probe_dirs:
+        p_top = str(pd or "").replace("\\", "/").strip("/").split("/", 1)[0]
+        if p_top:
+            skip_top_dirs.add(p_top)
+
+    def _scan_unmapped_in_dir(scan_dir: Path, *, prune_dirs: frozenset[Path] | Set[Path] = frozenset()) -> Tuple[List[str], List[str]]:
+        unmapped_files: List[str] = []
+        unmapped_exts: Set[str] = set()
+        for dirpath, dirnames, filenames in os.walk(scan_dir, followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".")
+                and d not in walk_skip_dirs
+                and not (cur == root and d in skip_top_dirs)
+                and (cur / d) not in prune_dirs
+                and not (cur / d).is_symlink()
+            )
+            for fn in sorted(filenames):
+                ext = Path(fn).suffix.lower()
+                if ext not in polyglot_ext_set or ext in configured_exts:
+                    continue
+                cand = cur / fn
+                if cand.is_symlink():
+                    continue
+                rel = cand.relative_to(root).as_posix()
+                if any(match_module_glob(rel, pat) for pat in ignore_globs):
+                    continue
+                if any(match_module_glob(rel, g) for g in all_node_globs):
+                    continue
+                unmapped_files.append(rel)
+                unmapped_exts.add(ext)
+        return unmapped_files, sorted(unmapped_exts)
+
+    def _format_root_violation(scope_label: str, manifests: Sequence[str], unmapped: Sequence[str], exts: Sequence[str]) -> str:
+        return (
+            f"[SpecUnmappedSourceRoot] {scope_label} "
+            f"(manifest(s): {', '.join(manifests)}) contains {len(unmapped)} unmapped source file(s) "
+            f"with extension(s) {list(exts)} (e.g. {unmapped[0]}) not covered by "
+            f"spec.source_extensions, {spec_rel}/architecture/system_graph.json module_globs, "
+            "or spec.module_coverage_ignore_globs"
+        )
+
+    violations: List[str] = []
+    claimed_subroots: Set[Path] = set()
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        dir_name = entry.name
+        if dir_name.startswith(".") or dir_name in skip_top_dirs or dir_name in walk_skip_dirs:
+            continue
+        manifests = [m for m in POLYGLOT_PROJECT_MANIFESTS if (entry / m).is_file()]
+        if manifests:
+            claimed_subroots.add(entry)
+            unmapped_files, sorted_exts = _scan_unmapped_in_dir(entry)
+            if unmapped_files:
+                violations.append(_format_root_violation(f"Top-level directory '{dir_name}/'", manifests, unmapped_files, sorted_exts))
+            continue
+
+        for sub_entry in sorted(entry.iterdir(), key=lambda p: p.name):
+            if not sub_entry.is_dir() or sub_entry.is_symlink():
+                continue
+            sub_name = sub_entry.name
+            if sub_name.startswith(".") or sub_name in walk_skip_dirs:
+                continue
+            sub_manifests = [m for m in POLYGLOT_PROJECT_MANIFESTS if (sub_entry / m).is_file()]
+            if not sub_manifests:
+                continue
+            claimed_subroots.add(sub_entry)
+            unmapped_files, sorted_exts = _scan_unmapped_in_dir(sub_entry)
+            if unmapped_files:
+                violations.append(
+                    _format_root_violation(f"Workspace directory '{dir_name}/{sub_name}/'", sub_manifests, unmapped_files, sorted_exts)
+                )
+
+    root_manifests = [m for m in POLYGLOT_PROJECT_MANIFESTS if (root / m).is_file()]
+    if root_manifests:
+        unmapped_root_files, root_exts = _scan_unmapped_in_dir(root, prune_dirs=claimed_subroots)
+        if unmapped_root_files:
+            violations.append(_format_root_violation("Repository root './'", root_manifests, unmapped_root_files, root_exts))
+
+    return violations
+
+
+def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
+    """Deterministically render `(spec_graph.json, SPEC_INDEX.md)` strings from validated spec state."""
+    if not validated.get("ok"):
+        raise SpecGuardError("Cannot compile index from invalid spec state")
+
+    nodes = [validated["nodes"][k] for k in sorted(validated["nodes"])]
+    schemas = [validated["schemas"][k] for k in sorted(validated["schemas"])]
+    capabilities = [validated["capabilities"][k] for k in sorted(validated["capabilities"])]
+    decisions = [validated["decisions"][k] for k in sorted(validated["decisions"])]
+    contracts = list(validated["contracts"])
+    coverage = validated["coverage"]
+    pending_decisions = list(validated.get("pending_decisions") or ())
+    hazards_map = validated.get("hazards") or {}
+    hazards_list = sorted(
+        hazards_map.values(),
+        key=lambda h: (HAZARD_SEVERITY_ORDER.get(h["severity"], 99), h["id"]),
+    )
+    evals_map = validated.get("evals") or {}
+    evals_list = [evals_map[k] for k in sorted(evals_map)]
+
+    anti_specs: List[Dict[str, str]] = []
+    for dec in decisions:
+        for anti in dec["anti_specs"]:
+            anti_specs.append({"decision_id": dec["id"], "status": dec["status"], "anti_spec": anti})
+    anti_specs.sort(key=lambda item: (item["decision_id"], item["anti_spec"]))
+
+    graph_payload: Dict[str, Any] = {
+        "schema_version": "1.0",
+        "spec_dir": validated["spec_dir"],
+        "nodes": nodes,
+        "schemas": schemas,
+        "capabilities": capabilities,
+        "decisions": decisions,
+        "contracts": contracts,
+        "anti_specs": anti_specs,
+        "pending_decisions": pending_decisions,
+        "coverage": coverage,
+    }
+    if hazards_list:
+        graph_payload["hazards"] = hazards_list
+    if evals_list:
+        graph_payload["evals"] = evals_list
+    graph_json = json.dumps(graph_payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+
+    lines: List[str] = [
+        "# Clean-Room Specification Index",
+        "",
+        "> Deterministic compiled index generated by `rule0/spec.py --compile-index`. Do not edit by hand.",
+        "",
+        "## System Nodes",
+        "",
+        "| ID | Name | Tier | Depends On | Forbidden Deps | Capabilities | Purpose |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for node in nodes:
+        lines.append(
+            f"| `{md_cell(node['id'])}` | {md_cell(node['name'])} | `{md_cell(node['tier'])}` | "
+            f"{md_cell(', '.join(node['depends_on']) or '-')} | "
+            f"{md_cell(', '.join(node['forbidden_deps']) or '-')} | "
+            f"{md_cell(', '.join(node['capabilities']) or '-')} | {md_cell(node['purpose'])} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Schemas",
+            "",
+            "| Path | Title | Type | Properties |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for sch in schemas:
+        lines.append(
+            f"| `{md_cell(sch['path'])}` | {md_cell(sch['title'])} | `{md_cell(sch['type'])}` | "
+            f"{md_cell(', '.join(sch['properties']) or '-')} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Capabilities",
+            "",
+            "| ID | Title | Status | Owner Node | Tier | Schemas | Decisions | Contracts |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for cap in capabilities:
+        lines.append(
+            f"| `{md_cell(cap['id'])}` | {md_cell(cap['title'])} | `{md_cell(cap['status'])}` | "
+            f"`{md_cell(cap['owner_node'])}` | `{md_cell(cap['tier'])}` | "
+            f"{md_cell(', '.join(cap['schemas']) or '-')} | "
+            f"{md_cell(', '.join(cap['decisions']) or '-')} | "
+            f"{md_cell(', '.join(cap['contracts']) or '-')} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Decisions & Reopen Triggers",
+            "",
+            "| ID | Title | Status | Capabilities | Evidence Refs | Reopen Triggers |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for dec in decisions:
+        lines.append(
+            f"| `{md_cell(dec['id'])}` | {md_cell(dec['title'])} | `{md_cell(dec['status'])}` | "
+            f"{md_cell(', '.join(dec['capabilities']) or '-')} | "
+            f"{md_cell(', '.join(dec['evidence_refs']))} | "
+            f"{md_cell('; '.join(dec['reopen_triggers']))} |"
+        )
+    lines.extend(render_decision_lineage_and_alternatives_index_lines(decisions, md_cell))
+
+    lines.extend(
+        [
+            "",
+            "## Pending Decisions & Open Questions",
+            "",
+            "| Decision ID | Kind | Item | Blocking For | Default In Code | Options | Tracking Issue |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for item in pending_decisions:
+        tracking = md_cell(str(item.get("tracking_issue") or "-"))
+        item_label = (
+            f"{item['item_id']}: {item['summary']}"
+            if item["kind"] == "open_question"
+            else item["summary"]
+        )
+        lines.append(
+            f"| `{md_cell(item['decision_id'])}` | `{md_cell(item['kind'])}` | "
+            f"{md_cell(item_label)} | `{md_cell(item['blocking_for'])}` | "
+            f"{md_cell(item['default_in_code'])} | "
+            f"{md_cell('; '.join(item['options']))} | {tracking} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Anti-Spec Registry",
+            "",
+            "| Decision ID | Status | Anti-Spec (Do Not Rebuild) |",
+            "| :--- | :--- | :--- |",
+        ]
+    )
+    for anti in anti_specs:
+        lines.append(
+            f"| `{md_cell(anti['decision_id'])}` | `{md_cell(anti['status'])}` | "
+            f"{md_cell(anti['anti_spec'])} |"
+        )
+
+    if hazards_list:
+        lines.extend(
+            [
+                "",
+                "## Hazard / FMEA Registry",
+                "",
+                "| ID | Severity | Status | Affected Nodes | Title | Mitigated By (DEC) | Verification Tests | Tracking Issues |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for haz in hazards_list:
+            lines.append(
+                f"| `{md_cell(haz['id'])}` | `{md_cell(haz['severity'])}` | `{md_cell(haz['status'])}` | "
+                f"{md_cell(', '.join(haz['affected_nodes']) or '-')} | "
+                f"{md_cell(haz['title'])} | "
+                f"{md_cell(', '.join(haz['mitigated_by_decisions']) or '-')} | "
+                f"{md_cell(', '.join(haz['verification_tests']) or '-')} | "
+                f"{md_cell(', '.join(haz['tracking_issues']) or '-')} |"
+            )
+
+    if evals_list:
+        lines.extend(
+            [
+                "",
+                "## Governed Evaluation Contracts (`EVAL-*`)",
+                "",
+                "| ID | Suite | Kind | Grounding | Valid For | Invalid For | Measures Metrics | Hard-Case Slices |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for ev in evals_list:
+            lines.append(
+                f"| `{md_cell(ev['id'])}` | `{md_cell(ev['eval_suite'])}` | `{md_cell(ev['eval_kind'])}` | "
+                f"`{md_cell(ev['grounding'])}` | "
+                f"{md_cell(', '.join(ev['valid_for']) or '-')} | "
+                f"{md_cell(', '.join(ev['invalid_for']) or '-')} | "
+                f"{md_cell(', '.join(ev['measures_metrics']) or '-')} | "
+                f"{md_cell(', '.join(ev.get('hard_case_slices') or ()) or '-')} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Historical PR / Issue Reconstruction Traceability",
+            "",
+            "| Source Type | Ref | Capabilities | Decisions |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for issue_ref in coverage["source_issues"]:
+        bucket = coverage["issues"][issue_ref]
+        lines.append(
+            f"| `issue` | `{md_cell(issue_ref)}` | "
+            f"{md_cell(', '.join(bucket['capabilities']) or '-')} | "
+            f"{md_cell(', '.join(bucket['decisions']) or '-')} |"
+        )
+    for pr_ref in coverage["source_prs"]:
+        bucket = coverage["prs"][pr_ref]
+        lines.append(
+            f"| `pr` | `{md_cell(pr_ref)}` | "
+            f"{md_cell(', '.join(bucket['capabilities']) or '-')} | "
+            f"{md_cell(', '.join(bucket['decisions']) or '-')} |"
+        )
+
+    lines.append("")
+    return graph_json, "\n".join(lines)
+

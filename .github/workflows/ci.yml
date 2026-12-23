@@ -1,0 +1,33 @@
+name: sdid CI
+
+on:
+  push:
+    branches: [main, integrate/train]
+  pull_request:
+    branches: [main, integrate/train]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Verify self-spec (SDID)
+        run: |
+          python3 -m sdid.spec --repo-root . \
+            --check --check-index-fresh \
+            --check-graph-imports --strict-undeclared-deps \
+            --check-module-coverage --disallow-ambiguous-ownership
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -q
+      - name: Verify CLI entrypoint (standalone, zero dependencies)
+        run: |
+          python3 -m sdid.cli version
+          python3 -m sdid.cli spec --repo-root . --check --check-index-fresh

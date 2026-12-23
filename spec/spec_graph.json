@@ -1,0 +1,235 @@
+{
+  "anti_specs": [
+    {
+      "anti_spec": "Never allow auto_by_metric to auto-close accepted or release-blocking decisions on synthetic or uncalibrated_sim evaluators",
+      "decision_id": "DEC-001",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never allow auto_by_metric to promote a decision whose current best candidate falls below minimum project goals without per-regime graduation or explicit human ratification",
+      "decision_id": "DEC-001",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never implement Design Development as a mutually exclusive workflow_mode that disables or relaxes spec_first, module_globs, import-boundary enforcement, or 3-Way Parity on shipped strict_src_dirs code",
+      "decision_id": "DEC-001",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never introduce a hard runtime dependency on rule0 or third-party packages inside sdid",
+      "decision_id": "DEC-001",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never use eval() or exec() to parse project_goals or objective expressions inside pure-stdlib sdid",
+      "decision_id": "DEC-001",
+      "status": "accepted"
+    }
+  ],
+  "capabilities": [
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-001",
+      "negative_verification_tests": [
+        "tests/test_cli.py::TestSdidCliAndConfig::test_probe_dirs_overlapping_strict_src_dirs_fails_closed"
+      ],
+      "owner_node": "config_core",
+      "path": "spec/capabilities/CAP-001.md",
+      "schemas": [
+        "spec/schemas/sdid_config.schema.json"
+      ],
+      "source_issues": [],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "core",
+      "title": "Standalone Pure-Stdlib SDID Configuration & CLI Dispatch",
+      "verification_tests": [
+        "tests/test_cli.py::TestSdidCliAndConfig::test_cli_version_and_standalone_dispatch"
+      ]
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-002",
+      "negative_verification_tests": [
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed"
+      ],
+      "owner_node": "spec_engine",
+      "path": "spec/capabilities/CAP-002.md",
+      "schemas": [
+        "spec/schemas/sdid_config.schema.json"
+      ],
+      "source_issues": [],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "domain",
+      "title": "Twin-Loop SDID Validation, Design Development Primitives & Rule0Plugin Adapter",
+      "verification_tests": [
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_eval_contract_goal_gap_staleness_and_design_maturity_end_to_end"
+      ]
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-003",
+      "negative_verification_tests": [
+        "tests/test_ledger_env_provenance.py::TestEnvProvenanceConfigAndIsolation::test_ledger_config_defaults_and_strict_validation"
+      ],
+      "owner_node": "ledger_engine",
+      "path": "spec/capabilities/CAP-003.md",
+      "schemas": [],
+      "source_issues": [],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "domain",
+      "title": "Append-Only Experiment Ledger, Environment Provenance & Split-Leakage Auditing",
+      "verification_tests": [
+        "tests/test_ledger.py",
+        "tests/test_split_audit.py"
+      ]
+    }
+  ],
+  "contracts": [],
+  "coverage": {
+    "issue_count": 0,
+    "issues": {},
+    "pr_count": 0,
+    "prs": {},
+    "source_issues": [],
+    "source_prs": []
+  },
+  "decisions": [
+    {
+      "anti_specs": [
+        "Never implement Design Development as a mutually exclusive workflow_mode that disables or relaxes spec_first, module_globs, import-boundary enforcement, or 3-Way Parity on shipped strict_src_dirs code",
+        "Never allow auto_by_metric to promote a decision whose current best candidate falls below minimum project goals without per-regime graduation or explicit human ratification",
+        "Never allow auto_by_metric to auto-close accepted or release-blocking decisions on synthetic or uncalibrated_sim evaluators",
+        "Never use eval() or exec() to parse project_goals or objective expressions inside pure-stdlib sdid",
+        "Never introduce a hard runtime dependency on rule0 or third-party packages inside sdid"
+      ],
+      "capabilities": [
+        "CAP-001",
+        "CAP-002",
+        "CAP-003"
+      ],
+      "evidence_refs": [
+        "doc:standards/EVAL_AND_OUTPUT_AUDIT.md",
+        "doc:standards/EXPERIMENT_LEDGER.md",
+        "doc:standards/ML_HILL_CLIMBING.md",
+        "doc:standards/SDID.md"
+      ],
+      "id": "DEC-001",
+      "path": "spec/decisions/DEC-001.md",
+      "reopen_triggers": [
+        "Empirical adoption shows structured flat goal constraints need multi-dimensional Pareto dominance or statistical confidence interval schemas",
+        "Cross-node operating_envelope budget rollups require non-additive aggregation operators beyond linear sum and min/max bounds"
+      ],
+      "source_issues": [],
+      "source_prs": [],
+      "status": "accepted",
+      "title": "Standalone Twin-Loop SDID Architecture with Orthogonal Opt-In Design Development and Rule0Plugin Interoperability"
+    }
+  ],
+  "nodes": [
+    {
+      "capabilities": [],
+      "depends_on": [
+        "spec_engine",
+        "ledger_engine"
+      ],
+      "development_track": "engineering",
+      "forbidden_deps": [],
+      "id": "cli_entrypoint",
+      "module_globs": [
+        "sdid/cli.py"
+      ],
+      "name": "Standalone SDID CLI",
+      "purpose": "Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`.",
+      "tier": "adapter"
+    },
+    {
+      "capabilities": [
+        "CAP-001"
+      ],
+      "depends_on": [],
+      "development_track": "engineering",
+      "forbidden_deps": [
+        "spec_engine",
+        "ledger_engine",
+        "cli_entrypoint"
+      ],
+      "id": "config_core",
+      "module_globs": [
+        "sdid/config.py"
+      ],
+      "name": "SDID Configuration Loader",
+      "purpose": "Pure-stdlib configuration loader supporting standalone .agents/sdid.json and rule0 interoperability via .agents/rule0.json and plugins.sdid overlays.",
+      "tier": "core"
+    },
+    {
+      "capabilities": [
+        "CAP-003"
+      ],
+      "depends_on": [],
+      "development_track": "engineering",
+      "forbidden_deps": [
+        "spec_engine",
+        "cli_entrypoint"
+      ],
+      "id": "ledger_engine",
+      "module_globs": [
+        "sdid/ledger.py",
+        "sdid/split_audit.py"
+      ],
+      "name": "Empirical Experiment Ledger & Split Audit Engine",
+      "purpose": "Append-only JSONL experiment ledger, checkpoint vault integrity, environment provenance hashing, and train/eval split-disjointness auditing.",
+      "tier": "domain"
+    },
+    {
+      "capabilities": [
+        "CAP-002"
+      ],
+      "depends_on": [
+        "config_core",
+        "ledger_engine"
+      ],
+      "development_track": "engineering",
+      "forbidden_deps": [
+        "cli_entrypoint"
+      ],
+      "id": "spec_engine",
+      "module_globs": [
+        "sdid/spec.py",
+        "sdid/_spec_*.py",
+        "sdid/rule0_plugin.py"
+      ],
+      "name": "Twin-Loop SDID Validator, Index Compiler & Design Development Engine",
+      "purpose": "5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter.",
+      "tier": "domain"
+    }
+  ],
+  "pending_decisions": [],
+  "schema_version": "1.0",
+  "schemas": [
+    {
+      "path": "spec/schemas/sdid_config.schema.json",
+      "properties": [
+        "github_repo",
+        "ledger",
+        "repo_name",
+        "schema_version",
+        "spec"
+      ],
+      "title": "SDID Configuration Schema",
+      "type": "object"
+    }
+  ],
+  "spec_dir": "spec"
+}

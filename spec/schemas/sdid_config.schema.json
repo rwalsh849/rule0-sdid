@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SDID Configuration Schema",
+  "type": "object",
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "repo_name": { "type": "string" },
+    "github_repo": { "type": "string" },
+    "spec": {
+      "type": "object",
+      "properties": {
+        "spec_dir": { "type": "string" },
+        "pending_dir": { "type": "string" },
+        "hazards_dir": { "type": ["string", "null"] },
+        "evals_dir": { "type": ["string", "null"] },
+        "probe_dirs": { "type": "array", "items": { "type": "string" } },
+        "workflow_mode": { "type": "string", "enum": ["iterative", "spec_first"] }
+      }
+    },
+    "ledger": {
+      "type": "object",
+      "properties": {
+        "default_ledger_relpath": { "type": "string" },
+        "default_markdown_relpath": { "type": "string" },
+        "require_split_audit_for_promoted": { "type": "boolean" }
+      }
+    }
+  },
+  "required": ["schema_version"]
+}

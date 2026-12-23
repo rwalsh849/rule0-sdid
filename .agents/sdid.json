@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "repo_name": "sdid",
+  "github_repo": "rwalsh849/sdid",
+  "rule0": {
+    "scan_dirs": ["sdid"],
+    "strict_src_dirs": ["sdid"]
+  },
+  "spec": {
+    "spec_dir": "spec",
+    "enforce_graph_imports": true,
+    "enforce_declared_depends_on": true,
+    "enforce_module_coverage": true,
+    "enforce_unique_module_ownership": true,
+    "source_extensions": [".py"]
+  }
+}

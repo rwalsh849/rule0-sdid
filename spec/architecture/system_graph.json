@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "nodes": [
+    {
+      "id": "config_core",
+      "name": "SDID Configuration Loader",
+      "tier": "core",
+      "development_track": "engineering",
+      "purpose": "Pure-stdlib configuration loader supporting standalone .agents/sdid.json and rule0 interoperability via .agents/rule0.json and plugins.sdid overlays.",
+      "depends_on": [],
+      "forbidden_deps": ["spec_engine", "ledger_engine", "cli_entrypoint"],
+      "capabilities": ["CAP-001"],
+      "module_globs": ["sdid/config.py"]
+    },
+    {
+      "id": "ledger_engine",
+      "name": "Empirical Experiment Ledger & Split Audit Engine",
+      "tier": "domain",
+      "development_track": "engineering",
+      "purpose": "Append-only JSONL experiment ledger, checkpoint vault integrity, environment provenance hashing, and train/eval split-disjointness auditing.",
+      "depends_on": [],
+      "forbidden_deps": ["spec_engine", "cli_entrypoint"],
+      "capabilities": ["CAP-003"],
+      "module_globs": ["sdid/ledger.py", "sdid/split_audit.py"]
+    },
+    {
+      "id": "spec_engine",
+      "name": "Twin-Loop SDID Validator, Index Compiler & Design Development Engine",
+      "tier": "domain",
+      "development_track": "engineering",
+      "purpose": "5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter.",
+      "depends_on": ["config_core", "ledger_engine"],
+      "forbidden_deps": ["cli_entrypoint"],
+      "capabilities": ["CAP-002"],
+      "module_globs": ["sdid/spec.py", "sdid/_spec_*.py", "sdid/rule0_plugin.py"]
+    },
+    {
+      "id": "cli_entrypoint",
+      "name": "Standalone SDID CLI",
+      "tier": "adapter",
+      "development_track": "engineering",
+      "purpose": "Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`.",
+      "depends_on": ["spec_engine", "ledger_engine"],
+      "forbidden_deps": [],
+      "capabilities": [],
+      "module_globs": ["sdid/cli.py"]
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sdid"
+version = "0.1.0"
+description = "Twin-Loop Spec-Driven Iterative Development (Design Development + Verified Embodiment), governed evaluation contracts, experiment ledger, and split-audit guardrails."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+    { name = "Richard Walsh" },
+]
+keywords = [
+    "ai-agents",
+    "sdid",
+    "spec-driven-development",
+    "design-development",
+    "experiment-ledger",
+    "ml-evaluation",
+    "governance",
+    "rule0",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/rwalsh849/sdid"
+Repository = "https://github.com/rwalsh849/sdid"
+Documentation = "https://github.com/rwalsh849/sdid#readme"
+Issues = "https://github.com/rwalsh849/sdid/issues"
+Changelog = "https://github.com/rwalsh849/sdid/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+rule0 = ["rule0>=0.25.0"]
+
+[project.scripts]
+sdid = "sdid.cli:main"
+sdid-spec = "sdid.spec:main"
+sdid-ledger = "sdid.ledger:main"
+sdid-split-audit = "sdid.split_audit:main"
+
+[project.entry-points."rule0.plugins"]
+sdid = "sdid.rule0_plugin:create_plugin"
+
+[tool.setuptools.packages.find]
+include = ["sdid*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,266 @@
+# Twin-Loop Spec-Driven Iterative Development (SDID)
+
+> Harness-agnostic clean-room specification & Design Development standard enforced mechanically via `sdid spec` (`python3 -m sdid.spec`) and audited via `skills/spec-distill-and-audit/SKILL.md`.
+
+---
+
+## 1. Core Philosophy: Twin-Loop SDID — Design Development & Verified Embodiment
+
+Traditional Spec-Driven Development (SDD) assumes you can write a perfect specification up front before writing code (`write spec -> generate code`). In real-world software, empirical R&D, machine learning, robotics, hardware integration, remote sensing, and exploratory UI work, that assumption breaks down — physics, latency/power/memory budgets, failure modes, hard-case slices, and even the right evaluation metrics only emerge through trial and error against real data and real hardware. Conversely, leaving hard-won discoveries buried inside throwaway prototypes, glue scripts, or PR comments destroys institutional memory and invites agents to repeat failed experiments.
+
+**Twin-Loop Spec-Driven Iterative Development (SDID)** resolves both failure modes through **evidence-driven continuous improvement** — uniting **Design Development** (*using code to build and validate the design*) and **Verified Embodiment** (*using the design to build and verify shipped code*) around one shared, stack-independent `spec/`:
+
+```text
+          [ Physics / Sim / Bench / Real Data / Prod Telemetry ]
+                                    ▲
+                                    │  Loop 1: Design Development (VALIDATION)
+                                    │  "Is the design right, feasible, and meeting project goals?"
+                                    │  (Probes, EVAL-*, Ledger, env_provenance, hard-case slices)
+                                    ▼
+                               [  spec/  ]  ◄── Single Source of Truth
+                              ╱           ╲
+            Loop 2:          ╱             ╲  Loop 2:
+            Design ↔ Code   ╱               ╲ Design ↔ Tests
+                           ▼                 ▼
+                  [ Shipped Code ] ◄─────► [ Unit / Negative / Mutation Tests ]
+                     Loop 2: Verified Embodiment (VERIFICATION — 3-Way Parity)
+                     "Does shipped code faithfully implement the validated design?"
+```
+
+### Continuous Improvement Across Both Loops
+
+1. **Loop 1 — Design Development (Validation — *Code as Scientific Apparatus*):**
+   - Write code (simulators, sweeps, formal checks, bench harnesses, prototypes, ablation runners) inside `spec.probe_dirs` because **code is the sharpest instrument for falsifying assumptions, quantifying trade-offs, and exposing hard cases**.
+   - Track **minimum project goals** (`project_goals`) separately from the **current best incumbent (`best_so_far`)**. When the best candidate still falls short of project goals (`below_goal`), do **not** treat that as a dead end or silently lower the bar — use the gap diagnostically to isolate hard-case slices (`hard_case_slices`), sharpen/decompose evaluators (`EVAL-*` with `supersedes` lineage), graduate per regime (`regime_graduation` with fail-closed fallbacks), or trip an upstream `reopen_trigger`.
+   - Log every win, Pareto trade-off, and rejected dead end in the append-only experiment ledger (`sdid ledger`, `standards/EXPERIMENT_LEDGER.md`).
+2. **Loop 2 — Verified Embodiment (Verification — *Design as Mechanical Law*):**
+   - Distill verified physics, fail-closed invariants, UI-agnostic capabilities, typed schemas, stack-independent contracts, hazards (`HAZ-*`), and evidence-anchored architectural decisions (including explicit `anti_specs` and falsifiable `reopen_triggers`) into `spec/`.
+   - Mechanically enforce **3-Way Parity (`Design ↔ Shipped Code ↔ Verification/Negative Tests`)** and audit major releases via a **Cold Clean-Room Rebuild Audit**.
+
+Both loops operate **orthogonally** inside the same repository: straightforward engineering subsystems stay pure classic SDID (`development_track: "engineering"`), while empirical ML/research subsystems opt in per directory (`spec.probe_dirs`), per node (`development_track: "research"`), and per decision (`DEC-*` + Layer 7 `spec/evals/EVAL-*.md`).
+
+---
+
+## 2. Clean-Room `spec/` Layout (5 Core Layers + Optional Layers 6 & 7)
+
+```text
+spec/
+├── architecture/
+│   └── system_graph.json          # Layer 1: Acyclic component DAG & forbidden dependency boundaries
+├── schemas/
+│   └── *.schema.json              # Layer 2: Typed JSON Schema contracts (title, type, properties)
+├── capabilities/
+│   └── CAP-*.md                   # Layer 3: UI-agnostic behavioral capabilities & operator affordances
+├── decisions/
+│   └── DEC-*.md                   # Layer 4: Evidence-backed ADRs, reopen_triggers & anti_specs
+├── contracts/
+│   └── CONTRACT-*.md              # Layer 5: Stack-independent wire, CLI, safety, or protocol contracts
+├── spec_graph.json                # Compiled deterministic machine index (rule0/spec.py --compile-index)
+└── SPEC_INDEX.md                  # Compiled deterministic human index (rule0/spec.py --compile-index)
+```
+
+---
+
+## 3. Layer Contracts & YAML-Subset Frontmatter
+
+`rule0/spec.py` parses frontmatter using a strict, fail-closed pure-stdlib YAML-subset parser (flat `key: value` pairs, quoted/unquoted scalars, `[a, b]` inline lists, `- item` block lists, lists of flat mappings, and opt-in 1-level `flat_mapping_keys` such as `operating_envelope` on `DEC-*.md`; no arbitrary nested mappings, no tabs, no unclosed fences).
+
+### Layer 1 — `spec/architecture/system_graph.json`
+- JSON object containing a non-empty `nodes` list.
+- Required fields per node:
+  - `id` (unique non-empty string), `name` (non-empty string)
+  - `tier` (allowlist: `core`, `domain`, `service`, `adapter`, `interface`, `runtime`, `infra`, `data`, `eval`, `tooling`)
+  - `purpose` (non-empty string)
+  - `depends_on` (list of node IDs), `forbidden_deps` (list of node IDs), `capabilities` (list of `CAP-*` IDs)
+  - `module_globs` *(optional list of repo-relative path globs, e.g. `["backend/app/**"]`)* — bridges `system_graph.json` directly to real Python AST import checking via `rule0/spec.py --check-graph-imports` or `spec.enforce_graph_imports: true` in `.agents/rule0.json` so `forbidden_deps` are enforced automatically on code imports. Also powers module-coverage drift prevention via `--check-module-coverage` (and optional `--disallow-ambiguous-ownership`), controlled in `.agents/rule0.json` by `spec.source_extensions` (default `[".py"]`; supports polyglot repos such as `[".ts", ".tsx"]`, `[".go"]`, `[".rs"]`), `spec.enforce_module_coverage` (default `false`), `spec.enforce_unique_module_ownership` (default `false`), `spec.module_coverage_ignore_globs` (default `["**/__init__.py"]`), and `spec.require_spec_touch_on_new_module` (default `false`, enforced in `rule0/guard.py --check-diff` so newly added `strict_src_dirs` modules must update `system_graph.json` and at least one of `capabilities/`, `contracts/`, `decisions/`, `schemas/`, or `hazards/`).
+- Invariants: no dangling node IDs, no self-edges, no cycles in `depends_on`, no direct or transitive `depends_on` edge reaching any node in `forbidden_deps`, and symmetric `capabilities` links with `CAP-*.md` (`owner_node`).
+
+### Layer 2 — `spec/schemas/*.schema.json`
+- Valid finite JSON object (`NaN`/`Infinity` forbidden) with required `title` (non-empty string), `type` (non-empty string), and `properties` (JSON object).
+
+### Layer 3 — `spec/capabilities/CAP-*.md`
+- **Required frontmatter:** `id` (must match filename stem), `title`, `status`, `owner_node` (must exist in `system_graph.json`), `tier` (in tier allowlist), `schemas` (list of repo-relative schema paths), `decisions` (list of `DEC-*` IDs), `contracts` (list of repo-relative contract paths), `source_issues` (list of issue numbers/IDs), `source_prs` (list of PR numbers/IDs).
+- **Optional frontmatter:** `verification_tests` (list of repo-relative existing test paths or Python AST node IDs `path/to/test_file.py::TestClass::test_method` / `path/to/test_file.py::test_fn`, validated for path confinement and on-disk/AST existence with `[SpecMissingVerificationTest]`; required non-empty when transitioning `status: provisional -> accepted` across `--base-ref`), and `negative_verification_tests` (optional list of node IDs verified via Python AST to contain at least one negative/rejection assertion).
+- **Required body headings:**
+  - `## Purpose & Behavior`
+  - `## Fail-Closed Invariants`
+  - `## Abstract Operator Affordances` *(describe operator intents and telemetry outputs without prescribing React/DOM/CLI widget frameworks)*
+- All `schemas` and `contracts` paths MUST resolve strictly inside `--repo-root` (fail-closed path-traversal guard) and exist on disk.
+
+### Layer 4 — `spec/decisions/DEC-*.md`
+- **Required frontmatter:**
+  - `id` (must match filename stem), `title`
+  - `status` in `("accepted", "provisional", "pending_decision", "superseded", "rejected")`
+  - `evidence_refs` (non-empty list of evidence references). Supports typed prefixes so ML/experimental and pure architecture/security ADRs coexist cleanly under `--verify-ledger` / `--ledger-path`:
+    - `run:<run_id>` (or unprefixed `<run_id>`): verified against all configured/supplied JSONL ledgers (supports repeatable `--ledger-path` and glob patterns via `spec.ledger_paths` in `.agents/rule0.json`). An `accepted` decision cannot cite *only* `rejected_dead_end` ledger runs.
+    - `pr:<N>`: positive integer or `owner/repo#N`.
+    - `issue:<ref>`: positive integer, `owner/repo#N`, or alphanumeric ticket key (e.g., `ENG-142`, `LOCAL-1`, `bd-a1b2`).
+    - `commit:<sha>`: 7–40 hex characters.
+    - `doc:<rel_path>`, `test:<rel_path>`, `audit:<rel_path>`: must resolve strictly inside `--repo-root` and exist on disk.
+    - `datasheet:<ref>`, `estimate:<ref>`, `assumption:<ref>`: non-empirical external specs, estimates, or assumptions (non-empty after `:`). `status: accepted` ADRs MUST carry at least one concrete traceability/verification ref (`run:`, `test:`, `doc:`, `audit:`, `pr:`, `issue:`, `commit:`, or legacy `run_id`) and cannot rely solely on non-empirical refs.
+  - `reopen_triggers` (non-empty list of concrete, falsifiable conditions that invalidate the decision)
+  - `anti_specs` (list of explicitly rejected approaches/parameters that must NOT be rebuilt)
+  - `capabilities` (list of `CAP-*` IDs, symmetric with `CAP.decisions`)
+  - `source_issues`, `source_prs` (lists of issue/PR numbers/IDs)
+  - Optional tradeoff, envelope & lineage metadata (`DEC-019`): `alternatives_considered` (list of `{option, status, tradeoffs, rejected_reason?}`), `operating_envelope` (1-level flat mapping of constraint keys to finite numbers or non-empty strings), and `extends` / `supersedes` (acyclic `DEC-*` ID lists surfaced in `spec_graph.json`, `SPEC_INDEX.md`, and `--context-for`).
+  - Optional `verification_tests` (list of repo-relative existing test paths or Python AST node IDs `file.py::...::test_fn`, validated for path confinement and on-disk/AST existence with `[SpecMissingVerificationTest]`; required non-empty when transitioning `status: provisional -> accepted` across `--base-ref`) and `negative_verification_tests` (node IDs verified via Python AST to contain negative/rejection assertions; required non-empty on `provisional -> accepted` transitions for `DEC-*` with non-empty `anti_specs`, while preserving backwards compatibility with already-`accepted` legacy ADRs).
+- **Pending decisions & open questions (fail-closed anti-bloat fields):**
+  - Use `status: pending_decision` for an entire unresolved ADR, or add optional `open_questions` (list of flat mapping entries) on any `DEC-*.md` (e.g., an `accepted` ADR carrying 1–2 unresolved `ASK_USER` choices).
+  - Every `pending_decision` ADR and every `open_questions` entry MUST declare:
+    - `default_in_code` (non-empty string): exact fail-closed default currently running, keeping clean-room rebuilds unambiguous while unresolved.
+    - `blocking_for`: one of `"none"`, `"preprod"`, or `"release"`.
+    - `options` (non-empty list of strings): candidate choices.
+    - Optional `tracking_issue`: positive integer, `owner/repo#N`, alphanumeric ticket key (e.g., `ENG-142`, `bd-a1b2`), or `http(s)` URL linking to the corresponding `needs-decision` issue.
+  - Each `open_questions` entry also requires `question` (non-empty string) and supports an optional unique `id` (defaults to `<DEC-ID>-OQ<N>`).
+  - **Division of labor:** `spec/decisions/DEC-*.md` is the git-versioned source of truth for technical/architectural pending decisions, active fail-closed defaults, options, and resolution triggers. GitHub Issues (`needs-decision`) serve as the action queue / inbox / stakeholder discussion linking back to the `DEC-*` ID.
+  - Compiled into the `## Pending Decisions & Open Questions` table in `spec/SPEC_INDEX.md` and `pending_decisions` array in `spec/spec_graph.json`. Query via `rule0/spec.py --pending-decisions`, render an opt-in 3-question human-alignment elicitation card (1. Trade-off & Options, 2. Active Fail-Closed Default `default_in_code` + `blocking_for`, 3. Falsifiable `reopen_triggers` & `anti_specs` to lock upon resolution) via `rule0/spec.py --elicit-decision <DEC-ID> [--json]`, and enforce milestone gates with `--fail-on-blocking-decisions preprod|release` (exact `blocking_for` match; exits `1` on blockers).
+- **Required body headings:**
+  - `## Context & Evidence`
+  - `## Decision`
+  - `## Anti-Specs (Do Not Rebuild)`
+
+### Layer 5 — `spec/contracts/` & Compiled Indexes
+- Contracts (`CONTRACT-*.md` or structured contract specs referenced by `CAP-*.md`) define stack-independent protocol/safety/wire guarantees.
+- `rule0/spec.py --compile-index` deterministically generates `spec/spec_graph.json` and `spec/SPEC_INDEX.md`.
+- `rule0/spec.py --check-index-fresh` fails closed if either compiled index is missing or stale.
+
+### Optional Layer 6 — `spec/hazards/HAZ-*.md` (Hazard / FMEA Registry)
+- Opt-in via `spec.hazards_dir` in `.agents/rule0.json` (or `--hazards-dir`) — or auto-discovered whenever `spec/hazards/` exists. Absent default `spec/hazards/` leaves 5-layer compiled indexes completely unchanged.
+- **Required frontmatter:** `id` (`HAZ-<DOMAIN>-<NN>`, matching filename stem, unique), `title`, `severity` (`critical` | `high` | `medium` | `low`), `status` (`mitigated` | `accepted_risk` | `open`), `affected_nodes` (non-empty list of node IDs in `system_graph.json`), `capabilities` (list of `CAP-*` IDs), `mitigated_by_decisions` (list of `DEC-*` IDs), `mitigating_contracts` (list of repo-relative existing contract paths), `verification_tests` (list of repo-relative existing test paths or AST node IDs), `reopen_triggers` (non-empty list of conditions). Optional `tracking_issues` (issue IDs, ticket keys, or URLs) and `negative_verification_tests` (node IDs with AST-verified negative/rejection assertions; required non-empty whenever `status: mitigated`).
+- **Fail-closed validation (`--check`):** rejects broken node/CAP/DEC/contract/test references (including path-traversal escapes and missing AST class/method nodes with `[SpecMissingVerificationTest]`), empty bodies, `status: mitigated` missing `mitigated_by_decisions`, `verification_tests`, or `negative_verification_tests` (`[SpecNegativeVerificationTest]`), and `status: open` with `severity` in `critical`/`high` and empty `tracking_issues`.
+- **Safety-case readout (`--hazards`):** emits a subsystem-grouped Markdown table (or `--json`) ordered by severity then ID, and compiles into `SPEC_INDEX.md` / `spec_graph.json` whenever hazards are present.
+- **Automatic pre-edit injection (`--context-for`):** automatically includes all `HAZ-*` entries bound to matched nodes or capabilities under `## Hazards (FMEA — Do Not Reintroduce)`, and accepts direct `HAZ-*` IDs or `HAZ-*.md` paths.
+
+---
+
+## 4. Historical Provenance & Coverage Reconstruction
+
+When distilling an existing codebase retroactively into `spec/`, every `CAP-*.md` and `DEC-*.md` records `source_issues` and `source_prs` (positive integers or strings such as `[14, 27]` or `["#14"]`; numeric `#N` and `N` normalize identically). Use `rule0/spec.py --coverage-report` to audit which historical issues and PRs have been captured in `spec/`.
+
+---
+
+## 5. Cold Clean-Room Rebuild & 3-Way Parity Audit Protocol
+
+Before treating a `spec/` layer as locked:
+1. Run `python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger` (auto-discovering `spec_dir` and `ledger_paths` from `.agents/rule0.json`; add `--check-graph-imports` and `--check-module-coverage` when nodes declare `module_globs`).
+2. Dispatch a **cold subagent** with read access **strictly limited to `spec/`** (never `src/`, `frontend/`, `scripts/`, or prior conversation context).
+3. Ask the cold subagent to design a clean-room implementation and test plan from `spec/` alone, listing every ambiguity, missing invariant, implicit threshold, or UI framework assumption.
+4. Execute the **3-Way Parity & Mutation Sanity Audit** (`skills/spec-distill-and-audit/SKILL.md` §Step 4, `DEC-009`):
+   - **(a) Design ↔ Code:** import boundaries, module coverage, API/constant drift, and absence of `anti_specs`.
+   - **(b) Design ↔ Tests:** AST-verified node-level `verification_tests` and mandatory `negative_verification_tests` for `Fail-Closed Invariants`, `anti_specs`, and `status: mitigated` `HAZ-*` entries.
+   - **(c) Mutation Sanity Check:** confirm that inverting or deleting each invariant in code would cause a referenced test to fail.
+5. Resolve every gap inside `spec/` (never in chat-only prose) and re-compile the index.
+
+---
+
+## 6. Surgical Pre-Edit Context Retrieval (`--context-for`)
+
+Before editing a module or resuming work after context compaction, agents can pull **only** the minimal relevant subgraph from `spec/` instead of loading the entire specification tree:
+
+```bash
+python3 <rule0>/rule0/spec.py --repo-root . --context-for <path_or_id> [--include-bodies] [--json]
+python3 <rule0>/rule0/spec.py --repo-root . --reopen-triggers [--context-for <path_or_id>] [--json]
+```
+
+- Accepts file paths (matched against node `module_globs` even before a new file exists on disk, or exact `CAP-*` / `DEC-*` / `schema` / `contract` paths) as well as exact node, `CAP-*`, or `DEC-*` IDs (repeatable).
+- Returns only the owning node(s), direct `depends_on` / `dependent_nodes`, `forbidden_deps` (with their `module_globs`) / `forbidden_by`, relevant `CAP-*`, `DEC-*`, `anti_specs`, `pending_decisions` / `open_questions`, and referenced schemas/contracts. `--reopen-triggers` exports active `DEC-*` and `HAZ-*` falsifiable `reopen_triggers` (repo-wide or scoped to `--context-for`). Fails closed on unknown targets, path escapes, or invalid spec state.
+
+---
+
+## 7. Per-PR `spec/pending/` Fragments, Merge-Order `--defrag` & Promotion-Gate Sync
+
+In multi-worker rolling-train sessions targeting `integrate/train`, parallel PRs can avoid merge conflicts on compiled `SPEC_INDEX.md` / `spec_graph.json` and shared `DEC-*.md` / `CAP-*.md` files by dropping a per-PR fragment under `<pending_dir>/<slug>.md` (configured via `spec.pending_dir`, default `spec/pending`).
+
+### Fragment Schema (`<pending_dir>/<slug>.md`)
+Strict YAML-subset frontmatter (unknown keys fail closed):
+- `kind`: `"delta"` | `"no_spec_change"` (required)
+- `targets`: list of existing spec IDs (`CAP-*`, `DEC-*`, `CONTRACT-*`, `HAZ-*`, or `system_graph.json` node IDs); required non-empty for `delta`, optional/empty for `no_spec_change`
+- `source_pr`: optional positive integer or ticket key (used for provenance and non-git fallback ordering)
+- `diff_sha256`: required 64-char lowercase hex SHA-256 for `no_spec_change` (computed via `compute_spec_diff_sha256()` / `compute_pending_diff_sha256()` excluding `<spec_dir>` and `<pending_dir>`); verified when `--base-ref` is passed to `--check-pending-fragments` or `--defrag`
+- `rationale`: required non-empty string for `no_spec_change`
+- Optional structured append lists (`delta` only): `evidence_refs`, `anti_specs`, `reopen_triggers`, `source_issues`, `source_prs`
+- Optional structured removal/resolution lists (`delta` only): `resolve_reopen_triggers` (removes matching entries from target `reopen_triggers` on `DEC-*` / `HAZ-*`), `remove_anti_specs` (removes matching entries from target `anti_specs` on `DEC-*`), `remove_evidence_refs` (removes matching entries from target `evidence_refs` on `DEC-*`)
+- Optional Markdown body: prose delta notes for `CAP-*` / `CONTRACT-*` / `DEC-*`
+
+### Mechanical Validation & Merge-Order `--defrag`
+- `rule0/spec.py --repo-root . --check-pending-fragments [--base-ref <ref>]`: validates fragment schema, target ID existence, path confinement, eager merge-order removal invariants (failing closed if a removal entry is absent from the target doc after earlier fragments in Git first-parent merge order, or if removing entries would leave a required non-empty field like `reopen_triggers` or `evidence_refs` empty without a remaining or simultaneously appended entry), and (when `--base-ref` is set) `no_spec_change` diff-SHA-256 freshness.
+- `rule0/spec.py --repo-root . --defrag [--base-ref <ref>] [--dry-run]`:
+  1. Orders fragments by **Git first-parent merge/commit order** (`git log -m --first-parent --reverse --diff-filter=A --format= --name-only -- <pending_dir>`), falling back deterministically to `(source_pr, filename)` only for untracked/non-git files.
+  2. Fails closed whenever any `kind: no_spec_change` fragment is present unless `--base-ref <ref>` is provided and every `no_spec_change` fragment's `diff_sha256` matches `compute_spec_diff_sha256()` (rejecting stale or placeholder digests without unlinking the fragment). On verified defrag (when not `--dry-run`), atomically writes `<spec_dir>/.sdid_ack.json` so subsequent `--check-promotion-gate --check-api-drift --base-ref <ref>` runs succeed cleanly.
+  3. Deterministically applies structured removal/resolution lists (`resolve_reopen_triggers`, `remove_anti_specs`, `remove_evidence_refs`) and append lists (`evidence_refs`, `anti_specs`, `reopen_triggers`, `source_issues`, `source_prs`) sequentially in Git merge order into target `DEC-*.md` / `CAP-*.md` / `HAZ-*.md` frontmatter (preserving 0-indented/2-space-indented block lists and inline `[...]` lists), removes folded purely-structured and verified `no_spec_change` fragments, and atomically recompiles `spec_graph.json` + `SPEC_INDEX.md` (rolling back all writes if post-defrag validation or recompilation fails).
+  4. Any fragment carrying a non-empty prose body is **never** silently deleted or overwritten — it is reported in `manual_review_required` (exiting non-zero unless `--dry-run`) and skips disk mutation (including any co-located removal/append verbs) so repeated `--check-pending-fragments` and `--defrag` runs remain cleanly idempotent until an operator or LLM defrag pass folds the prose and removes the fragment.
+- `rule0/spec.py --repo-root . --fail-on-pending-fragments`: fails closed with `[SpecPendingFragments]` if any unmerged fragment remains in `<pending_dir>`.
+
+### Promotion-Gate SDID Sync (`rule0/train.py`)
+Opt in via `.agents/rule0.json` under `spec`:
+- `pending_dir`: default `"spec/pending"`
+- `enforce_declared_depends_on`: default `false` (automatically enables `--strict-undeclared-deps` in `--check-graph-imports`)
+- `enforce_polyglot_roots`: default `false` (automatically enables `--check-polyglot-roots` in `--check` / `--check-module-coverage` and promotion gates)
+- `enforce_promotion_sdid_gate`: default `false` (validates pending-fragment schemas during mid-sprint `rule0/train.py` sweeps without blocking on unmerged `<pending_dir>/*.md` — including mid-sprint `--merge-main` `origin/<default_branch> -> integrate/train` syncs — while reporting `promotion_sdid_gate_required: true` until `--check-promotion-gate` passes)
+
+Before promoting `integrate/train -> main`, run `rule0/train.py --check-promotion-gate [--check-api-drift] [--base-ref <default_ref>]` (standalone or combined with the final `--prs` sweep; note `--merge-main` only syncs `origin/<default_branch>` into `integrate/train` mid-sprint and never runs promotion gating). When `--check-promotion-gate` is passed, `rule0/train.py` runs `spec.py --check --check-index-fresh --check-graph-imports --strict-undeclared-deps --check-module-coverage [--disallow-ambiguous-ownership] --check-polyglot-roots --check-pending-fragments --fail-on-pending-fragments` (plus `--check-api-drift --base-ref <default_ref>` when `--check-api-drift` is passed), refusing promotion (and rolling back any combined sweep) if any check fails.
+
+---
+
+## 8. Opt-In Task-Scale Doc-Ceremony Calibration (Trial / Off by Default)
+
+Teams trialing lightweight specification ergonomics may calibrate **documentation ceremony** by task scale (`XS` vs `S` vs `M`/`L`) while keeping mechanical code and safety enforcement 100% uniform:
+
+> **Non-Negotiable Blast-Radius Rule:** **Blast radius — never line count — governs safety gates.** A 1-line edit can take down a production service, widen an authorization boundary, or reintroduce a mitigated failure mode. **Rule 0 AST checks (`rule0/guard.py --check`), diff guards (`--check-diff`), unit-test & timing audits (`rule0/test_audit.py`), architectural import boundaries (`--check-graph-imports`), and Layer 6 `HAZ-*` hazard invariants are NEVER skipped or relaxed for small changes.**
+
+| Scale | When Applicable (Blast-Radius Checked First) | Required Mechanical Safety Gates | Recommended Opt-In Spec Ceremony |
+| :--- | :--- | :--- | :--- |
+| **`XS`** | Internal refactor, bugfix, test addition, or doc polish with **zero** behavioral contract, threshold, wire-format, or invariant change | **Full** Rule 0 AST + `--check-diff` + unit tests + `--check-graph-imports` + `HAZ-*` checks (never skipped) | Diff-SHA-256-bound `kind: no_spec_change` fragment in `spec/pending/<slug>.md` (`diff_sha256` + `rationale`) when `--check-api-drift` / promotion SDID gates are active; escalate to `S` or `M`/`L` if even 1 line alters an external invariant |
+| **`S`** | Scoped capability extension, constant/threshold update, or retiring a resolved trigger within an existing node boundary | **Full** Rule 0 AST + `--check-diff` + unit tests + `--check-graph-imports` + `HAZ-*` checks | `kind: delta` fragment in `spec/pending/<slug>.md` (structured appends or `resolve_reopen_triggers` / `remove_anti_specs` / `remove_evidence_refs` pruning folded via `rule0/spec.py --defrag`), or direct leaf `CAP-*` / `CONTRACT-*` update |
+| **`M` / `L`** | New architectural node, cross-boundary dependency change, unresolved A/B trade-off, or safety-critical state-machine change | **Full** Rule 0 AST + `--check-diff` + unit tests + `--check-graph-imports` + `HAZ-*` checks | Update `system_graph.json` + `CAP-*` / `CONTRACT-*` / `DEC-*` ADR (use `status: pending_decision` or `open_questions` + `rule0/spec.py --elicit-decision <DEC-ID>` for human calls), review `HAZ-*`, and run a **Cold Clean-Room Rebuild Audit** (Section 5) |
+
+---
+
+## 9. Opt-In `spec_first` Mode, Tighter AST Drift, `verification_tests` Promotion & Accepted-Spec Amendments
+
+Repositories default to two-stroke exploratory SDID (`spec.workflow_mode: "iterative"`), preserving zero breaking changes for existing projects. Regulated, safety-critical, or high-assurance repositories can opt into a stricter 3-phase **Spec-First → Implement → Reconcile** lifecycle in `.agents/rule0.json`:
+
+### Workflow Modes (`spec.workflow_mode` & `spec.spec_first_tiers`)
+- **`"iterative"` (default):** Exploratory two-stroke SDID (explore/measure first, distill and synchronize specs in the same PR or via `spec/pending/` + `--defrag` before promotion). `--check-spec-first` is a clean no-op unless explicitly forced.
+- **`"spec_first"` (opt-in):** Production capabilities must land their design spec (`CAP-*`, `DEC-*`, `CONTRACT-*`, including `status: provisional`) on the base branch **before** implementation begins:
+  - `spec.spec_first_tiers` *(optional list of `system_graph.json` tiers, e.g. `["core", "runtime"]`; default `[]` = all tiers)* scopes Spec-First enforcement to high-assurance tiers while leaving exploratory scripts outside `rule0.strict_src_dirs` and exempt tiers unblocked.
+  - `spec.enforce_pre_edit_context` *(optional boolean or `null`; default `null` auto-enables in `spec_first` mode and disables in `iterative` mode)* enforces session-cached `PreToolUse` `--context-for` surfacing (and `[SpecUnmappedTarget]` blocking on unmapped `strict_src_dirs` modules) on file-editing tools and `queue create` / local `gh issue create`, while `rule0/queue.py create` injects `## SDID Context` for all issue types (`feat`, `bug`, `fix`, `ops`) when target files are declared (`DEC-020`).
+
+### Tighter AST Drift Detection (`--check-api-drift --base-ref <ref>`)
+In addition to newly added top-level public functions/classes and modified `UPPER_SNAKE_CASE` constants, `--check-api-drift` detects inside owned `module_globs`:
+- **Function/method default-parameter changes (`default_param`):** Any addition, removal, or value change to default arguments (`defaults` / `kw_defaults`) on public top-level functions and public methods (including `__init__` / `__call__`) of public classes (e.g. flipping `=False` to `=True`, changing numeric/string/`None`/tuple defaults).
+- **Enum & allowlist constant drift (`enum`, `const`, `allowlist`):** Additions, removals, or value renames in module-level `Enum` / `IntEnum` / `StrEnum` / `Flag` members, and additions/modifications/removals of module-level `UPPER_SNAKE_CASE` `Tuple` / `frozenset` / `set` allowlists.
+
+### `verification_tests` Promotion Gate & Accepted-Spec Amendments (`--check-accepted-amendments`)
+- **`verification_tests` promotion gate (`[SpecVerificationTests]`):** Enforced across `--base-ref <ref>` in both `--check --base-ref <ref>` and `--check-accepted-amendments --base-ref <ref>`. Any `CAP-*.md` or `DEC-*.md` transitioning `status: provisional -> accepted` (or any Layer-6 `HAZ-*.md` transitioning `status: open -> mitigated`) fails closed unless `verification_tests` is non-empty and every listed path resolves strictly inside `--repo-root` and exists on disk (plus non-empty `evidence_refs` on `DEC-*`).
+- **Accepted-spec amendment surfacing (`amended_accepted_specs`):** `rule0/spec.py --repo-root . --check-accepted-amendments --base-ref <ref> [--fail-on-unacked-accepted-amendment] [--json]` distinguishes conformance promotions (`conformance_promotions`) from mutations to already-`accepted` specs (`amended_accepted_specs`). For every already-`accepted` spec modified relative to `merge-base`, it checks the diff and any targeting `spec/pending/*.md` fragments for evidence-backed rationale (`run:<id>`, an existing repo-confined `test:<path>`, or a referenced `reopen_trigger`), surfacing `has_evidence_rationale` and `rationale_signals` in JSON output and failing closed with `[SpecAcceptedAmendment]` when `--fail-on-unacked-accepted-amendment` is passed without rationale.
+
+---
+
+## 10. Tamper-Evident Compliance Snapshots & Tag-Verified `spec_version` (`DEC-007`)
+
+For regulated, safety-critical, or milestone-audited repositories, `rule0/spec.py` (implemented in `rule0/_spec_snapshot.py`) separates three orthogonal identifiers and exports reproducible point-in-time audit bundles:
+
+- **`spec_tree_sha256`:** Canonical SHA-256 over sorted `<file_sha256>  <relpath>\n` lines covering all `spec/` files (excluding transient `SDID_SNAPSHOT.md`, `SDID_SNAPSHOT.json`, `SHA256SUMS.txt`, `SDID_SNAPSHOT*.tar.gz`, and `snapshots.jsonl`). Never hand-edited, independent of wall-clock timestamps, and invariant across code-only commits.
+- **`spec_version` (optional SemVer in `spec/architecture/system_graph.json`):** Bound to a `spec-v<spec_version>` Git tag. `rule0/spec.py --repo-root . --verify-spec-version [--ref <sha|tag>]` fails closed with `[SpecVersionDrift]` if `spec_tree_sha256` differs from the matching `spec-v<spec_version>` (or latest `spec-v*`) tag without bumping `spec_version` strictly higher.
+- **Provenance tuple:** Full 40-char `git_commit_sha`, exact `git_tag` (when pointing at the commit, with `tag_type`: `signed` | `annotated` | `lightweight`), `rule0_version`, and `schema_version`.
+- **Export & offline audit bundle:** `rule0/spec.py --repo-root . --export-snapshot [--output-dir <dir>] [--ref <sha|tag>] [--allow-dirty] [--snapshot-archive [PATH]] [--snapshot-ledger [PATH]]`:
+  - Refuses dirty working trees by default (`[SpecSnapshotDirtyTree]`); `--allow-dirty` marks `"certified": false` and `"dirty": true`.
+  - Reads committed Git tree objects for `--ref <sha|tag>` via `git ls-tree`/`git cat-file --batch` and path-validated `git archive` so historical snapshots reproduce byte-identically across timestamps.
+  - Embeds the full validation receipt (`--check`, `--check-index-fresh`, `--check-graph-imports`, `--check-module-coverage`, `--verify-ledger` when applicable, `--fail-on-pending-fragments`, and `spec_version_check`) into deterministic `SDID_SNAPSHOT.md` and `SDID_SNAPSHOT.json`.
+  - `--snapshot-archive` produces a byte-deterministic `.tar.gz` (`mtime=0`, `uid/gid=0`, sorted paths) alongside `SHA256SUMS.txt`; `--snapshot-ledger` appends certified snapshot digests only to `spec/snapshots.jsonl` (failing closed on uncertified snapshots or corrupt JSONL).
+
+---
+
+## 11. Opt-In Design Development Primitives & Mixed-Mode Scoping
+
+Repositories that combine straightforward engineering components with empirical ML/simulation/research subsystems opt into Design Development **orthogonally** (zero breaking change and byte-identical `spec_graph.json` / `SPEC_INDEX.md` when unused):
+
+1. **Apparatus vs. Embodiment Separation (`spec.probe_dirs`):** Declare disposable probe, simulator, or offline eval directories in `spec.probe_dirs` (mechanically enforced disjoint from `strict_src_dirs`). Files in `probe_dirs` are exempt from `module_globs` coverage and `spec_first` embodiment friction while remaining governed by Rule 0 honesty, `env_provenance`, and experiment ledger logging.
+2. **Per-Node Track Scoping (`development_track`):** Any node in `spec/architecture/system_graph.json` may declare `"development_track": "engineering" | "research"` (default `"engineering"`). Use `--node <id>` on `--stale-decisions` and `--design-maturity` to inspect or gate research subsystems without adding overhead to engineering nodes.
+3. **Opt-In Layer 7 Governed Evaluation Contracts (`spec/evals/EVAL-*.md`):** Auto-discovered when `spec/evals/` exists (or configured via `spec.evals_dir`). Captures `eval_suite`, `eval_kind`, `grounding`, disjoint `valid_for`/`invalid_for` domain scopes, `measures_metrics`, `watch_paths` (`env_world_sha256` drift binding), `anti_specs` (*how not to measure*), and optional `hard_case_slices`, `calibration_evidence`, and `supersedes` lineage.
+4. **4-Mode Decision Resolution & Goal-Gap Tracking on `DEC-*`:** Optional `resolution_mode` (`human_choice` | `needs_data` | `metric_then_human` | `auto_by_metric`), `eval_ref`, structured `project_goals` (`<metric> >=|<=|>|< <num>`), `objective`, `tie_breaker`, `min_margin`, `best_so_far`, and `regime_graduation`. Fails closed if `auto_by_metric` tries to accept a `below_goal` candidate without per-regime graduation or attempts to close release-blocking decisions on `synthetic`/`uncalibrated_sim` grounding.
+5. **Mechanical Cascade Staleness & Epistemic Maturity:**
+   - `sdid spec --stale-decisions [--node <id>] [--json]` classifies decisions into `below_goal`, `stale` (`watch_paths` hash drift or superseded `EVAL-*`/`DEC-*`), `blocked_upstream`, `ready_to_eval`, `provisional`, and `resolved`.
+   - `sdid spec --design-maturity [--node <id>] [--fail-on-unverified-assumptions] [--json]` summarizes assumption-only decisions, grounding tiers, hard-case slices, and node tracks.
+

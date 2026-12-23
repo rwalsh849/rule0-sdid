@@ -1,0 +1,1175 @@
+"""Fail-closed Spec-Driven Iterative Development (SDID) validator and deterministic index compiler.
+
+Pure Python standard library (`>= 3.12`) enforcing the 5-layer clean-room `spec/` architecture
+plus optional Layer 6 Hazard / FMEA registries:
+  1. `spec/architecture/system_graph.json` (acyclic DAG, tier allowlist, forbidden dependencies)
+  2. `spec/schemas/*.schema.json` (finite JSON Schema objects with title, type, properties)
+  3. `spec/capabilities/CAP-*.md` (YAML-subset frontmatter, required H2 sections, path-safe refs)
+  4. `spec/decisions/DEC-*.md` (evidence_refs, reopen_triggers, anti_specs, ledger verification)
+  5. `spec/contracts/` + deterministic compiled `spec/spec_graph.json` and `spec/SPEC_INDEX.md`
+  6. `spec/hazards/HAZ-*.md` *(optional)* (severity/status FMEA invariants, `--hazards`, `--context-for`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Sequence, Set
+
+sys.dont_write_bytecode = True
+
+if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
+    if _THIS_ROOT not in sys.path:
+        sys.path.insert(0, _THIS_ROOT)
+
+from sdid._spec_diff_audits import (
+    audit_accepted_spec_amendments_impl,
+    audit_spec_api_drift_impl,
+    audit_spec_first_diff_impl,
+)
+from sdid._spec_evals import (
+    analyze_design_maturity,
+    analyze_stale_decisions,
+    render_design_maturity_markdown,
+    render_stale_decisions_markdown,
+    validate_eval_decision_cross_links,
+    validate_evals,
+)
+from sdid._spec_validators import (
+    CAP_REQUIRED_FRONTMATTER_KEYS as CAP_REQUIRED_FRONTMATTER_KEYS,
+    CAP_REQUIRED_HEADINGS as CAP_REQUIRED_HEADINGS,
+    DEC_REQUIRED_FRONTMATTER_KEYS as DEC_REQUIRED_FRONTMATTER_KEYS,
+    DEC_REQUIRED_HEADINGS as DEC_REQUIRED_HEADINGS,
+    HAZ_REQUIRED_FRONTMATTER_KEYS as HAZ_REQUIRED_FRONTMATTER_KEYS,
+    NODE_REQUIRED_KEYS as NODE_REQUIRED_KEYS,
+    TYPED_EVIDENCE_PREFIXES as TYPED_EVIDENCE_PREFIXES,
+    VALID_DECISION_STATUSES as VALID_DECISION_STATUSES,
+    VALID_HAZARD_SEVERITIES as VALID_HAZARD_SEVERITIES,
+    VALID_HAZARD_STATUSES as VALID_HAZARD_STATUSES,
+    VALID_TIERS as VALID_TIERS,
+    build_coverage,
+    collect_pending_decisions,
+    resolve_ledger_paths,
+    validate_capabilities,
+    validate_cross_links,
+    validate_decisions,
+    validate_hazards,
+    validate_schemas,
+    validate_system_graph,
+)
+from sdid._spec_analysis import (
+    HAZARD_SEVERITY_ORDER as _HAZARD_SEVERITY_ORDER,
+    audit_spec_graph_imports_impl,
+    audit_spec_module_coverage_impl,
+    audit_unmapped_source_roots_impl,
+    build_spec_context_from_validated,
+    group_hazards_by_node as _group_hazards_by_node,
+    match_module_glob as match_module_glob,
+    render_compiled_index,
+    render_context_markdown,
+    render_hazards_markdown,
+)
+from sdid._spec_brownfield import (
+    handle_scaffold_missing_caps_cli,
+    scaffold_missing_caps_impl,
+    validate_brownfield_spec_ratchet,
+)
+from sdid._spec_decision_meta import (
+    build_reopen_triggers_from_validated,
+    compute_spec_fingerprint as compute_spec_fingerprint,
+    record_cli_context_receipts as _record_cli_context_receipts,
+    render_reopen_triggers_markdown,
+)
+from sdid._spec_parity import (
+    parity_disk_cache_session,
+)
+from sdid._spec_pending import (
+    check_no_pending_fragments_impl,
+    compute_pending_diff_sha256 as compute_pending_diff_sha256,
+    compute_spec_diff_sha256 as compute_spec_diff_sha256,
+    defrag_pending_fragments_impl,
+    elicit_decision_impl,
+    render_elicit_decision_markdown,
+    validate_pending_fragments_impl,
+)
+from sdid._spec_snapshot import (
+    add_snapshot_args,
+    handle_snapshot_cli,
+    load_ledger_outcomes,
+    validate_snapshot_args,
+    validate_snapshot_ledger_if_present,
+)
+from sdid._spec_yaml import (
+    SpecGuardError,
+    ensure_path_inside_root as _ensure_path_inside_root,
+    parse_yaml_subset_frontmatter as parse_yaml_subset_frontmatter,
+    resolve_inside_root,
+)
+from sdid.config import ProjectConfig, infer_friction_source, load_config, record_friction_event
+
+
+def validate_spec(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
+    use_cache: bool = True,
+) -> Dict[str, Any]:
+    """Validate all 5 core layers (plus optional Layer 6 `hazards/`) of `spec/` fail-closed."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    eff_hazards_dir = hazards_dir if hazards_dir is not None else cfg.spec.hazards_dir
+    errors: List[str] = []
+
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="CLI")
+    except SpecGuardError as exc:
+        return {
+            "ok": False,
+            "errors": [f"[SpecDir] {exc}"],
+            "repo_root": root.as_posix(),
+            "spec_dir": eff_spec_dir,
+        }
+
+    if not spec_path.is_dir():
+        return {
+            "ok": False,
+            "errors": [f"[SpecDir] Spec directory does not exist: {spec_path.relative_to(root).as_posix()}"],
+            "repo_root": root.as_posix(),
+            "spec_dir": spec_path.relative_to(root).as_posix(),
+        }
+
+    spec_rel = spec_path.relative_to(root).as_posix()
+    ledger_files = resolve_ledger_paths(
+        root,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        cfg=cfg,
+        errors=errors,
+    )
+    ledger_outcomes: Optional[Dict[str, Set[str]]] = (
+        load_ledger_outcomes(ledger_files, errors, cfg=cfg) if ledger_files is not None else None
+    )
+    validate_snapshot_ledger_if_present(spec_path, root, spec_rel, errors)
+
+    with parity_disk_cache_session(root, enabled=bool(use_cache and cfg.rule0.use_ast_cache)):
+        nodes_by_id = validate_system_graph(spec_path, root, spec_rel, errors)
+        schemas_by_path = validate_schemas(spec_path, root, spec_rel, errors)
+        caps, contracts = validate_capabilities(spec_path, root, spec_rel, nodes_by_id, schemas_by_path, errors)
+        decs = validate_decisions(spec_path, root, spec_rel, ledger_outcomes, errors)
+        hazards, haz_contracts = validate_hazards(
+            spec_path,
+            root,
+            spec_rel,
+            nodes_by_id,
+            caps,
+            decs,
+            errors,
+            configured_hazards_dir=eff_hazards_dir,
+        )
+        evals = validate_evals(root, spec_path, cfg, errors, use_cache=use_cache)
+    contracts.update(haz_contracts)
+
+    contracts_dir = spec_path / "contracts"
+    if contracts_dir.exists() or contracts_dir.is_symlink():
+        try:
+            resolved_contracts_dir, _ = _ensure_path_inside_root(
+                contracts_dir, root, source=f"{spec_rel}/contracts"
+            )
+            if resolved_contracts_dir.is_dir():
+                for cf in sorted(resolved_contracts_dir.iterdir()):
+                    if cf.name.startswith("."):
+                        continue
+                    try:
+                        resolved_cf, rel_cf = _ensure_path_inside_root(
+                            cf, root, source=f"{spec_rel}/contracts/{cf.name}"
+                        )
+                    except SpecGuardError as exc:
+                        errors.append(f"[Contracts] {exc}")
+                        continue
+                    if resolved_cf.is_file():
+                        contracts.add(rel_cf)
+        except SpecGuardError as exc:
+            errors.append(f"[Contracts] {exc}")
+
+    validate_cross_links(nodes_by_id, caps, decs, errors)
+    validate_eval_decision_cross_links(decs, evals, errors)
+    validate_brownfield_spec_ratchet(nodes_by_id, caps, decs, cfg, errors)
+    coverage = build_coverage(caps, decs)
+    pending_decisions = collect_pending_decisions(decs)
+
+    result: Dict[str, Any] = {
+        "ok": not errors,
+        "errors": errors,
+        "repo_root": root.as_posix(),
+        "spec_dir": spec_rel,
+        "nodes": {k: nodes_by_id[k] for k in sorted(nodes_by_id)},
+        "schemas": {k: schemas_by_path[k] for k in sorted(schemas_by_path)},
+        "capabilities": {k: caps[k] for k in sorted(caps)},
+        "decisions": {k: decs[k] for k in sorted(decs)},
+        "contracts": sorted(contracts),
+        "hazards": {k: hazards[k] for k in sorted(hazards)},
+        "coverage": coverage,
+        "pending_decisions": pending_decisions,
+    }
+    if evals:
+        result["evals"] = {k: evals[k] for k in sorted(evals)}
+    return result
+
+
+def compile_index(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Validate `spec/` and deterministically write `spec/spec_graph.json` and `spec/SPEC_INDEX.md`."""
+    validated = validate_spec(
+        repo_root,
+        spec_dir=spec_dir,
+        hazards_dir=hazards_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=config,
+    )
+    if not validated["ok"]:
+        return {"ok": False, "errors": validated["errors"], "written": []}
+
+    root = Path(repo_root).resolve()
+    spec_path = root / validated["spec_dir"]
+    graph_json, index_md = render_compiled_index(validated)
+    try:
+        graph_out, graph_rel = _ensure_path_inside_root(
+            spec_path / "spec_graph.json", root, source=f"{validated['spec_dir']}/spec_graph.json"
+        )
+        index_out, index_rel = _ensure_path_inside_root(
+            spec_path / "SPEC_INDEX.md", root, source=f"{validated['spec_dir']}/SPEC_INDEX.md"
+        )
+    except SpecGuardError as exc:
+        return {"ok": False, "errors": [f"[CompileIndex] {exc}"], "written": []}
+
+    for out_path, content in ((graph_out, graph_json), (index_out, index_md)):
+        fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp_path, out_path)
+        except Exception:  # rule0-ok: clean up temp index file before re-raising
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass  # rule0-ok: best-effort cleanup while propagating original error
+            raise
+    return {
+        "ok": True,
+        "errors": [],
+        "written": [graph_rel, index_rel],
+    }
+
+
+def check_index_fresh(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
+    use_cache: bool = True,
+) -> Dict[str, Any]:
+    """Fail closed if `spec/spec_graph.json` or `spec/SPEC_INDEX.md` is missing or stale."""
+    validated = validate_spec(
+        repo_root,
+        spec_dir=spec_dir,
+        hazards_dir=hazards_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=config,
+        use_cache=use_cache,
+    )
+    if not validated["ok"]:
+        return {"ok": False, "errors": validated["errors"], "stale_files": []}
+
+    root = Path(repo_root).resolve()
+    spec_path = root / validated["spec_dir"]
+    expected_json, expected_md = render_compiled_index(validated)
+
+    errors: List[str] = []
+    stale: List[str] = []
+    for fname, expected in (("spec_graph.json", expected_json), ("SPEC_INDEX.md", expected_md)):
+        candidate = spec_path / fname
+        fallback_rel = f"{validated['spec_dir']}/{fname}"
+        try:
+            fpath, rel = _ensure_path_inside_root(candidate, root, source=fallback_rel)
+        except SpecGuardError as exc:
+            stale.append(fallback_rel)
+            errors.append(f"[IndexFreshness] {exc}")
+            continue
+        if not fpath.is_file():
+            stale.append(rel)
+            errors.append(f"[IndexFreshness] Missing compiled index file: {rel}")
+            continue
+        try:
+            actual = fpath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            stale.append(rel)
+            errors.append(f"[IndexFreshness] Unreadable compiled index file {rel}: {exc}")
+            continue
+        if actual != expected:
+            stale.append(rel)
+            errors.append(f"[IndexFreshness] Stale compiled index file (re-run --compile-index): {rel}")
+
+    return {"ok": not errors, "errors": errors, "stale_files": stale}
+
+
+def audit_spec_graph_imports(
+    repo_root: Path, *, spec_dir: Optional[str] = None, config: Optional[ProjectConfig] = None, strict_undeclared_deps: Optional[bool] = None,
+) -> List[str]:
+    """Enforce `system_graph.json` `forbidden_deps` (and optional strict `depends_on`) against Python AST imports."""
+    return audit_spec_graph_imports_impl(
+        repo_root, validate_system_graph_fn=validate_system_graph, spec_dir=spec_dir, config=config, strict_undeclared_deps=strict_undeclared_deps,
+    )
+
+
+def validate_pending_fragments(
+    repo_root: Path, *, spec_dir: Optional[str] = None, pending_dir: Optional[str] = None, base_ref: Optional[str] = None, config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Validate all per-PR fragments under `<pending_dir>` fail-closed."""
+    return validate_pending_fragments_impl(
+        repo_root, validate_spec_fn=validate_spec, spec_dir=spec_dir, pending_dir=pending_dir, base_ref=base_ref, config=config,
+    )
+
+
+def check_no_pending_fragments(
+    repo_root: Path, *, spec_dir: Optional[str] = None, pending_dir: Optional[str] = None, config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed with `[SpecPendingFragments]` if any unmerged fragment remains in `<pending_dir>`."""
+    return check_no_pending_fragments_impl(repo_root, spec_dir=spec_dir, pending_dir=pending_dir, config=config)
+
+
+def defrag_pending_fragments(
+    repo_root: Path, *, spec_dir: Optional[str] = None, pending_dir: Optional[str] = None, base_ref: Optional[str] = None, dry_run: bool = False, config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Fold pending fragments in Git merge/commit order into `spec/` and recompile indexes."""
+    return defrag_pending_fragments_impl(
+        repo_root, validate_spec_fn=validate_spec, compile_index_fn=compile_index, spec_dir=spec_dir, pending_dir=pending_dir, base_ref=base_ref, dry_run=dry_run, config=config,
+    )
+
+
+def elicit_decision(
+    repo_root: Path,
+    decision_id: str,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Build a structured 3-question elicitation card payload for a `pending_decision` ADR or `DEC-*` `open_questions`."""
+    validated = validate_spec(
+        repo_root,
+        spec_dir=spec_dir,
+        hazards_dir=hazards_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=config,
+    )
+    return elicit_decision_impl(decision_id, validated)
+
+
+def audit_spec_api_drift(
+    repo_root: Path, *, base_ref: str, spec_dir: Optional[str] = None, no_spec_change_manifest: Optional[Path | str] = None, config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed when `<merge-base>..HEAD` adds public API symbols, mutates defaults/enums, or modifies constants without spec sync."""
+    return audit_spec_api_drift_impl(
+        repo_root, base_ref=base_ref, validate_spec_fn=validate_spec, spec_dir=spec_dir, no_spec_change_manifest=no_spec_change_manifest, config=config,
+    )
+
+
+def audit_spec_first_diff(
+    repo_root: Path, *, base_ref: Optional[str] = None, spec_dir: Optional[str] = None, config: Optional[ProjectConfig] = None, force: bool = False, use_cache: bool = True,
+) -> List[str]:
+    """Fail closed with `[SpecFirstMissingSpec]` when `spec_first` mode adds unspec'd modules or public symbols."""
+    return audit_spec_first_diff_impl(
+        repo_root, validate_spec_fn=validate_spec, base_ref=base_ref, spec_dir=spec_dir, config=config, force=force, use_cache=use_cache,
+    )
+
+
+def scaffold_missing_caps(
+    repo_root: Path, *, spec_dir: Optional[str] = None, target_nodes: Sequence[str] = (), dry_run: bool = False, config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Generate `status: provisional` `CAP-NNN.md` stubs for `caps=0` nodes (`DEC-018`)."""
+    return scaffold_missing_caps_impl(
+        repo_root, validate_system_graph_fn=validate_system_graph, compile_index_fn=compile_index,
+        spec_dir=spec_dir, target_nodes=target_nodes, dry_run=dry_run, config=config,
+    )
+
+
+def audit_accepted_spec_amendments(
+    repo_root: Path, *, base_ref: str, spec_dir: Optional[str] = None, hazards_dir: Optional[str] = None, config: Optional[ProjectConfig] = None, fail_on_unacked: bool = False,
+) -> Dict[str, Any]:
+    """Audit `provisional -> accepted` / `open -> mitigated` promotions and already-`accepted` spec amendments."""
+    return audit_accepted_spec_amendments_impl(
+        repo_root, base_ref=base_ref, validate_spec_fn=validate_spec, spec_dir=spec_dir, hazards_dir=hazards_dir, config=config, fail_on_unacked=fail_on_unacked,
+    )
+
+
+def audit_unmapped_source_roots(
+    repo_root: Path, *, spec_dir: Optional[str] = None, config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed when top-level polyglot source roots carry unmapped non-Python source files."""
+    return audit_unmapped_source_roots_impl(
+        repo_root, validate_system_graph_fn=validate_system_graph, spec_dir=spec_dir, config=config,
+    )
+
+
+def audit_spec_module_coverage(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+    check_ambiguous: Optional[bool] = None,
+) -> List[str]:
+    """Fail closed when source modules under `rule0.strict_src_dirs` lack `system_graph.json` ownership."""
+    return audit_spec_module_coverage_impl(
+        repo_root,
+        validate_system_graph_fn=validate_system_graph,
+        spec_dir=spec_dir,
+        config=config,
+        check_ambiguous=check_ambiguous,
+    )
+
+
+def query_spec_context(
+    repo_root: Path,
+    targets: Sequence[str],
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    include_bodies: bool = False,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Return the minimal SDID subgraph relevant to one or more file paths or spec IDs."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+
+    if not targets:
+        return {
+            "ok": False,
+            "errors": ["[ContextQuery] At least one --context-for target is required"],
+            "spec_dir": eff_spec_dir,
+        }
+
+    validated = validate_spec(
+        root,
+        spec_dir=eff_spec_dir,
+        hazards_dir=hazards_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=cfg,
+    )
+    if not validated["ok"]:
+        return {
+            "ok": False,
+            "errors": validated["errors"],
+            "spec_dir": validated["spec_dir"],
+        }
+    return build_spec_context_from_validated(
+        root,
+        targets,
+        validated,
+        include_bodies=include_bodies,
+    )
+
+
+def query_reopen_triggers(
+    repo_root: Path,
+    targets: Sequence[str] = (),
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
+    use_cache: bool = True,
+) -> Dict[str, Any]:
+    """Return active `DEC-*` and Layer-6 `HAZ-*` `reopen_triggers` (optionally scoped to `--context-for` targets)."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+
+    validated = validate_spec(
+        root,
+        spec_dir=eff_spec_dir,
+        hazards_dir=hazards_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=cfg,
+        use_cache=use_cache,
+    )
+    return build_reopen_triggers_from_validated(
+        root, validated, targets=targets, context_builder=build_spec_context_from_validated
+    )
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="rule0 Spec-Driven Iterative Development (SDID) Guard & Index Compiler")
+    parser.add_argument("--repo-root", type=str, default=".", help="Target repository root")
+    parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json")
+    parser.add_argument(
+        "--spec-dir",
+        type=str,
+        default=None,
+        help="Spec directory relative to --repo-root (default: from rule0.json or 'spec')",
+    )
+    parser.add_argument(
+        "--hazards-dir",
+        type=str,
+        default=None,
+        help="Optional Layer 6 hazards directory relative to --repo-root (default: spec.hazards_dir or <spec_dir>/hazards if present)",
+    )
+    parser.add_argument("--check", action="store_true", help="Validate all 5 core clean-room spec layers (and optional Layer 6 hazards) fail-closed")
+    parser.add_argument("--hazards", action="store_true", help="Emit subsystem-grouped Hazard / FMEA safety-case readout")
+    parser.add_argument("--compile-index", action="store_true", help="Write spec_graph.json and SPEC_INDEX.md")
+    parser.add_argument("--check-index-fresh", action="store_true", help="Verify compiled index files match spec/")
+    parser.add_argument(
+        "--ledger-path",
+        action="append",
+        default=[],
+        help="JSONL experiment ledger path or glob (repeatable)",
+    )
+    parser.add_argument(
+        "--verify-ledger",
+        action="store_true",
+        help="Auto-discover ledger path(s) from .agents/rule0.json (spec.ledger_paths or ledger.default_ledger_relpath)",
+    )
+    parser.add_argument("--check-graph-imports", action="store_true", help="Enforce system_graph.json forbidden_deps against Python AST imports using node module_globs")
+    parser.add_argument("--strict-undeclared-deps", action="store_true", help="With --check-graph-imports, also fail closed on cross-node imports not declared in depends_on")
+    parser.add_argument("--check-api-drift", action="store_true", help="Fail closed when owned modules add public functions/classes, mutate defaults/enums, or change UPPER_SNAKE_CASE constants without spec sync")
+    parser.add_argument("--check-spec-first", action="store_true", help="In spec.workflow_mode='spec_first', fail closed if new strict_src_dirs modules or public symbols lack a pre-existing spec at --base-ref")
+    parser.add_argument("--check-accepted-amendments", action="store_true", help="Audit provisional->accepted/open->mitigated verification_tests promotions and surface amended already-accepted specs against --base-ref")
+    parser.add_argument("--fail-on-unacked-accepted-amendment", action="store_true", help="With --check-accepted-amendments, fail closed if an already-accepted spec changed without evidence-backed rationale")
+    parser.add_argument("--base-ref", type=str, default=None, help="Base git ref for --check (transition gate), --check-api-drift, --check-spec-first, --check-accepted-amendments, --check-pending-fragments, or --defrag (resolved via git merge-base <ref> HEAD)")
+    parser.add_argument("--no-spec-change-manifest", type=str, default=None, help="Optional diff-SHA-256-bound JSON manifest acknowledging no_spec_change (default: <spec_dir>/.sdid_ack.json)")
+    parser.add_argument("--check-polyglot-roots", action="store_true", help="Fail closed when top-level polyglot source roots contain unmapped non-Python source files")
+    parser.add_argument("--pending-dir", type=str, default=None, help="Pending fragments directory relative to --repo-root (default: spec.pending_dir or <spec_dir>/pending)")
+    parser.add_argument("--check-pending-fragments", action="store_true", help="Validate per-PR pending spec fragments under <pending_dir> fail-closed")
+    parser.add_argument("--fail-on-pending-fragments", action="store_true", help="Fail closed with [SpecPendingFragments] if any unmerged fragment remains in <pending_dir>")
+    parser.add_argument("--defrag", action="store_true", help="Fold pending fragments in Git merge/commit order into spec/ and recompile indexes")
+    parser.add_argument("--scaffold-missing-caps", action="store_true", help="Generate status: provisional CAP-*.md stubs for system_graph.json nodes with empty capabilities (DEC-018)")
+    parser.add_argument("--nodes", nargs="+", default=None, metavar="NODE_ID", help="With --scaffold-missing-caps, restrict scaffolding to explicit unspec'd node ID(s)")
+    parser.add_argument("--dry-run", action="store_true", help="With --defrag or --scaffold-missing-caps, preview operations without modifying files")
+    parser.add_argument(
+        "--check-module-coverage",
+        action="store_true",
+        help="Fail closed if any source module under rule0.strict_src_dirs matches 0 nodes in system_graph.json",
+    )
+    parser.add_argument(
+        "--disallow-ambiguous-ownership",
+        action="store_true",
+        help="With --check-module-coverage, also fail closed if any module matches > 1 node in system_graph.json",
+    )
+    parser.add_argument("--coverage-report", action="store_true", help="Report reconstructed source_issues/source_prs")
+    parser.add_argument(
+        "--pending-decisions",
+        action="store_true",
+        help="List unresolved pending_decision ADRs and open_questions with active defaults and blocking_for",
+    )
+    parser.add_argument(
+        "--fail-on-blocking-decisions",
+        choices=("preprod", "release"),
+        default=None,
+        help="Fail closed (exit 1) if any pending_decision or open_question has blocking_for equal to the given milestone",
+    )
+    parser.add_argument(
+        "--elicit-decision",
+        type=str,
+        default=None,
+        metavar="DEC_ID",
+        help="Render a structured 3-question human-alignment elicitation card for a pending_decision ADR or DEC-* with open_questions",
+    )
+    parser.add_argument(
+        "--context-for",
+        action="append",
+        default=[],
+        metavar="PATH_OR_ID",
+        help="Return minimal SDID subgraph (nodes, capabilities, decisions, anti_specs, open_questions, forbidden_deps) relevant to a file path, node ID, CAP ID, or DEC ID (repeatable)",
+    )
+    parser.add_argument(
+        "--include-bodies",
+        action="store_true",
+        help="With --context-for, also inline Markdown bodies of matched CAP-* and DEC-* files",
+    )
+    parser.add_argument(
+        "--reopen-triggers",
+        action="store_true",
+        help="Return active DEC-* and HAZ-* reopen_triggers (optionally scoped by --context-for)",
+    )
+    parser.add_argument(
+        "--stale-decisions",
+        action="store_true",
+        help="Classify DEC-* decisions into below_goal, stale (watch_paths drift or superseded), blocked_upstream, ready_to_eval, and resolved",
+    )
+    parser.add_argument(
+        "--design-maturity",
+        action="store_true",
+        help="Report epistemic design maturity across nodes (development_track), assumptions, grounding tiers, and hard-case slices",
+    )
+    parser.add_argument(
+        "--fail-on-unverified-assumptions",
+        action="store_true",
+        help="With --design-maturity, fail closed if accepted decisions rely on assumption-only evidence or weak grounding",
+    )
+    parser.add_argument(
+        "--node",
+        default=None,
+        help="Scope --stale-decisions or --design-maturity to a single system_graph.json node ID",
+    )
+    add_snapshot_args(parser)
+    parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.disallow_ambiguous_ownership and not args.check_module_coverage:
+        parser.error("--disallow-ambiguous-ownership requires --check-module-coverage")
+    if args.strict_undeclared_deps and not args.check_graph_imports:
+        parser.error("--strict-undeclared-deps requires --check-graph-imports")
+    if args.check_api_drift and not args.base_ref:
+        parser.error("--check-api-drift requires --base-ref")
+    if args.check_spec_first and not args.base_ref:
+        parser.error("--check-spec-first requires --base-ref")
+    if args.check_accepted_amendments and not args.base_ref:
+        parser.error("--check-accepted-amendments requires --base-ref")
+    if args.fail_on_unacked_accepted_amendment and not args.check_accepted_amendments:
+        parser.error("--fail-on-unacked-accepted-amendment requires --check-accepted-amendments")
+    if args.base_ref and not (
+        args.check
+        or args.check_api_drift
+        or args.check_spec_first
+        or args.check_accepted_amendments
+        or args.check_pending_fragments
+        or args.defrag
+    ):
+        parser.error(
+            "--base-ref requires --check, --check-api-drift, --check-spec-first, "
+            "--check-accepted-amendments, --check-pending-fragments, or --defrag"
+        )
+    if args.no_spec_change_manifest and not args.check_api_drift:
+        parser.error("--no-spec-change-manifest requires --check-api-drift")
+    if args.nodes is not None and not args.scaffold_missing_caps:
+        parser.error("--nodes requires --scaffold-missing-caps")
+    if args.dry_run and not (args.defrag or args.scaffold_missing_caps):
+        parser.error("--dry-run requires --defrag or --scaffold-missing-caps")
+    if args.include_bodies and (not args.context_for or args.reopen_triggers):
+        parser.error("--include-bodies requires --context-for without --reopen-triggers")
+    if args.fail_on_unverified_assumptions and not args.design_maturity:
+        parser.error("--fail-on-unverified-assumptions requires --design-maturity")
+    if args.node is not None and not (args.stale_decisions or args.design_maturity):
+        parser.error("--node requires --stale-decisions or --design-maturity")
+    validate_snapshot_args(parser, args)
+
+    if not any(
+        [
+            args.check,
+            args.hazards,
+            args.compile_index,
+            args.check_index_fresh,
+            args.scaffold_missing_caps,
+            args.coverage_report,
+            args.check_graph_imports,
+            args.check_module_coverage,
+            args.check_api_drift,
+            args.check_spec_first,
+            args.check_accepted_amendments,
+            args.check_polyglot_roots,
+            args.check_pending_fragments,
+            args.fail_on_pending_fragments,
+            args.defrag,
+            args.pending_decisions,
+            args.fail_on_blocking_decisions is not None,
+            args.elicit_decision is not None,
+            args.verify_spec_version,
+            args.export_snapshot,
+            args.verify_snapshot_ledger is not None,
+            bool(args.context_for),
+            args.reopen_triggers,
+            args.stale_decisions,
+            args.design_maturity,
+        ]
+    ):
+        parser.error(
+            "Specify at least one action: --check, --hazards, --compile-index, --check-index-fresh, "
+            "--scaffold-missing-caps, --coverage-report, --check-graph-imports, --check-module-coverage, "
+            "--check-api-drift, --check-spec-first, --check-accepted-amendments, --check-polyglot-roots, "
+            "--check-pending-fragments, --fail-on-pending-fragments, --defrag, "
+            "--pending-decisions, --fail-on-blocking-decisions, --elicit-decision, --reopen-triggers, or --context-for"
+        )
+
+    root = Path(args.repo_root).resolve()
+    cfg = load_config(root, config_path=Path(args.config) if args.config else None)
+    eff_spec_dir = args.spec_dir if args.spec_dir is not None else cfg.spec.spec_dir
+    exit_code = 0
+    json_payload: Dict[str, Any] = {"ok": True}
+    spec_friction_msgs: List[str] = []
+
+    if (
+        args.check
+        or args.hazards
+        or args.coverage_report
+        or args.pending_decisions
+        or args.fail_on_blocking_decisions is not None
+        or args.stale_decisions
+        or args.design_maturity
+    ):
+        res = validate_spec(
+            root,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+            use_cache=not args.no_cache,
+        )
+        if args.check and args.base_ref and res["ok"]:
+            trans = audit_accepted_spec_amendments(
+                root,
+                base_ref=args.base_ref,
+                spec_dir=eff_spec_dir,
+                hazards_dir=args.hazards_dir,
+                config=cfg,
+                fail_on_unacked=False,
+            )
+            if not trans["ok"]:
+                res = dict(res, ok=False, errors=[*res["errors"], *trans["errors"]])
+        if not res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(res["errors"])
+        if args.check:
+            if args.json:
+                json_payload["check"] = {
+                    "ok": res["ok"],
+                    "errors": res["errors"],
+                    "counts": {
+                        "nodes": len(res.get("nodes", {})),
+                        "schemas": len(res.get("schemas", {})),
+                        "capabilities": len(res.get("capabilities", {})),
+                        "decisions": len(res.get("decisions", {})),
+                        "contracts": len(res.get("contracts", [])),
+                        "hazards": len(res.get("hazards", {})),
+                        "pending_decisions": len(res.get("pending_decisions", [])),
+                    },
+                }
+            else:
+                if res["ok"]:
+                    haz_n = len(res.get("hazards", {}))
+                    haz_suffix = f", {haz_n} hazards" if haz_n > 0 else ""
+                    print(
+                        f"OK: {len(res['nodes'])} nodes, {len(res['schemas'])} schemas, "
+                        f"{len(res['capabilities'])} capabilities, {len(res['decisions'])} decisions{haz_suffix} validated in {res['spec_dir']}"
+                    )
+                else:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+
+        if args.hazards:
+            haz_map = res.get("hazards") or {}
+            by_node = _group_hazards_by_node(haz_map)
+            haz_items = sorted(
+                haz_map.values(),
+                key=lambda h: (_HAZARD_SEVERITY_ORDER.get(h["severity"], 99), h["id"]),
+            )
+            if args.json:
+                json_payload["hazards"] = {
+                    "ok": res["ok"],
+                    "errors": res["errors"],
+                    "count": len(haz_items),
+                    "by_node": by_node,
+                    "items": haz_items,
+                }
+            else:
+                if not res["ok"] and not args.check:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+                print(render_hazards_markdown(res))
+
+        if args.coverage_report:
+            cov = res.get("coverage", {"source_issues": [], "source_prs": [], "issue_count": 0, "pr_count": 0})
+            if args.json:
+                json_payload["coverage_report"] = {"ok": res["ok"], "errors": res["errors"], **cov}
+            else:
+                if not res["ok"] and not args.check:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+                print(
+                    f"Coverage: {cov['issue_count']} source_issues {cov['source_issues']}, "
+                    f"{cov['pr_count']} source_prs {cov['source_prs']}"
+                )
+
+        if args.pending_decisions:
+            pending = list(res.get("pending_decisions") or ())
+            if args.json:
+                json_payload["pending_decisions"] = {
+                    "ok": res["ok"],
+                    "errors": res["errors"],
+                    "count": len(pending),
+                    "items": pending,
+                }
+            else:
+                if not res["ok"] and not args.check:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+                if not pending:
+                    print("OK: 0 pending decisions or open questions.")
+                else:
+                    print(f"Pending decisions & open questions ({len(pending)}):")
+                    for item in pending:
+                        ti = f" [tracking_issue: {item['tracking_issue']}]" if item.get("tracking_issue") else ""
+                        print(
+                            f"- {item['decision_id']} ({item['kind']}:{item['item_id']}) "
+                            f"[blocking_for={item['blocking_for']}] {item['summary']} "
+                            f"| default_in_code: {item['default_in_code']} "
+                            f"| options: {'; '.join(item['options'])}{ti}"
+                        )
+
+        if args.fail_on_blocking_decisions is not None:
+            target = args.fail_on_blocking_decisions
+            pending = list(res.get("pending_decisions") or ())
+            blockers = [item for item in pending if item.get("blocking_for") == target]
+            if blockers:
+                exit_code = 1
+            if args.json:
+                json_payload["blocking_decisions"] = {
+                    "ok": res["ok"] and not blockers,
+                    "errors": res["errors"],
+                    "blocking_for": target,
+                    "count": len(blockers),
+                    "items": blockers,
+                }
+            else:
+                if not res["ok"] and not args.check and not args.pending_decisions:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+                if not blockers:
+                    print(f"OK: 0 decisions blocking '{target}'.")
+                else:
+                    for item in blockers:
+                        ti = f" [tracking_issue: {item['tracking_issue']}]" if item.get("tracking_issue") else ""
+                        print(
+                            f"BLOCKING DECISION ({target}): {item['decision_id']} "
+                            f"({item['kind']}:{item['item_id']}) {item['summary']} "
+                            f"| default_in_code: {item['default_in_code']}{ti}"
+                        )
+
+        if args.stale_decisions:
+            if not res["ok"]:
+                st_res: Dict[str, Any] = {"ok": False, "errors": res["errors"]}
+            else:
+                try:
+                    st_res = analyze_stale_decisions(root, res, cfg, node_filter=args.node)
+                except SpecGuardError as exc:
+                    st_res = {"ok": False, "errors": [str(exc)]}
+                    exit_code = 1
+            if args.json:
+                json_payload["stale_decisions"] = st_res
+            elif st_res.get("ok"):
+                print(render_stale_decisions_markdown(st_res))
+            else:
+                for err in st_res.get("errors") or ():
+                    print(f"SPEC VIOLATION: {err}")
+
+        if args.design_maturity:
+            if not res["ok"]:
+                dm_res: Dict[str, Any] = {"ok": False, "errors": res["errors"]}
+            else:
+                try:
+                    dm_res = analyze_design_maturity(
+                        root,
+                        res,
+                        cfg,
+                        node_filter=args.node,
+                        fail_on_unverified_assumptions=args.fail_on_unverified_assumptions,
+                    )
+                    if not dm_res["ok"]:
+                        exit_code = 1
+                except SpecGuardError as exc:
+                    dm_res = {"ok": False, "errors": [str(exc)]}
+                    exit_code = 1
+            if args.json:
+                json_payload["design_maturity"] = dm_res
+            elif "nodes" in dm_res:
+                print(render_design_maturity_markdown(dm_res))
+            else:
+                for err in dm_res.get("errors") or ():
+                    print(f"SPEC VIOLATION: {err}")
+
+    if args.compile_index:
+        comp = compile_index(
+            root,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+        )
+        if not comp["ok"]:
+            exit_code = 1
+        if args.json:
+            json_payload["compile_index"] = comp
+        else:
+            if comp["ok"]:
+                print(f"Compiled index files: {', '.join(comp['written'])}")
+            else:
+                for err in comp["errors"]:
+                    print(f"SPEC VIOLATION: {err}")
+
+    if args.check_index_fresh:
+        fresh = check_index_fresh(
+            root,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+            use_cache=not args.no_cache,
+        )
+        if not fresh["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(fresh["errors"])
+        if args.json:
+            json_payload["check_index_fresh"] = fresh
+        else:
+            if fresh["ok"]:
+                print("OK: spec_graph.json and SPEC_INDEX.md are fresh.")
+            else:
+                for err in fresh["errors"]:
+                    print(f"INDEX STALE: {err}")
+
+    def _record_audit(key: str, violations: List[str], ok_msg: str) -> None:
+        nonlocal exit_code
+        if violations:
+            exit_code = 1
+            spec_friction_msgs.extend(violations)
+        if args.json:
+            json_payload[key] = {"ok": not violations, "violations": violations}
+        elif not violations:
+            print(ok_msg)
+        else:
+            for v in violations:
+                print(f"SPEC VIOLATION: {v}")
+
+    if args.check_graph_imports:
+        _record_audit(
+            "check_graph_imports",
+            audit_spec_graph_imports(root, spec_dir=eff_spec_dir, config=cfg, strict_undeclared_deps=True if args.strict_undeclared_deps else None),
+            f"OK: 0 spec forbidden_deps import violations in {root}",
+        )
+    if args.check_api_drift:
+        _record_audit(
+            "check_api_drift",
+            audit_spec_api_drift(root, base_ref=args.base_ref, spec_dir=eff_spec_dir, no_spec_change_manifest=args.no_spec_change_manifest, config=cfg),
+            f"OK: 0 spec API/constant drift violations against {args.base_ref}",
+        )
+    if args.check_spec_first:
+        _record_audit(
+            "check_spec_first",
+            audit_spec_first_diff(root, base_ref=args.base_ref, spec_dir=eff_spec_dir, config=cfg, use_cache=not args.no_cache),
+            f"OK: 0 spec_first violations against {args.base_ref}",
+        )
+    if args.check_accepted_amendments:
+        am_res = audit_accepted_spec_amendments(
+            root,
+            base_ref=args.base_ref,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            config=cfg,
+            fail_on_unacked=args.fail_on_unacked_accepted_amendment,
+        )
+        if not am_res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(am_res["errors"])
+        if args.json:
+            json_payload["check_accepted_amendments"] = am_res
+        else:
+            for err in am_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+            for item in am_res["amended_accepted_specs"]:
+                rat_state = "evidenced" if item["has_evidence_rationale"] else "unacked"
+                print(f"AMENDED ACCEPTED SPEC ({rat_state}): {item['id']} ({item['path']})")
+            if am_res["ok"]:
+                print(
+                    f"OK: {len(am_res['conformance_promotions'])} conformance promotion(s), "
+                    f"{len(am_res['amended_accepted_specs'])} amended accepted spec(s) against {args.base_ref}"
+                )
+    if args.check_polyglot_roots or (cfg.spec.enforce_polyglot_roots and (args.check or args.check_module_coverage)):
+        _record_audit(
+            "check_polyglot_roots",
+            audit_unmapped_source_roots(root, spec_dir=eff_spec_dir, config=cfg),
+            f"OK: 0 unmapped polyglot source root violations in {root}",
+        )
+    if args.check_module_coverage:
+        _record_audit(
+            "check_module_coverage",
+            audit_spec_module_coverage(root, spec_dir=eff_spec_dir, config=cfg, check_ambiguous=True if args.disallow_ambiguous_ownership else None),
+            f"OK: 0 spec module coverage violations in {root}",
+        )
+    if args.check_pending_fragments:
+        p_res = validate_pending_fragments(root, spec_dir=eff_spec_dir, pending_dir=args.pending_dir, base_ref=args.base_ref, config=cfg)
+        if not p_res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(p_res["errors"])
+        if args.json:
+            json_payload["check_pending_fragments"] = p_res
+        elif p_res["ok"]:
+            print(f"OK: {len(p_res['fragments'])} pending fragment(s) validated in {p_res['pending_dir']}")
+        else:
+            for err in p_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+    if args.fail_on_pending_fragments:
+        _record_audit(
+            "fail_on_pending_fragments",
+            check_no_pending_fragments(root, spec_dir=eff_spec_dir, pending_dir=args.pending_dir, config=cfg),
+            f"OK: 0 pending fragments remain in {args.pending_dir or cfg.spec.pending_dir}",
+        )
+    if args.defrag:
+        d_res = defrag_pending_fragments(root, spec_dir=eff_spec_dir, pending_dir=args.pending_dir, base_ref=args.base_ref, dry_run=args.dry_run, config=cfg)
+        if not d_res["ok"]:
+            exit_code = 1
+        if args.json:
+            json_payload["defrag"] = d_res
+        else:
+            for err in d_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+            for item in d_res["manual_review_required"]:
+                print(f"MANUAL REVIEW REQUIRED: {item['path']} (targets={item['targets']}): {item['reason']}")
+            if d_res["ok"]:
+                mode = "DRY RUN" if args.dry_run else "DEFRAG OK"
+                print(f"{mode}: folded={len(d_res['folded_fragments'])}, cleared_no_spec_change={len(d_res['cleared_no_spec_change'])}, manual_review={len(d_res['manual_review_required'])}")
+
+    if args.elicit_decision is not None:
+        el_res = elicit_decision(
+            root,
+            args.elicit_decision,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+        )
+        if not el_res["ok"]:
+            exit_code = 1
+        if args.json:
+            json_payload["elicit_decision"] = el_res
+        elif el_res["ok"]:
+            print(render_elicit_decision_markdown(el_res))
+        else:
+            for err in el_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+
+    if args.reopen_triggers:
+        rt_res = query_reopen_triggers(
+            root,
+            targets=args.context_for,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+            use_cache=not args.no_cache,
+        )
+        if not rt_res["ok"]:
+            exit_code = 1
+        if args.json:
+            json_payload["reopen_triggers"] = rt_res
+        elif rt_res["ok"]:
+            print(render_reopen_triggers_markdown(rt_res))
+        else:
+            for err in rt_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+
+    if args.context_for and not args.reopen_triggers:
+        ctx = query_spec_context(
+            root,
+            args.context_for,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            include_bodies=args.include_bodies,
+            config=cfg,
+        )
+        if not ctx["ok"]:
+            exit_code = 1
+        else:
+            eff_haz_dir = args.hazards_dir if args.hazards_dir is not None else cfg.spec.hazards_dir
+            _record_cli_context_receipts(root, ctx, spec_dir=eff_spec_dir, hazards_dir=eff_haz_dir)
+        if args.json:
+            json_payload["context_for"] = ctx
+        else:
+            if ctx["ok"]:
+                print(render_context_markdown(ctx))
+            else:
+                for err in ctx["errors"]:
+                    print(f"SPEC VIOLATION: {err}")
+
+    if args.verify_spec_version or args.export_snapshot or args.verify_snapshot_ledger is not None:
+        snap_rc = handle_snapshot_cli(
+            args, root, eff_spec_dir, cfg, json_payload,
+            validate_spec_fn=validate_spec, check_index_fresh_fn=check_index_fresh,
+            audit_graph_imports_fn=audit_spec_graph_imports, audit_module_coverage_fn=audit_spec_module_coverage,
+            check_no_pending_fragments_fn=check_no_pending_fragments,
+        )
+        if snap_rc != 0:
+            exit_code = 1
+
+    if args.scaffold_missing_caps:
+        if handle_scaffold_missing_caps_cli(args, root, eff_spec_dir, cfg, json_payload, scaffold_fn=scaffold_missing_caps) != 0:
+            exit_code = 1
+
+    if args.json:
+        json_payload["ok"] = exit_code == 0
+        print(json.dumps(json_payload, indent=2, ensure_ascii=False, allow_nan=False))
+
+    if any((args.check, args.check_index_fresh, args.check_graph_imports, args.check_api_drift, args.check_spec_first, args.check_accepted_amendments, args.check_polyglot_roots, args.check_module_coverage, args.check_pending_fragments, args.fail_on_pending_fragments, args.verify_snapshot_ledger is not None)):
+        record_friction_event(root, source=infer_friction_source(), tool="spec", outcome="fail" if exit_code else "pass", messages=spec_friction_msgs, default_code="SpecViolation", config=cfg)
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
