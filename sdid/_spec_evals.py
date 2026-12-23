@@ -185,7 +185,7 @@ def resolve_evals_dir(
     errors: List[str],
 ) -> Optional[Path]:
     """Resolve optional Layer 7 `spec/evals/` directory (auto-discovered only when present)."""
-    explicit = cfg.spec.evals_dir
+    explicit = getattr(cfg.spec, "evals_dir", None)
     if explicit is not None and str(explicit).strip():
         try:
             ep = resolve_inside_root(str(explicit), root, field="spec.evals_dir", source="config")

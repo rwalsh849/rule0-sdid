@@ -1089,7 +1089,10 @@ class SdidPlugin(_Rule0PluginBase):
         use_cache: bool = True,
     ) -> List[str]:
         root = Path(repo_root).resolve()
-        config = coerce_project_config(config, root)
+        try:
+            config = coerce_project_config(config, root)
+        except ValueError as exc:
+            return [f"[LedgerAuditFailClosed] Invalid plugin configuration: {exc}"]
         violations: List[str] = []
         if config.spec.enforce_graph_imports:
             violations.extend(audit_spec_graph_imports(root, config=config))
