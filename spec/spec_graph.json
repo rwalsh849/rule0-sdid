@@ -161,7 +161,7 @@
         "Never make `development_track` a required key on `system_graph.json` nodes or alter compiled `spec_graph.json` / `SPEC_INDEX.md` bytes for classic SDID repositories that omit it",
         "Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code"
       ],
-      "blocking_for": "preprod",
+      "blocking_for": "none",
       "capabilities": [
         "CAP-002"
       ],
@@ -181,7 +181,7 @@
       ],
       "path": "spec/decisions/DEC-002.md",
       "reopen_triggers": [
-        "Human decision resolves rwalsh849/rule0#224 before tagging public `sdid v0.1.0`",
+        "Human decision resolves rwalsh849/rule0#224 in a post-`v0.1.0` release",
         "Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary"
       ],
       "source_issues": [
@@ -273,7 +273,7 @@
   ],
   "pending_decisions": [
     {
-      "blocking_for": "preprod",
+      "blocking_for": "none",
       "decision_id": "DEC-002",
       "default_in_code": "Optional `development_track` in `{\"engineering\", \"research\"}` on `system_graph.json` nodes (defaults implicitly to `\"engineering\"` and omitted from compiled `spec_graph.json` when undeclared)",
       "item_id": "DEC-002",

@@ -30,7 +30,7 @@
 | ID | Title | Status | Capabilities | Evidence Refs | Reopen Triggers |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `DEC-001` | Standalone Twin-Loop SDID Architecture with Orthogonal Opt-In Design Development and Rule0Plugin Interoperability | `accepted` | CAP-001, CAP-002, CAP-003 | doc:standards/EVAL_AND_OUTPUT_AUDIT.md, doc:standards/EXPERIMENT_LEDGER.md, doc:standards/ML_HILL_CLIMBING.md, doc:standards/SDID.md | Empirical adoption shows structured flat goal constraints need multi-dimensional Pareto dominance or statistical confidence interval schemas; Cross-node operating_envelope budget rollups require non-additive aggregation operators beyond linear sum and min/max bounds |
-| `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `pending_decision` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0#224 | Human decision resolves rwalsh849/rule0#224 before tagging public `sdid v0.1.0`; Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
+| `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `pending_decision` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0#224 | Human decision resolves rwalsh849/rule0#224 in a post-`v0.1.0` release; Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
 
 ### Decision Lineage & Operating Envelopes
 
@@ -42,7 +42,7 @@
 
 | Decision ID | Kind | Item | Blocking For | Default In Code | Options | Tracking Issue |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `DEC-002` | `pending_decision` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `preprod` | Optional `development_track` in `{"engineering", "research"}` on `system_graph.json` nodes (defaults implicitly to `"engineering"` and omitted from compiled `spec_graph.json` when undeclared) | Option A (Recommended): Keep optional `development_track` (`engineering` \| `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes; Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` (`eval_ref`/`resolution_mode`) and `spec.probe_dirs`; Option C: Support a 3-value `development_track` (`engineering` \| `research` \| `hybrid`) for single nodes mixing strict embodiment code and active empirical research | rwalsh849/rule0#224 |
+| `DEC-002` | `pending_decision` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `none` | Optional `development_track` in `{"engineering", "research"}` on `system_graph.json` nodes (defaults implicitly to `"engineering"` and omitted from compiled `spec_graph.json` when undeclared) | Option A (Recommended): Keep optional `development_track` (`engineering` \| `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes; Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` (`eval_ref`/`resolution_mode`) and `spec.probe_dirs`; Option C: Support a 3-value `development_track` (`engineering` \| `research` \| `hybrid`) for single nodes mixing strict embodiment code and active empirical research | rwalsh849/rule0#224 |
 
 ## Anti-Spec Registry
 

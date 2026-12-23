@@ -3206,9 +3206,18 @@ class TestSpecPendingFragmentsAndDefrag(unittest.TestCase):
 
     def test_defrag_no_spec_change_requires_base_ref_rejects_stale_and_hands_off_sdid_ack_to_promotion_gate(self) -> None:
         try:
+            from rule0.plugins import (
+                register_builtin_plugin_factory,
+                unregister_builtin_plugin_factory,
+            )
             from rule0.train import main as train_main
         except ImportError:
             self.skipTest("rule0.train not installed in standalone sdid environment")
+
+        from sdid.rule0_plugin import create_plugin
+
+        register_builtin_plugin_factory("sdid", create_plugin)
+        self.addCleanup(unregister_builtin_plugin_factory, "sdid")
 
         for monorepo in (False, True):
             with self.subTest(monorepo=monorepo), tempfile.TemporaryDirectory() as td:
