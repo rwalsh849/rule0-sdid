@@ -1,0 +1,308 @@
+"""Unit tests for IP-Safe Requirements Assurance Brief (`CAP-004`, `DEC-003`, `rwalsh849/rule0-sdid#8`)."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from sdid._spec_assurance import audit_assurance_brief_for_leaks
+from sdid._spec_snapshot import compute_spec_tree_sha256
+from sdid.config import load_config
+from sdid.rule0_plugin import SdidPlugin
+from sdid.spec import (
+    compile_index,
+    export_assurance_brief,
+    main as spec_main,
+)
+
+
+def _git_init_and_commit(root: Path, msg: str = "chore: init") -> None:
+    subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-m", msg], check=True, capture_output=True)
+
+
+def _write_proprietary_spec_repo(root: Path) -> None:
+    (root / ".agents").mkdir(parents=True, exist_ok=True)
+    (root / ".agents" / "sdid.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "repo_name": "secret-project",
+                "rule0": {"scan_dirs": ["src", "probes"], "strict_src_dirs": ["src"]},
+                "spec": {
+                    "spec_dir": "spec",
+                    "probe_dirs": ["probes"],
+                    "enforce_numeric_bounds": True,
+                    "enforce_si_units": True,
+                    "ledger_paths": ["experiments/ledger.jsonl"],
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (root / "src" / "secret_algo").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "secret_algo" / "kalman_fusion.py").write_text("def fuse(x: float) -> float:\n    return x\n", encoding="utf-8")
+    (root / "probes").mkdir(parents=True, exist_ok=True)
+    (root / "probes" / "sweep.py").write_text("# probe\n", encoding="utf-8")
+    (root / "tests").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "test_fusion.py").write_text(
+        "import unittest\n\nclass TestFusion(unittest.TestCase):\n"
+        "    def test_ok(self) -> None:\n        self.assertTrue(True)\n"
+        "    def test_reject(self) -> None:\n        with self.assertRaises(ValueError):\n            raise ValueError('bad')\n",
+        encoding="utf-8",
+    )
+    for sub in ("architecture", "schemas", "capabilities", "decisions", "contracts", "hazards", "evals"):
+        (root / "spec" / sub).mkdir(parents=True, exist_ok=True)
+
+    (root / "spec" / "architecture" / "system_graph.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "spec_version": "1.2.0",
+                "nodes": [
+                    {
+                        "id": "hyper_secret_fusion_node",
+                        "name": "Proprietary Kalman Fusion Engine",
+                        "tier": "core",
+                        "development_track": "research",
+                        "public_summary": "Multi-sensor state estimation subsystem with bounded physical parameters.",
+                        "purpose": "Implements our confidential nonlinear EKF covariance tuning for custom optics.",
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                        "capabilities": ["CAP-001"],
+                        "module_globs": ["src/secret_algo/*.py"],
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (root / "spec" / "schemas" / "fusion.schema.json").write_text(
+        json.dumps(
+            {
+                "title": "SecretFusionParams",
+                "type": "object",
+                "properties": {
+                    "proprietary_gain_coeff": {
+                        "type": "number",
+                        "minimum": 0.1,
+                        "maximum": 2.5,
+                        "x-si-unit": "ratio",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (root / "spec" / "capabilities" / "CAP-001.md").write_text(
+        "---\nid: CAP-001\ntitle: Proprietary Nonlinear Optics Fusion\nstatus: implemented\n"
+        "owner_node: hyper_secret_fusion_node\ntier: core\n"
+        "public_summary: Real-time state estimation with formal fail-closed safety envelopes.\n"
+        "schemas: [spec/schemas/fusion.schema.json]\ndecisions: [DEC-001]\ncontracts: []\n"
+        "source_issues: []\nsource_prs: []\n"
+        "verification_tests: [tests/test_fusion.py::TestFusion::test_ok]\n"
+        "negative_verification_tests: [tests/test_fusion.py::TestFusion::test_reject]\n"
+        "---\n\n"
+        "## Purpose & Behavior\nUses secret_optics_kernel_v9 with magic_gain = 1.73 ratio to outperform competitors.\n\n"
+        "## Fail-Closed Invariants\nRejects diverging covariances immediately.\n\n"
+        "## Abstract Operator Affordances\nTelemetry stream.\n",
+        encoding="utf-8",
+    )
+    (root / "spec" / "evals" / "EVAL-001.md").write_text(
+        "---\nid: EVAL-001\ntitle: Confidential Field Flight Corpus\n"
+        "eval_suite: secret_flight_suite\neval_kind: ml_dataset\ngrounding: offline_real_data\n"
+        "valid_for: [precision]\ninvalid_for: [indoor_gps_denied]\n"
+        "measures_metrics: [recall_at_5]\nwatch_paths: [src/secret_algo/kalman_fusion.py]\n"
+        "hard_case_slices: [night_fog_glare, high_wind_shear]\n"
+        "anti_specs: ['Never evaluate on overlapping proprietary flight zones']\n"
+        "decisions: [DEC-001]\n---\n\n"
+        "## Protocol & Grounding\nEvaluated on proprietary flight telemetry dataset alpha_zeta_9.\n\n"
+        "## Anti-Specs (How Not to Measure)\n- Never leak flight zone splits.\n",
+        encoding="utf-8",
+    )
+    (root / "spec" / "decisions" / "DEC-001.md").write_text(
+        "---\nid: DEC-001\ntitle: Confidential Covariance Filter Architecture\nstatus: accepted\n"
+        "resolution_mode: metric_then_human\neval_ref: EVAL-001\n"
+        "project_goals: ['recall_at_5 >= 0.92']\n"
+        "evidence_refs: [run:run_secret_01]\n"
+        "reopen_triggers: ['Hardware sensor revision changes noise floor']\n"
+        "anti_specs: ['Never ship secret_optics_kernel_v9 without calibrated bench test']\n"
+        "capabilities: [CAP-001]\nsource_issues: []\nsource_prs: []\n"
+        "verification_tests: [tests/test_fusion.py::TestFusion::test_ok]\n"
+        "negative_verification_tests: [tests/test_fusion.py::TestFusion::test_reject]\n"
+        "---\n\n"
+        "## Context & Evidence\nProprietary internal benchmark notes comparing vendor X vs vendor Y.\n\n"
+        "## Decision\nSelected custom nonlinear filter.\n\n"
+        "## Anti-Specs (Do Not Rebuild)\n- Never relax bounds.\n",
+        encoding="utf-8",
+    )
+    (root / "spec" / "hazards" / "HAZ-001.md").write_text(
+        "---\nid: HAZ-001\ntitle: Confidential Sensor Saturation Fault\nseverity: critical\nstatus: mitigated\n"
+        "affected_nodes: [hyper_secret_fusion_node]\ncapabilities: [CAP-001]\n"
+        "mitigated_by_decisions: [DEC-001]\nmitigating_contracts: []\n"
+        "verification_tests: [tests/test_fusion.py::TestFusion::test_ok]\n"
+        "negative_verification_tests: [tests/test_fusion.py::TestFusion::test_reject]\n"
+        "reopen_triggers: ['New IMU firmware']\ntracking_issues: []\n---\n\n"
+        "## Failure Mode & Impact\nProprietary IMU saturation edge case details.\n\n"
+        "## Mechanical Mitigation\nClamps and trips fail-safe immediately.\n",
+        encoding="utf-8",
+    )
+    (root / "experiments").mkdir(parents=True, exist_ok=True)
+    (root / "experiments" / "ledger.jsonl").write_text(
+        json.dumps(
+            {
+                "run_id": "run_secret_01",
+                "eval_suite": "secret_flight_suite",
+                "status": "completed",
+                "metrics": {"recall_at_5": 0.96},
+                "split_provenance": {"zero_leakage_verified": True},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert compile_index(root)["ok"]
+
+
+class TestRequirementsAssuranceBrief(unittest.TestCase):
+    def test_assurance_brief_redaction_tiers_and_plugin_composition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _write_proprietary_spec_repo(root)
+            _git_init_and_commit(root, "chore: baseline clean proprietary repo")
+
+            expected_tree_sha = compute_spec_tree_sha256(root, spec_dir="spec")["spec_tree_sha256"]
+
+            # 1. Public tier: certified, bound to spec_tree_sha256, rich metrics, ZERO proprietary IP!
+            res_pub = export_assurance_brief(root, redaction_level="public")
+            self.assertTrue(res_pub["ok"], res_pub["errors"])
+            brief_pub = res_pub["brief"]
+            self.assertTrue(brief_pub["certified"])
+            self.assertEqual(brief_pub["cryptographic_binding"]["spec_tree_sha256"], expected_tree_sha)
+            self.assertEqual(brief_pub["cryptographic_binding"]["spec_version"], "1.2.0")
+            self.assertNotIn("git_commit_sha", brief_pub["cryptographic_binding"])
+            self.assertEqual(brief_pub["architecture"]["node_count"], 1)
+            self.assertEqual(brief_pub["requirements_and_decisions"]["three_way_parity"]["capability_parity_pct"], 100.0)
+            self.assertEqual(brief_pub["safety_and_bounds"]["hazard_count"], 1)
+            self.assertEqual(brief_pub["safety_and_bounds"]["hazard_mitigation_pct"], 100.0)
+            self.assertEqual(brief_pub["empirical_evaluation"]["eval_contract_count"], 1)
+            self.assertEqual(brief_pub["empirical_evaluation"]["hard_case_slice_count"], 2)
+            self.assertEqual(brief_pub["empirical_evaluation"]["split_audit_verified_runs"], 1)
+
+            combined_pub = res_pub["json_text"] + "\n" + res_pub["markdown"]
+            for secret in (
+                "hyper_secret_fusion_node",
+                "secret_algo",
+                "kalman_fusion.py",
+                "proprietary_gain_coeff",
+                "secret_optics_kernel_v9",
+                "secret_flight_suite",
+                "night_fog_glare",
+                "alpha_zeta_9",
+                "vendor X",
+                "CAP-001",
+                "DEC-001",
+                "HAZ-001",
+                "EVAL-001",
+            ):
+                self.assertNotIn(secret, combined_pub, f"Secret {secret!r} leaked into public brief!")
+
+            # 2. Partner tier: includes opt-in public_summary & git_commit_sha, still strips all secrets & IDs
+            res_partner = export_assurance_brief(root, redaction_level="partner")
+            self.assertTrue(res_partner["ok"], res_partner["errors"])
+            self.assertIn("git_commit_sha", res_partner["brief"]["cryptographic_binding"])
+            self.assertEqual(len(res_partner["brief"]["domain_summaries"]), 2)
+            self.assertIn("Multi-sensor state estimation subsystem", res_partner["markdown"])
+            self.assertNotIn("secret_optics_kernel_v9", res_partner["markdown"])
+            self.assertNotIn("kalman_fusion.py", res_partner["markdown"])
+
+            # 3. Auditor tier: includes opaque IDs/statuses/parity, still strips titles, bodies, paths, and thresholds
+            res_aud = export_assurance_brief(root, redaction_level="auditor")
+            self.assertTrue(res_aud["ok"], res_aud["errors"])
+            self.assertEqual(res_aud["brief"]["inventory"]["capabilities"][0]["id"], "CAP-001")
+            self.assertEqual(res_aud["brief"]["inventory"]["hazards"][0]["id"], "HAZ-001")
+            self.assertNotIn("Proprietary Nonlinear Optics Fusion", res_aud["json_text"])
+            self.assertNotIn("secret_optics_kernel_v9", res_aud["json_text"])
+            self.assertNotIn("kalman_fusion.py", res_aud["json_text"])
+
+            # 4. CLI --export-assurance-brief --output writes file cleanly & SdidPlugin.on_assurance_brief() works
+            out_file = root / "out_brief.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = spec_main(
+                    ["--repo-root", str(root), "--export-assurance-brief", "--redaction-level", "public", "--output", str(out_file)]
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertTrue(out_file.is_file())
+            self.assertIn(expected_tree_sha, out_file.read_text(encoding="utf-8"))
+            out_file.unlink()
+
+            plugin_res = SdidPlugin().on_assurance_brief(root, load_config(root), redaction_level="public")
+            self.assertIsNotNone(plugin_res)
+            self.assertTrue(plugin_res["ok"], plugin_res.get("errors"))
+            self.assertEqual(plugin_res["brief"]["cryptographic_binding"]["spec_tree_sha256"], expected_tree_sha)
+
+    def test_assurance_leak_guard_and_dirty_tree_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _write_proprietary_spec_repo(root)
+            _git_init_and_commit(root, "chore: baseline clean proprietary repo")
+
+            # 1. Dirty tree fails closed by default ([AssuranceDirtyTree]); --allow-dirty emits certified=False
+            (root / "probes" / "untracked_note.txt").write_text("dirty\n", encoding="utf-8")
+            res_dirty = export_assurance_brief(root, redaction_level="public", allow_dirty=False)
+            self.assertFalse(res_dirty["ok"])
+            self.assertTrue(any("[AssuranceDirtyTree]" in e for e in res_dirty["errors"]), res_dirty["errors"])
+
+            res_allow = export_assurance_brief(root, redaction_level="public", allow_dirty=True)
+            self.assertTrue(res_allow["ok"], res_allow["errors"])
+            self.assertFalse(res_allow["brief"]["certified"])
+            self.assertTrue(res_allow["brief"]["dirty"])
+
+            # 2. If a user accidentally puts a confidential term inside opt-in public_summary,
+            #    --forbid-terms-file fails closed and writes NOTHING to --output!
+            terms_file = root / "confidential_terms.txt"
+            terms_file.write_text("# confidential list\nMulti-sensor\n", encoding="utf-8")
+            blocked_out = root / "must_not_exist.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_leak = spec_main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--export-assurance-brief",
+                        "--redaction-level",
+                        "partner",
+                        "--allow-dirty",
+                        "--forbid-terms-file",
+                        str(terms_file),
+                        "--output",
+                        str(blocked_out),
+                    ]
+                )
+            self.assertEqual(rc_leak, 1, buf.getvalue())
+            self.assertIn("[AssuranceLeakGuard]", buf.getvalue())
+            self.assertFalse(blocked_out.exists())
+
+            # 3. Direct unit check of audit_assurance_brief_for_leaks rejects leaked paths and body excerpts
+            leaks = audit_assurance_brief_for_leaks(
+                ["Safe summary mentioning src/secret_algo/kalman_fusion.py accidentally"],
+                sensitive_corpus=[("module_glob", "src/secret_algo/kalman_fusion.py")],
+            )
+            self.assertEqual(len(leaks), 1)
+            self.assertIn("[AssuranceLeakGuard]", leaks[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

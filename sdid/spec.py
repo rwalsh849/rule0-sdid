@@ -30,6 +30,12 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
+from sdid._spec_assurance import (
+    VALID_ASSURANCE_FORMATS,
+    VALID_REDACTION_LEVELS,
+    build_requirements_assurance_brief,
+    load_forbid_terms_file,
+)
 from sdid._spec_diff_audits import (
     audit_accepted_spec_amendments_impl,
     audit_spec_api_drift_impl,
@@ -351,6 +357,30 @@ def check_index_fresh(
             errors.append(f"[IndexFreshness] Stale compiled index file (re-run --compile-index): {rel}")
 
     return {"ok": not errors, "errors": errors, "stale_files": stale}
+
+
+def export_assurance_brief(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    redaction_level: str = "public",
+    allow_dirty: bool = False,
+    forbid_terms: Sequence[str] = (),
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Build an allowlist-projected, IP-safe Requirements Assurance Brief bound to `spec_tree_sha256`."""
+    return build_requirements_assurance_brief(
+        repo_root,
+        validate_spec_fn=validate_spec,
+        check_index_fresh_fn=check_index_fresh,
+        audit_spec_graph_imports_fn=audit_spec_graph_imports,
+        audit_spec_module_coverage_fn=audit_spec_module_coverage,
+        spec_dir=spec_dir,
+        redaction_level=redaction_level,
+        allow_dirty=allow_dirty,
+        forbid_terms=forbid_terms,
+        config=config,
+    )
 
 
 def audit_probe_dir_imports(
@@ -682,6 +712,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enforce curated SI unit metadata on numeric Layer-2 JSON Schema properties and spec/ markdown threshold literals",
     )
+    parser.add_argument(
+        "--export-assurance-brief",
+        action="store_true",
+        help="Export a strict allowlist-projected, IP-safe Requirements Assurance Brief bound to spec_tree_sha256",
+    )
+    parser.add_argument(
+        "--redaction-level",
+        choices=VALID_REDACTION_LEVELS,
+        default="public",
+        help="With --export-assurance-brief, select allowlist tier: public (strictest), partner (opt-in public_summary), or auditor (opaque IDs)",
+    )
+    parser.add_argument(
+        "--format",
+        dest="assurance_format",
+        choices=VALID_ASSURANCE_FORMATS,
+        default="md",
+        help="With --export-assurance-brief, output format: md (default) or json",
+    )
+    parser.add_argument(
+        "--output",
+        dest="assurance_output",
+        default=None,
+        help="With --export-assurance-brief, write output atomically to PATH instead of stdout",
+    )
+    parser.add_argument(
+        "--forbid-terms-file",
+        default=None,
+        help="With --export-assurance-brief, fail closed if any confidential term from PATH appears in the brief",
+    )
     add_snapshot_args(parser)
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
@@ -728,6 +787,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--fail-on-unverified-assumptions requires --design-maturity")
     if args.node is not None and not (args.stale_decisions or args.design_maturity):
         parser.error("--node requires --stale-decisions or --design-maturity")
+    if (args.assurance_output is not None or args.forbid_terms_file is not None) and not args.export_assurance_brief:
+        parser.error("--output and --forbid-terms-file require --export-assurance-brief")
     validate_snapshot_args(parser, args)
 
     if not any(
@@ -759,6 +820,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.design_maturity,
             args.check_numeric_bounds,
             args.check_si_units,
+            args.export_assurance_brief,
         ]
     ):
         parser.error(
@@ -1187,6 +1249,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 for err in ctx["errors"]:
                     print(f"SPEC VIOLATION: {err}")
+
+    if args.export_assurance_brief:
+        try:
+            forbid_terms = load_forbid_terms_file(root, args.forbid_terms_file)
+        except SpecGuardError as exc:
+            ab_res: Dict[str, Any] = {"ok": False, "errors": [str(exc)]}
+        else:
+            ab_res = export_assurance_brief(
+                root,
+                spec_dir=eff_spec_dir,
+                redaction_level=args.redaction_level,
+                allow_dirty=bool(args.allow_dirty),
+                forbid_terms=forbid_terms,
+                config=cfg,
+            )
+        if not ab_res["ok"]:
+            exit_code = 1
+        elif args.assurance_output is not None:
+            out_path = Path(args.assurance_output)
+            target_p = out_path.resolve() if out_path.is_absolute() else (root / out_path).resolve()
+            target_p.parent.mkdir(parents=True, exist_ok=True)
+            use_json_fmt = args.assurance_format == "json" or args.json
+            target_p.write_text(ab_res["json_text"] if use_json_fmt else ab_res["markdown"], encoding="utf-8")
+
+        if args.json:
+            json_payload["assurance_brief"] = {
+                "ok": ab_res["ok"],
+                "errors": ab_res.get("errors", []),
+                **({"brief": ab_res["brief"]} if ab_res["ok"] else {}),
+                **({"output": str(args.assurance_output)} if ab_res["ok"] and args.assurance_output else {}),
+            }
+        elif not ab_res["ok"]:
+            for err in ab_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+        elif args.assurance_output is None:
+            print(ab_res["json_text"].rstrip() if args.assurance_format == "json" else ab_res["markdown"].rstrip())
+        else:
+            print(f"OK: Wrote IP-safe assurance brief ({args.redaction_level}) to {args.assurance_output}")
 
     if args.verify_spec_version or args.export_snapshot or args.verify_snapshot_ledger is not None:
         snap_rc = handle_snapshot_cli(

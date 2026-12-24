@@ -1453,6 +1453,30 @@ class SdidPlugin(_Rule0PluginBase):
         root = Path(repo_root).resolve()
         return compute_sdid_review_pack_pillars(root, coerce_project_config(config, root), context)
 
+    def on_assurance_brief(
+        self,
+        repo_root: Path,
+        config: Any,
+        *,
+        redaction_level: str = "public",
+        allow_dirty: bool = False,
+        forbid_terms: Sequence[str] = (),
+    ) -> Optional[Dict[str, Any]]:
+        from sdid.spec import export_assurance_brief
+
+        root = Path(repo_root).resolve()
+        cfg = coerce_project_config(config, root)
+        spec_dir = (root / cfg.spec.spec_dir).resolve()
+        if not spec_dir.is_dir():
+            return None
+        return export_assurance_brief(
+            root,
+            redaction_level=redaction_level,
+            allow_dirty=allow_dirty,
+            forbid_terms=forbid_terms,
+            config=cfg,
+        )
+
     def resolve_spec_cli(
         self,
         repo_root: Path,

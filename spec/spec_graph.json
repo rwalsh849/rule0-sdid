@@ -38,17 +38,17 @@
     {
       "anti_spec": "Never auto-excerpt internal CAP-*/DEC-*/HAZ-*/EVAL-* prose bodies, anti_specs, file paths, module_globs, or numeric thresholds into public or partner briefs",
       "decision_id": "DEC-003",
-      "status": "provisional"
+      "status": "accepted"
     },
     {
       "anti_spec": "Never generate an IP-safe assurance brief by regex-redacting or denylist-filtering a full SDID_SNAPSHOT (always project strictly from a typed per-tier allowlist)",
       "decision_id": "DEC-003",
-      "status": "provisional"
+      "status": "accepted"
     },
     {
       "anti_spec": "Never write an assurance brief to disk when post-render [AssuranceLeakGuard] detects a leaked path, excerpt, or caller-forbidden confidential term",
       "decision_id": "DEC-003",
-      "status": "provisional"
+      "status": "accepted"
     }
   ],
   "capabilities": [
@@ -137,6 +137,9 @@
         "DEC-003"
       ],
       "id": "CAP-004",
+      "negative_verification_tests": [
+        "tests/test_assurance_brief.py::TestRequirementsAssuranceBrief::test_assurance_leak_guard_and_dirty_tree_fail_closed"
+      ],
       "owner_node": "spec_engine",
       "path": "spec/capabilities/CAP-004.md",
       "schemas": [
@@ -146,9 +149,12 @@
         "rwalsh849/rule0-sdid#8"
       ],
       "source_prs": [],
-      "status": "provisional",
+      "status": "implemented",
       "tier": "domain",
-      "title": "IP-Safe Requirements Assurance Brief & Allowlist Redaction Engine"
+      "title": "IP-Safe Requirements Assurance Brief & Allowlist Redaction Engine",
+      "verification_tests": [
+        "tests/test_assurance_brief.py::TestRequirementsAssuranceBrief::test_assurance_brief_redaction_tiers_and_plugin_composition"
+      ]
     }
   ],
   "contracts": [],
@@ -299,12 +305,16 @@
       ],
       "evidence_refs": [
         "doc:standards/SDID.md",
-        "issue:rwalsh849/rule0-sdid#8"
+        "issue:rwalsh849/rule0-sdid#8",
+        "test:tests/test_assurance_brief.py"
       ],
       "extends": [
         "DEC-001"
       ],
       "id": "DEC-003",
+      "negative_verification_tests": [
+        "tests/test_assurance_brief.py::TestRequirementsAssuranceBrief::test_assurance_leak_guard_and_dirty_tree_fail_closed"
+      ],
       "path": "spec/decisions/DEC-003.md",
       "reopen_triggers": [
         "Enterprise compliance audits require a machine-verifiable zero-knowledge or Merkle-tree selective disclosure proof over individual CAP-*/HAZ-* leaves beyond a top-level spec_tree_sha256 commitment",
@@ -314,8 +324,11 @@
         "rwalsh849/rule0-sdid#8"
       ],
       "source_prs": [],
-      "status": "provisional",
-      "title": "Allowlist-Only Redaction Tiers, Cryptographic Binding & Post-Render Leak Guard for IP-Safe Assurance Briefs"
+      "status": "accepted",
+      "title": "Allowlist-Only Redaction Tiers, Cryptographic Binding & Post-Render Leak Guard for IP-Safe Assurance Briefs",
+      "verification_tests": [
+        "tests/test_assurance_brief.py::TestRequirementsAssuranceBrief::test_assurance_brief_redaction_tiers_and_plugin_composition"
+      ]
     }
   ],
   "nodes": [

@@ -256,6 +256,18 @@ def validate_system_graph(
                     )
                 else:
                     node_entry["development_track"] = track_val
+        if "public_summary" in raw_node and raw_node["public_summary"] is not None:
+            ok_ps, ps_val = _collect_field(
+                _require_nonempty_str,
+                raw_node["public_summary"],
+                field="public_summary",
+                source=node_src,
+                errors=errors,
+                prefix="[Architecture]",
+                default="",
+            )
+            if ok_ps:
+                node_entry["public_summary"] = ps_val
         nodes_by_id[nid] = node_entry
 
     for nid, node in sorted(nodes_by_id.items()):
@@ -514,6 +526,18 @@ def validate_capabilities(
             cap_entry["verification_tests"] = vtests
         if neg_vtests is not None:
             cap_entry["negative_verification_tests"] = neg_vtests
+        if "public_summary" in fm and fm["public_summary"] is not None:
+            ok_ps, ps_val = _collect_field(
+                _require_nonempty_str,
+                fm["public_summary"],
+                field="public_summary",
+                source=rel,
+                errors=errors,
+                prefix="[Capabilities]",
+                default="",
+            )
+            if ok_ps:
+                cap_entry["public_summary"] = ps_val
         caps[cid] = cap_entry
 
     return caps, contracts

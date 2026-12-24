@@ -294,3 +294,28 @@ For robotics, embedded, hardware-control, medical, industrial, and simulation re
 - **`spec.numeric_audit_ratchet`** *(optional repo-relative JSON baseline path, default `null`)*: Lists grandfathered `bounds_allowlist` and `units_allowlist` keys (`<schema_rel>#<pointer>`) for brownfield adoption so existing gaps can only shrink monotonically while every new or modified property must comply immediately.
 - **Cross-layer `--check-api-drift --base-ref <ref>` integration (`[SpecBoundsDrift]`):** When either toggle is enabled, modifying any schema property's numeric bounds or unit in a diff fails closed unless tests under `test_audit.test_dirs` are updated in lockstep with fail-closed negative boundary assertions (rejecting `< min`, `> max`, `NaN`/`Inf`, or `bool` rather than silently clamping), and strips brownfield ratchet exemptions from modified properties.
 
+---
+
+## 13. IP-Safe Requirements Assurance Briefs (`--export-assurance-brief`, `CAP-004`, `DEC-003`)
+
+While `--export-snapshot` produces a complete clean-room rebuild archive (`SDID_SNAPSHOT.*`) for internal audits or post-NDA certification, sharing a full snapshot externally exposes proprietary architecture, contracts, schemas, thresholds, and design trade-offs.
+
+Use `sdid spec --export-assurance-brief` to generate a **strict allowlist-projected, IP-safe executive dossier** proving the breadth, depth, safety rigor, and empirical verification maturity of `spec/` without disclosing IP:
+
+```bash
+sdid spec --repo-root . --export-assurance-brief \
+  [--redaction-level public|partner|auditor] \
+  [--format md|json] \
+  [--output ASSURANCE_BRIEF.md] \
+  [--forbid-terms-file confidential_terms.txt] \
+  [--allow-dirty]
+```
+
+- **Strict Allowlist-Only Redaction Tiers (Never Denylist-Only):**
+  - `public` *(default — investor/customer/website safe)*: Pure aggregate counts, coverage percentages, severity/grounding distributions, live gate pass/fail badges, and cryptographic `spec_tree_sha256` commitment. Zero node IDs, zero file paths/`module_globs`, zero titles/prose, zero schemas/contracts, zero numeric thresholds, zero `anti_specs`.
+  - `partner` *(BD / pre-NDA diligence)*: Adds `git_commit_sha` and strictly opt-in `public_summary` fields declared on `system_graph.json` nodes or `CAP-*` frontmatter (never falling back to internal titles or prose).
+  - `auditor` *(pre-NDA compliance inventory)*: Adds opaque IDs (`CAP-*`, `DEC-*`, `HAZ-*`, `EVAL-*`), statuses, parity booleans, and severity/grounding labels — still stripping all bodies, titles, paths, globs, schemas, anti-specs, and thresholds.
+- **Cryptographic Binding & Certification:** Binds every brief to `spec_tree_sha256` (matching `--export-snapshot`) so an NDA-bound auditor can later prove 1-to-1 correspondence against the full snapshot. Refuses dirty working trees (`[AssuranceDirtyTree]`) unless `--allow-dirty` is passed (marking `"certified": false`).
+- **Fail-Closed Leak Guard (`[AssuranceLeakGuard]`):** Audits the rendered Markdown and JSON before returning or writing to disk, failing closed if any repo path, `module_globs`, `watch_paths`, spec body prose, `anti_specs`, internal title/property (at `public`), or caller `--forbid-terms-file` term appears in the output.
+- **Unified `rule0` Composition:** When paired with `rule0`, `rule0 assurance-brief` invokes `SdidPlugin.on_assurance_brief()` automatically to merge code/test/air-gap posture with SDID requirements/safety/eval assurance in one IP-safe report.
+
