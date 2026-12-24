@@ -28,40 +28,106 @@ ASSURANCE_SCHEMA_VERSION = "1.0"
 VALID_REDACTION_LEVELS: Tuple[str, ...] = ("public", "partner", "auditor")
 VALID_ASSURANCE_FORMATS: Tuple[str, ...] = ("md", "json")
 
-# Common generic English/JSON tokens that should never cause false-positive schema-property leak flags
-_GENERIC_SCHEMA_PROP_WORDS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "version",
-        "properties",
-        "required",
-        "description",
-        "timestamp",
-        "metadata",
-        "category",
-        "priority",
-        "severity",
-        "capability",
-        "capabilities",
-        "decision",
-        "decisions",
-        "contract",
-        "contracts",
-        "verification",
-        "evaluation",
-        "grounding",
-        "architecture",
-        "engineering",
-        "research",
-        "redaction",
-        "compliance",
-        "certified",
-        "threshold",
-        "thresholds",
-        "minimum",
-        "maximum",
+def _build_static_template_tokens() -> frozenset[str]:
+    """Collect lowercase identifier tokens already present in the static brief template.
+
+    Auto-inferred short schema/node identifiers that coincide with our own fixed Markdown
+    headings or JSON schema keys (e.g. ``coverage``, ``architecture``, ``integrity``) must
+    not cause false-positive self-collisions, while caller ``--forbid-terms-file`` entries,
+    paths, titles, anti-specs, and proprietary field names remain strictly fail-closed.
+    """
+    empty_brief: Dict[str, Any] = {
+        "schema_version": ASSURANCE_SCHEMA_VERSION,
+        "redaction_level": "auditor",
+        "certified": True,
+        "dirty": False,
+        "sdid_version": "0.0.0",
+        "cryptographic_binding": {"spec_tree_sha256": "0" * 64, "spec_version": "0.0", "git_commit_sha": "0" * 40},
+        "gate_receipt": {
+            "spec_valid": True,
+            "index_fresh": True,
+            "graph_imports_clean": True,
+            "probe_isolation_clean": True,
+            "module_coverage_clean": True,
+            "zero_blocking_release_decisions": True,
+            "numeric_bounds_enforced": True,
+            "si_units_enforced": True,
+            "numeric_audit_clean": True,
+        },
+        "architecture": {
+            "node_count": 0,
+            "nodes_by_tier": {},
+            "nodes_by_track": {},
+            "schema_count": 0,
+            "contract_count": 0,
+            "dependency_edges": 0,
+            "forbidden_edges": 0,
+            "probe_isolation_enabled": True,
+        },
+        "requirements_and_decisions": {
+            "capability_count": 0,
+            "capabilities_by_status": {},
+            "capabilities_by_tier": {},
+            "decision_count": 0,
+            "decisions_by_status": {},
+            "decisions_by_resolution_mode": {},
+            "three_way_parity": {
+                "capabilities_with_verification_tests": 0,
+                "capabilities_with_negative_tests": 0,
+                "decisions_with_verification_tests": 0,
+                "decisions_with_negative_tests": 0,
+                "capability_parity_pct": 100.0,
+                "decision_parity_pct": 100.0,
+            },
+            "decisions_with_reopen_triggers": 0,
+            "alternatives_considered_count": 0,
+            "open_blocking_decisions": {"preprod": 0, "release": 0},
+        },
+        "safety_and_bounds": {
+            "hazard_count": 0,
+            "hazards_by_severity": {},
+            "hazards_by_status": {},
+            "hazard_mitigation_pct": 100.0,
+            "enforce_numeric_bounds": True,
+            "enforce_si_units": True,
+            "numeric_schema_properties_checked": 0,
+        },
+        "empirical_evaluation": {
+            "eval_contract_count": 0,
+            "evals_by_kind": {},
+            "evals_by_grounding": {},
+            "weak_grounding_count": 0,
+            "hard_case_slice_count": 0,
+            "empirically_verified_decisions": 0,
+            "assumption_only_decisions": 0,
+            "non_empirical_only_decisions": 0,
+            "cascade_counts": {},
+            "ledger_present": True,
+            "ledger_files_checked": 0,
+            "ledger_verified_runs": 0,
+            "split_audit_verified_runs": 0,
+            "ledger_integrity_clean": True,
+        },
+        "domain_summaries": [{"scope": "subsystem", "tier": "core", "track": "engineering", "status": "active", "public_summary": ""}],
+        "inventory": {
+            "capabilities": [{"id": "CAP-0", "status": "active", "tier": "core", "has_verification_tests": True, "has_negative_tests": True}],
+            "decisions": [{"id": "DEC-0", "status": "accepted", "resolution_mode": "human_choice", "has_verification_tests": True, "has_negative_tests": True, "has_empirical_evidence": True}],
+            "hazards": [{"id": "HAZ-0", "severity": "low", "status": "mitigated", "has_negative_tests": True}],
+            "evals": [{"id": "EVAL-0", "eval_kind": "metric", "grounding": "empirical", "hard_case_slice_count": 0}],
+        },
     }
-)
+    sample = json.dumps(empty_brief, sort_keys=True) + "\n" + render_assurance_brief_markdown(empty_brief)
+    return frozenset(re.findall(r"[a-z0-9_]+", sample.lower()))
+
+
+_STATIC_TEMPLATE_TOKENS: Optional[frozenset[str]] = None
+
+
+def _get_static_template_tokens() -> frozenset[str]:
+    global _STATIC_TEMPLATE_TOKENS
+    if _STATIC_TEMPLATE_TOKENS is None:
+        _STATIC_TEMPLATE_TOKENS = _build_static_template_tokens()
+    return _STATIC_TEMPLATE_TOKENS
 
 
 def _count_by(items: Sequence[Mapping[str, Any]], key: str, default: str = "unspecified") -> Dict[str, int]:
@@ -198,10 +264,11 @@ def _collect_sensitive_leak_corpus(
     schemas = validated.get("schemas") or {}
     contracts = validated.get("contracts") or ()
 
+    template_tokens = _get_static_template_tokens()
     for nid, node in sorted(nodes.items()):
         for g in node.get("module_globs") or ():
             _add("module_glob", str(g))
-        if redaction_level == "public" and len(nid) >= 6:
+        if redaction_level == "public" and len(nid) >= 6 and nid.lower() not in template_tokens:
             _add("node_id", nid)
         if redaction_level in ("public", "partner"):
             purpose = str(node.get("purpose") or "").strip()
@@ -213,7 +280,7 @@ def _collect_sensitive_leak_corpus(
         if redaction_level == "public":
             for prop in sch.get("properties") or ():
                 prop_s = str(prop).strip()
-                if len(prop_s) >= 8 and prop_s.lower() not in _GENERIC_SCHEMA_PROP_WORDS:
+                if len(prop_s) >= 8 and prop_s.lower() not in template_tokens:
                     _add("schema_property", prop_s)
 
     for ctr in contracts:
@@ -228,11 +295,12 @@ def _collect_sensitive_leak_corpus(
                 _add("eval_anti_spec", str(anti))
         if redaction_level == "public":
             suite = str(ev.get("eval_suite") or "").strip()
-            if len(suite) >= 6:
+            if len(suite) >= 6 and suite.lower() not in template_tokens:
                 _add("eval_suite", suite)
             for sl in ev.get("hard_case_slices") or ():
-                if len(str(sl).strip()) >= 6:
-                    _add("hard_case_slice", str(sl))
+                sl_s = str(sl).strip()
+                if len(sl_s) >= 6 and sl_s.lower() not in template_tokens:
+                    _add("hard_case_slice", sl_s)
 
     # 3. Document paths, anti_specs, titles (at public/partner), and substantive prose lines
     all_docs: List[Tuple[str, Mapping[str, Any]]] = [
@@ -257,12 +325,13 @@ def _collect_sensitive_leak_corpus(
             try:
                 fp = resolve_inside_root(rel, root, field="doc_path", source="AssuranceLeakGuard")
                 parsed = parse_yaml_subset_frontmatter(fp.read_text(encoding="utf-8"), source=rel)
-                for ln in parsed.body.splitlines():
-                    cleaned = ln.strip().lstrip("-*# ").strip()
-                    if len(cleaned) >= 32 and not cleaned.startswith("|"):
-                        _add(f"{kind}_body_prose", cleaned)
+                body_lines = parsed.body.splitlines()
             except (OSError, UnicodeDecodeError, SpecGuardError):
-                pass
+                body_lines = []
+            for ln in body_lines:
+                cleaned = ln.strip().lstrip("-*# ").strip()
+                if len(cleaned) >= 32 and not cleaned.startswith("|"):
+                    _add(f"{kind}_body_prose", cleaned)
 
     return corpus
 
@@ -300,7 +369,7 @@ def build_requirements_assurance_brief(
     repo_root: Path,
     *,
     validate_spec_fn: Callable[..., Dict[str, Any]],
-    check_index_fresh_fn: Callable[..., List[str]],
+    check_index_fresh_fn: Callable[..., Any],
     audit_spec_graph_imports_fn: Callable[..., List[str]],
     audit_spec_module_coverage_fn: Callable[..., List[str]],
     spec_dir: Optional[str] = None,
@@ -363,9 +432,10 @@ def build_requirements_assurance_brief(
             if isinstance(raw_graph, dict) and isinstance(raw_graph.get("spec_version"), str) and raw_graph["spec_version"].strip():
                 spec_version = raw_graph["spec_version"].strip()
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            pass
+            spec_version = None
 
-    index_errs = check_index_fresh_fn(root, spec_dir=eff_spec_dir, config=cfg)
+    index_res = check_index_fresh_fn(root, spec_dir=eff_spec_dir, config=cfg)
+    index_fresh = bool(index_res.get("ok")) if isinstance(index_res, Mapping) else (not index_res)
     import_errs = audit_spec_graph_imports_fn(root, spec_dir=eff_spec_dir, config=cfg)
     probe_leak_errs = [e for e in import_errs if "[SpecProbeImportLeak]" in e]
     graph_import_errs = [e for e in import_errs if "[SpecProbeImportLeak]" not in e]
@@ -439,7 +509,7 @@ def build_requirements_assurance_brief(
         "cryptographic_binding": crypto_binding,
         "gate_receipt": {
             "spec_valid": True,
-            "index_fresh": not index_errs,
+            "index_fresh": index_fresh,
             "graph_imports_clean": not graph_import_errs,
             "probe_isolation_clean": not probe_leak_errs,
             "module_coverage_clean": not cov_errs,

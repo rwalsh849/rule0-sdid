@@ -98,7 +98,13 @@ def _write_proprietary_spec_repo(root: Path) -> None:
                         "minimum": 0.1,
                         "maximum": 2.5,
                         "x-si-unit": "ratio",
-                    }
+                    },
+                    "coverage": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "x-si-unit": "ratio",
+                    },
                 },
             },
             indent=2,
@@ -189,6 +195,12 @@ class TestRequirementsAssuranceBrief(unittest.TestCase):
             self.assertTrue(res_pub["ok"], res_pub["errors"])
             brief_pub = res_pub["brief"]
             self.assertTrue(brief_pub["certified"])
+            self.assertTrue(brief_pub["gate_receipt"]["spec_valid"])
+            self.assertTrue(brief_pub["gate_receipt"]["index_fresh"])
+            self.assertTrue(brief_pub["gate_receipt"]["graph_imports_clean"])
+            self.assertTrue(brief_pub["gate_receipt"]["probe_isolation_clean"])
+            self.assertTrue(brief_pub["gate_receipt"]["module_coverage_clean"])
+            self.assertTrue(brief_pub["gate_receipt"]["zero_blocking_release_decisions"])
             self.assertEqual(brief_pub["cryptographic_binding"]["spec_tree_sha256"], expected_tree_sha)
             self.assertEqual(brief_pub["cryptographic_binding"]["spec_version"], "1.2.0")
             self.assertNotIn("git_commit_sha", brief_pub["cryptographic_binding"])
