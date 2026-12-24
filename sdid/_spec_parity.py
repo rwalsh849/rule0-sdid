@@ -329,6 +329,9 @@ def test_node_has_negative_assertion(
     return False
 
 
+test_node_has_negative_assertion.__test__ = False
+
+
 def _is_link_or_junction(path: Path) -> bool:
     if path.is_symlink():
         return True
