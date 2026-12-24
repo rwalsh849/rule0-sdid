@@ -2,6 +2,23 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.3.0 (2026-12-23)
+
+Opt-in cross-layer numeric `[min, max]` bounds ratchet and SI unit enforcement for robotics, embedded, hardware-control, medical, industrial, and simulation repositories (`rwalsh849/rule0-sdid#3`).
+
+### Added
+- **Opt-In Config Toggles & CLI Flags (`sdid/config.py`, `sdid/spec.py`):** Added `spec.enforce_numeric_bounds` (default `false`), `spec.enforce_si_units` (default `false`), and `spec.numeric_audit_ratchet` (optional brownfield JSON baseline path), plus ad-hoc CLI flags `--check-numeric-bounds` and `--check-si-units`.
+- **Layer-2 JSON Schema Enforcement (`sdid/_spec_numeric.py`):**
+  - `[SpecNumericBounds]`: enforces finite `[min, max]` bounds (`minimum`/`exclusiveMinimum` + `maximum`/`exclusiveMaximum` with `lower <= upper`; rejects one-sided bounds, booleans, `NaN`, and `Inf`).
+  - `[SpecSIUnit]`: enforces curated SI/dimensionless unit metadata (`x-si-unit` / `unit`) or legacy non-SI wire units paired with explicit `x-si-equivalent`.
+  - `[SpecNumericRatchet]`: supports monotonic brownfield ratchets while immediately enforcing full compliance on any newly added or modified property.
+- **Cross-Layer `--check-api-drift` Lockstep (`[SpecBoundsDrift]`):** Flags diffs changing schema numeric bounds or units unless tests under `test_audit.test_dirs` are updated with fail-closed negative boundary assertions (rejecting out-of-range / `NaN` / `Inf` / `bool`) and strips brownfield ratchet exemptions on modified properties.
+- **Non-Configurable Markdown Literal Unit Audit (`[SpecLiteralSIUnit]`):** Audits explicit `param = <number>` threshold literals in `spec/` `CAP-*` / `DEC-*` / `CONTRACT-*` Markdown bodies (with inline `sdid-unit-ok` escape hatch) and documented the workflow in `standards/SDID.md` §12.
+
+### Upgrade Notes
+- **100% backwards-compatible minor release (`0.2.0` → `0.3.0`):** `enforce_numeric_bounds` and `enforce_si_units` both default to `false`, so existing repositories experience zero behavior changes unless opted in.
+- Upgrade via `pip install -U "rule0-sdid==0.3.0"` (or `pip install -U "rule0[sdid]"` / `git -C .sdid fetch --tags && git -C .sdid checkout v0.3.0`).
+
 ## 0.2.0 (2026-12-23)
 
 Research-to-Engineering graduation gates, probe-apparatus import isolation, probe-to-production distillation checks, and expanded non-empirical evidence coverage in `--design-maturity` (`rwalsh849/rule0-sdid#1`).
