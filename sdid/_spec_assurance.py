@@ -8,6 +8,7 @@ every brief cryptographically to `spec_tree_sha256`, and enforces a fail-closed 
 
 from __future__ import annotations
 
+import glob as globlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ from sdid._spec_snapshot import (
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
     SpecGuardError,
+    ensure_path_inside_root,
     parse_yaml_subset_frontmatter,
     resolve_inside_root,
 )
@@ -241,36 +243,43 @@ def _discover_confined_ledger_files(
         raw_specs = explicit_specs
     else:
         raw_specs = [(lp, False) for lp in cfg.spec.ledger_paths]
-        if cfg.ledger.default_ledger_relpath:
+        if not raw_specs and cfg.ledger.default_ledger_relpath:
             raw_specs.append((cfg.ledger.default_ledger_relpath, False))
 
     for raw, must_exist in raw_specs:
         raw_s = str(raw).strip()
         if not raw_s:
             continue
+        confine_to_root = not must_exist
         if any(ch in raw_s for ch in ("*", "?", "[")):
-            matches = sorted(root.glob(raw_s))
+            pattern = raw_s if os.path.isabs(raw_s) else str(root / raw_s)
+            matches = sorted(Path(p) for p in globlib.glob(pattern, recursive=True) if Path(p).is_file())
             if must_exist and not matches:
                 errors.append(f"[AssuranceLedger] Explicit ledger glob matched no files: {raw_s!r}")
             for fp in matches:
+                resolved_fp = fp.resolve()
+                if confine_to_root or not os.path.isabs(raw_s):
+                    try:
+                        ensure_path_inside_root(resolved_fp, root, source="AssuranceBrief")
+                    except SpecGuardError as exc:
+                        errors.append(str(exc))
+                        continue
+                if resolved_fp.is_file() and resolved_fp not in seen:
+                    seen.add(resolved_fp)
+                    candidates.append(resolved_fp)
+        else:
+            cand = Path(raw_s)
+            resolved_fp = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+            if confine_to_root or not cand.is_absolute():
                 try:
-                    confined = resolve_inside_root(fp, root, field="ledger_paths", source="AssuranceBrief")
+                    ensure_path_inside_root(resolved_fp, root, source="AssuranceBrief")
                 except SpecGuardError as exc:
                     errors.append(str(exc))
                     continue
-                if confined.is_file() and confined not in seen:
-                    seen.add(confined)
-                    candidates.append(confined)
-        else:
-            try:
-                confined = resolve_inside_root(raw_s, root, field="ledger_paths", source="AssuranceBrief")
-            except SpecGuardError as exc:
-                errors.append(str(exc))
-                continue
-            if confined.is_file():
-                if confined not in seen:
-                    seen.add(confined)
-                    candidates.append(confined)
+            if resolved_fp.is_file():
+                if resolved_fp not in seen:
+                    seen.add(resolved_fp)
+                    candidates.append(resolved_fp)
             elif must_exist:
                 errors.append(f"[AssuranceLedger] Explicit ledger file does not exist: {raw_s!r}")
     return candidates, errors

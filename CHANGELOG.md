@@ -2,6 +2,18 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.4.2 (2026-12-24)
+
+Fixed globbed `spec.ledger_paths` confinement (`PosixPath` passed to `resolve_inside_root`) and `--export-assurance-brief --ledger-path <path>` `list[str]` `TypeError` (`rwalsh849/rule0-sdid#12`).
+
+### Fixed
+- **Globbed `spec.ledger_paths` Support in Assurance Briefs (`sdid/_spec_assurance.py`):** Switched `_discover_confined_ledger_files()` to `glob.glob(..., recursive=True)` + `ensure_path_inside_root(resolved_fp, root, ...)` (matching `resolve_ledger_paths()` in `sdid/_spec_validators.py`), so globbed ledger patterns like `evals/*/experiment_ledger.jsonl` resolve cleanly while escaping symlinks still fail closed.
+- **CLI `--ledger-path` Forwarding (`sdid/spec.py`):** Passed `ledger_paths=args.ledger_path` (a `list[str]` from `action="append"`) to `export_assurance_brief()` instead of `Path(args.ledger_path)`, fixing `TypeError` when combining `--export-assurance-brief` with `--ledger-path`.
+- Added regression tests in `tests/test_assurance_brief.py` covering globbed `spec.ledger_paths`, `SdidPlugin.on_assurance_brief()`, CLI `--ledger-path`, and escaping symlink rejection.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.4.1` → `0.4.2`):** Zero breaking changes. Repositories using globbed `spec.ledger_paths` or passing `--ledger-path` with `--export-assurance-brief` should upgrade via `pip install -U "rule0-sdid==0.4.2"` (or `pip install -U "rule0[sdid]"`).
+
 ## 0.4.1 (2026-12-23)
 
 Fixed `[AssuranceLeakGuard]` failing closed on valid `spec/decisions/DEC-*.md` documents containing `DEC_FLAT_MAPPING_KEYS` (`operating_envelope:` or `best_so_far:`) during `sdid spec --export-assurance-brief` and composed `rule0 assurance-brief`.
