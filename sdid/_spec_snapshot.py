@@ -1419,8 +1419,8 @@ def add_snapshot_args(parser: argparse.ArgumentParser) -> None:
 def validate_snapshot_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.output_dir is not None and not args.export_snapshot:
         parser.error("--output-dir requires --export-snapshot")
-    if args.allow_dirty and not args.export_snapshot:
-        parser.error("--allow-dirty requires --export-snapshot")
+    if args.allow_dirty and not (args.export_snapshot or getattr(args, "export_assurance_brief", False)):
+        parser.error("--allow-dirty requires --export-snapshot or --export-assurance-brief")
     if args.snapshot_archive is not None and not args.export_snapshot:
         parser.error("--snapshot-archive requires --export-snapshot")
     if args.snapshot_ledger is not None and not args.export_snapshot:

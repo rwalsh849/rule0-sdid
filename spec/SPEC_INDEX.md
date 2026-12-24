@@ -9,7 +9,7 @@
 | `cli_entrypoint` | Standalone SDID CLI | `adapter` | `engineering` | spec_engine, ledger_engine | - | - | Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`. |
 | `config_core` | SDID Configuration Loader | `core` | `engineering` | - | spec_engine, ledger_engine, cli_entrypoint | CAP-001 | Pure-stdlib configuration loader supporting standalone .agents/sdid.json and rule0 interoperability via .agents/rule0.json and plugins.sdid overlays. |
 | `ledger_engine` | Empirical Experiment Ledger & Split Audit Engine | `domain` | `engineering` | - | spec_engine, cli_entrypoint | CAP-003 | Append-only JSONL experiment ledger, checkpoint vault integrity, environment provenance hashing, and train/eval split-disjointness auditing. |
-| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | `engineering` | config_core, ledger_engine | cli_entrypoint | CAP-002 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
+| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | `engineering` | config_core, ledger_engine | cli_entrypoint | CAP-002, CAP-004 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
 
 ## Schemas
 
@@ -24,6 +24,7 @@
 | `CAP-001` | Standalone Pure-Stdlib SDID Configuration & CLI Dispatch | `implemented` | `config_core` | `core` | spec/schemas/sdid_config.schema.json | DEC-001 | - |
 | `CAP-002` | Twin-Loop SDID Validation, Design Development Primitives & Rule0Plugin Adapter | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-001, DEC-002 | - |
 | `CAP-003` | Append-Only Experiment Ledger, Environment Provenance & Split-Leakage Auditing | `implemented` | `ledger_engine` | `domain` | - | DEC-001 | - |
+| `CAP-004` | IP-Safe Requirements Assurance Brief & Allowlist Redaction Engine | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-003 | - |
 
 ## Decisions & Reopen Triggers
 
@@ -31,12 +32,14 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `DEC-001` | Standalone Twin-Loop SDID Architecture with Orthogonal Opt-In Design Development and Rule0Plugin Interoperability | `accepted` | CAP-001, CAP-002, CAP-003 | doc:standards/EVAL_AND_OUTPUT_AUDIT.md, doc:standards/EXPERIMENT_LEDGER.md, doc:standards/ML_HILL_CLIMBING.md, doc:standards/SDID.md | Empirical adoption shows structured flat goal constraints need multi-dimensional Pareto dominance or statistical confidence interval schemas; Cross-node operating_envelope budget rollups require non-additive aggregation operators beyond linear sum and min/max bounds |
 | `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `accepted` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#4, test:tests/test_design_development.py | Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
+| `DEC-003` | Allowlist-Only Redaction Tiers, Cryptographic Binding & Post-Render Leak Guard for IP-Safe Assurance Briefs | `accepted` | CAP-004 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#8, test:tests/test_assurance_brief.py | Enterprise compliance audits require a machine-verifiable zero-knowledge or Merkle-tree selective disclosure proof over individual CAP-*/HAZ-* leaves beyond a top-level spec_tree_sha256 commitment; External stakeholders require an additional redaction tier between partner and auditor |
 
 ### Decision Lineage & Operating Envelopes
 
 | Decision ID | Extends | Supersedes | Operating Envelope |
 | :--- | :--- | :--- | :--- |
 | `DEC-002` | DEC-001 | - | - |
+| `DEC-003` | DEC-001 | - | - |
 
 ### Decision Alternatives & Tradeoffs
 
@@ -45,6 +48,8 @@
 | `DEC-002` | Option A: Optional `development_track` (`engineering` \| `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes | `selected` | Gives agents explicit upfront node-level track signals in `--context-for`, `SPEC_INDEX.md`, `--design-maturity`, and `[SpecResearchGraduation]` while staying byte-identical for classic SDID repos when omitted. | - |
 | `DEC-002` | Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` and `spec.probe_dirs` | `rejected` | Zero schema addition, but agents lack an upfront node-level track signal before the first `EVAL-*` exists and cannot enforce `research -> engineering` node graduation gates. | Explicit node-level `development_track` is required to drive `--context-for` scoping, `--design-maturity` rollups, and `[SpecResearchGraduation]`. |
 | `DEC-002` | Option C: 3-value `development_track` (`engineering` \| `research` \| `hybrid`) for mixed nodes | `deferred` | Models mixed nodes without a node split, but blurs binary engineering vs. research graduation semantics; reopen only if real mixed-repo usage proves splitting across `CONTRACT-*` is impractical. | - |
+| `DEC-003` | Denylist redaction pass over existing SDID_SNAPSHOT.md / SDID_SNAPSHOT.json | `rejected` | Faster to prototype, but fragile: any new frontmatter field, prose section, or schema property silently leaks IP until explicitly added to a denylist. | Violates fail-closed security hygiene; IP leakage must be structurally impossible by construction. |
+| `DEC-003` | Strict allowlist-only projection (`public` \| `partner` \| `auditor`) + `spec_tree_sha256` commitment + fail-closed post-render `[AssuranceLeakGuard]` | `selected` | Guarantees new internal spec fields can never leak by default while still letting NDA-bound auditors cryptographically verify the public brief matches the exact full snapshot later. | - |
 
 ## Pending Decisions & Open Questions
 
@@ -62,6 +67,9 @@
 | `DEC-001` | `accepted` | Never use eval() or exec() to parse project_goals or objective expressions inside pure-stdlib sdid |
 | `DEC-002` | `accepted` | Never make `development_track` a required key on `system_graph.json` nodes or alter compiled `spec_graph.json` / `SPEC_INDEX.md` bytes for classic SDID repositories that omit it |
 | `DEC-002` | `accepted` | Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code |
+| `DEC-003` | `accepted` | Never auto-excerpt internal CAP-*/DEC-*/HAZ-*/EVAL-* prose bodies, anti_specs, file paths, module_globs, or numeric thresholds into public or partner briefs |
+| `DEC-003` | `accepted` | Never generate an IP-safe assurance brief by regex-redacting or denylist-filtering a full SDID_SNAPSHOT (always project strictly from a typed per-tier allowlist) |
+| `DEC-003` | `accepted` | Never write an assurance brief to disk when post-render [AssuranceLeakGuard] detects a leaked path, excerpt, or caller-forbidden confidential term |
 
 ## Historical PR / Issue Reconstruction Traceability
 
@@ -70,3 +78,4 @@
 | `issue` | `rwalsh849/rule0-sdid#1` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#3` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#4` | - | DEC-002 |
+| `issue` | `rwalsh849/rule0-sdid#8` | CAP-004 | DEC-003 |
