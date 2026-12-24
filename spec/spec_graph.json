@@ -49,6 +49,31 @@
       "anti_spec": "Never write an assurance brief to disk when post-render [AssuranceLeakGuard] detects a leaked path, excerpt, or caller-forbidden confidential term",
       "decision_id": "DEC-003",
       "status": "accepted"
+    },
+    {
+      "anti_spec": "Never add CODEOWNERS parsing or contract-policy logic into rwalsh849/rule0 core when SdidPlugin.on_review_pack(), on_check_diff(), on_pre_tool_use(), and on_assurance_brief() already carry full blast-radius and Tier-2 escalation",
+      "decision_id": "DEC-004",
+      "status": "provisional"
+    },
+    {
+      "anti_spec": "Never allow a breaking schema or behavioral change on a governed CONTRACT-* to merge silently without a major SemVer bump, producer + consumer test updates, and explicit consumer acknowledgment",
+      "decision_id": "DEC-004",
+      "status": "provisional"
+    },
+    {
+      "anti_spec": "Never allow a node, team, or external consumer listed in forbidden_consumers to bind to a contract or contradict system_graph.json forbidden_deps without failing closed",
+      "decision_id": "DEC-004",
+      "status": "provisional"
+    },
+    {
+      "anti_spec": "Never leak internal producer source code, file paths, or private spec bodies into exported cross-repo contracts.lock.json files",
+      "decision_id": "DEC-004",
+      "status": "provisional"
+    },
+    {
+      "anti_spec": "Never require existing plain-Markdown CONTRACT-*.md files to add YAML frontmatter before sdid spec --check passes (zero migration tax)",
+      "decision_id": "DEC-004",
+      "status": "provisional"
     }
   ],
   "capabilities": [
@@ -155,17 +180,44 @@
       "verification_tests": [
         "tests/test_assurance_brief.py::TestRequirementsAssuranceBrief::test_assurance_brief_redaction_tiers_and_plugin_composition"
       ]
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-004"
+      ],
+      "id": "CAP-005",
+      "owner_node": "spec_engine",
+      "path": "spec/capabilities/CAP-005.md",
+      "schemas": [
+        "spec/schemas/sdid_config.schema.json"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-sdid#13"
+      ],
+      "source_prs": [],
+      "status": "provisional",
+      "tier": "domain",
+      "title": "Governed Cross-Component & Cross-Team Contracts, Breaking-Change Classifier, and Cross-Repo Contract Lockfiles"
     }
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 4,
+    "issue_count": 5,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
           "CAP-002"
         ],
         "decisions": []
+      },
+      "rwalsh849/rule0-sdid#13": {
+        "capabilities": [
+          "CAP-005"
+        ],
+        "decisions": [
+          "DEC-004"
+        ]
       },
       "rwalsh849/rule0-sdid#3": {
         "capabilities": [
@@ -192,6 +244,7 @@
     "prs": {},
     "source_issues": [
       "rwalsh849/rule0-sdid#1",
+      "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#3",
       "rwalsh849/rule0-sdid#4",
       "rwalsh849/rule0-sdid#8"
@@ -329,6 +382,57 @@
       "verification_tests": [
         "tests/test_assurance_brief.py::TestRequirementsAssuranceBrief::test_assurance_brief_redaction_tiers_and_plugin_composition"
       ]
+    },
+    {
+      "alternatives_considered": [
+        {
+          "option": "Add a thin CODEOWNERS / required_reviewers routing hook directly inside rwalsh849/rule0 core alongside contract governance",
+          "rejected_reason": "Defer via falsifiable reopen_trigger until a real multi-team repository enforces CODEOWNERS routing.",
+          "status": "rejected",
+          "tradeoffs": "Enables native GitHub CODEOWNERS validation from rule0 core, but adds speculative surface area when empirical audit across active repositories shows 0% CODEOWNERS usage and SdidPlugin.on_review_pack() already escalates breaking diffs to Tier 2."
+        },
+        {
+          "option": "Option B — Forbid in-place breaking changes by default unless a prior version deprecated the field/behavior or an accepted DEC-* waives it",
+          "rejected_reason": "Selected Option A as the primary gate while supporting optional expand-and-contract deprecations metadata for teams that want phased cutovers.",
+          "status": "rejected",
+          "tradeoffs": "Strongest multi-release migration discipline, but heavy ceremony for small/medium multi-component repos coordinating lockstep producer+consumer changes in a single PR or sprint."
+        },
+        {
+          "option": "Option A — Keep 100% of cross-component contract governance & cross-repo lockfiles inside rule0-sdid; zero-migration implicit blast radius for plain Markdown contracts + opt-in governed CONTRACT-* frontmatter requiring major SemVer + producer/consumer tests + consumer_acks on breaking changes",
+          "status": "selected",
+          "tradeoffs": "Zero migration tax for existing repositories, zero bloat in rule0 core, immediate blast-radius visibility on shared contracts, and strict fail-closed protection for breaking cross-component and cross-repo schema/behavior changes."
+        }
+      ],
+      "anti_specs": [
+        "Never require existing plain-Markdown CONTRACT-*.md files to add YAML frontmatter before sdid spec --check passes (zero migration tax)",
+        "Never add CODEOWNERS parsing or contract-policy logic into rwalsh849/rule0 core when SdidPlugin.on_review_pack(), on_check_diff(), on_pre_tool_use(), and on_assurance_brief() already carry full blast-radius and Tier-2 escalation",
+        "Never allow a breaking schema or behavioral change on a governed CONTRACT-* to merge silently without a major SemVer bump, producer + consumer test updates, and explicit consumer acknowledgment",
+        "Never allow a node, team, or external consumer listed in forbidden_consumers to bind to a contract or contradict system_graph.json forbidden_deps without failing closed",
+        "Never leak internal producer source code, file paths, or private spec bodies into exported cross-repo contracts.lock.json files"
+      ],
+      "capabilities": [
+        "CAP-005"
+      ],
+      "evidence_refs": [
+        "doc:spec/capabilities/CAP-005.md",
+        "issue:rwalsh849/rule0-sdid#13"
+      ],
+      "extends": [
+        "DEC-001"
+      ],
+      "id": "DEC-004",
+      "path": "spec/decisions/DEC-004.md",
+      "reopen_triggers": [
+        "A real multi-team consumer repository begins enforcing GitHub CODEOWNERS routing and needs a thin required_reviewers / CODEOWNERS pass-through in rwalsh849/rule0 core",
+        "Multi-team deployments require hard expand-and-contract prohibition on in-place breaking changes (Option B) even when major SemVer, producer/consumer tests, and consumer_acks are all satisfied",
+        "Cross-repo contract lockfiles require cryptographic publisher signatures (e.g., Sigstore/DSSE) beyond deterministic SHA-256 content digests"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-sdid#13"
+      ],
+      "source_prs": [],
+      "status": "provisional",
+      "title": "Opt-In Governed CONTRACT-* Frontmatter, Option A Breaking-Change Gate, Zero rule0 Core Bloat, and Cross-Repo Contract Lockfiles"
     }
   ],
   "nodes": [
@@ -389,7 +493,8 @@
     {
       "capabilities": [
         "CAP-002",
-        "CAP-004"
+        "CAP-004",
+        "CAP-005"
       ],
       "depends_on": [
         "config_core",

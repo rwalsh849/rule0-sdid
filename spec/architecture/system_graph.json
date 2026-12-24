@@ -31,7 +31,7 @@
       "purpose": "5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter.",
       "depends_on": ["config_core", "ledger_engine"],
       "forbidden_deps": ["cli_entrypoint"],
-      "capabilities": ["CAP-002", "CAP-004"],
+      "capabilities": ["CAP-002", "CAP-004", "CAP-005"],
       "module_globs": ["sdid/spec.py", "sdid/_spec_*.py", "sdid/rule0_plugin.py"]
     },
     {
