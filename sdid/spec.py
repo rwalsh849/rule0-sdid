@@ -67,6 +67,7 @@ from sdid._spec_validators import (
 )
 from sdid._spec_analysis import (
     HAZARD_SEVERITY_ORDER as _HAZARD_SEVERITY_ORDER,
+    audit_probe_dir_imports_impl,
     audit_spec_graph_imports_impl,
     audit_spec_module_coverage_impl,
     audit_unmapped_source_roots_impl,
@@ -342,6 +343,13 @@ def check_index_fresh(
             errors.append(f"[IndexFreshness] Stale compiled index file (re-run --compile-index): {rel}")
 
     return {"ok": not errors, "errors": errors, "stale_files": stale}
+
+
+def audit_probe_dir_imports(
+    repo_root: Path, *, config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed with `[SpecProbeImportLeak]` if any `strict_src_dirs` Python file imports from `spec.probe_dirs`."""
+    return audit_probe_dir_imports_impl(repo_root, config=config)
 
 
 def audit_spec_graph_imports(

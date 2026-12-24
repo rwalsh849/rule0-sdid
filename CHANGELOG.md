@@ -2,6 +2,21 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.2.0 (2026-12-23)
+
+Research-to-Engineering graduation gates, probe-apparatus import isolation, probe-to-production distillation checks, and expanded non-empirical evidence coverage in `--design-maturity` (`rwalsh849/rule0-sdid#1`).
+
+### Added
+- **Research → Engineering Node Graduation Gate (`[SpecResearchGraduation]`):** Enforced across `--base-ref <ref>` in `sdid spec --check --base-ref <ref>` and `sdid spec --check-accepted-amendments --base-ref <ref>`. Whenever a `system_graph.json` node transitions from `development_track: "research"` to `"engineering"` (explicit or implicit default), `sdid spec` fails closed unless all owned active `DEC-*` are `status: accepted`, `resolved` (no `below_goal`, `stale`, `blocked_upstream`, `provisional`, or `pending_decision`), empirically backed (`run:`/`test:` when non-empirical refs exist), strongly grounded (no `synthetic` / `uncalibrated_sim` evaluators), and all owned `CAP-*`/`DEC-*` declare valid `verification_tests` (plus `negative_verification_tests` wherever `## Fail-Closed Invariants` or `anti_specs` exist). Surfaces `track_graduations` in `--check-accepted-amendments --json`.
+- **Probe Apparatus Import Isolation (`[SpecProbeImportLeak]`):** Enforced in `sdid spec --check-graph-imports` and `SdidPlugin.on_check` whenever `spec.probe_dirs` is configured. Rejects Python AST imports from `rule0.strict_src_dirs` into `spec.probe_dirs` (respecting `# rule0-ok:`) across both single-package and monorepo layouts.
+- **Probe-to-Production Distillation Gate (`[SpecDistillationGoalGap]`):** Enforced across `--base-ref <ref>` in `--check --base-ref`, `--check-accepted-amendments --base-ref`, and `--check-spec-first --base-ref`. Blocks promoting new modules into `strict_src_dirs` while linked Design Development `DEC-*` goals remain `below_goal` (without an accepted graduated regime), `stale`, `blocked_upstream`, `unverified`, or weakly grounded.
+- **Expanded Non-Empirical Evidence Coverage in `--design-maturity`:** Tracks `estimate:` and `datasheet:` refs alongside `assumption:` (`estimate_refs`, `datasheet_refs`, `non_empirical_refs`, and per-node `non_empirical_only_count`, while preserving `assumption_only_count` backwards-compatibly) and fails closed under `--fail-on-unverified-assumptions` for `accepted` decisions lacking empirical `run:`/`test:` evidence.
+- Documented the full Research → Engineering graduation workflow and CLI flags in `standards/SDID.md` §11.
+
+### Upgrade Notes
+- **Backwards-compatible minor release (`0.1.1` → `0.2.0`):** Classic SDID repositories without `spec.probe_dirs`, `development_track: "research"`, or Design Development `EVAL-*`/`DEC-*` fields experience zero behavior or compiled-output changes.
+- **Twin-Loop Design Development repos:** Upgrade via `pip install -U "rule0-sdid==0.2.0"` (or `git -C .sdid fetch --tags && git -C .sdid checkout v0.2.0`). Any production module under `strict_src_dirs` importing from `spec.probe_dirs` will now fail closed with `[SpecProbeImportLeak]`, and `--design-maturity --fail-on-unverified-assumptions` now also flags `accepted` decisions backed solely by `estimate:` or `datasheet:` without `run:`/`test:` verification.
+
 ## 0.1.1 (2026-12-23)
 
 PyPI packaging release (`rule0-sdid`) with automated release workflow, wheel smoke verification, and OIDC Trusted Publishing.

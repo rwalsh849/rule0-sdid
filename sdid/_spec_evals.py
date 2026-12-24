@@ -14,7 +14,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from sdid._spec_parity import validate_optional_test_field
+from sdid._spec_brownfield import match_module_glob
+from sdid._spec_parity import validate_optional_test_field, validate_verification_test_refs
 from sdid._spec_yaml import (
     SpecGuardError,
     collect_field,
@@ -84,6 +85,7 @@ VALID_EVAL_GROUNDING: Tuple[str, ...] = (
     "production_live",
 )
 WEAK_RELEASE_GROUNDING: frozenset[str] = frozenset({"synthetic", "uncalibrated_sim"})
+NON_EMPIRICAL_REF_PREFIXES: Tuple[str, ...] = ("assumption:", "estimate:", "datasheet:")
 VALID_RESOLUTION_MODES: Tuple[str, ...] = (
     "human_choice",
     "needs_data",
@@ -804,6 +806,9 @@ def analyze_design_maturity(
             continue
         ev_refs = [str(r) for r in (dec.get("evidence_refs") or ())]
         assumptions = [r for r in ev_refs if r.startswith("assumption:")]
+        estimates = [r for r in ev_refs if r.startswith("estimate:")]
+        datasheets = [r for r in ev_refs if r.startswith("datasheet:")]
+        non_empirical = [r for r in ev_refs if r.startswith(NON_EMPIRICAL_REF_PREFIXES)]
         empirical = [r for r in ev_refs if r.startswith(("run:", "test:"))]
         eval_ref = dec.get("eval_ref")
         ev = evals_by_id.get(eval_ref) if eval_ref else None
@@ -823,6 +828,9 @@ def analyze_design_maturity(
             "cascade_state": st_info.get("state", "resolved"),
             "owning_nodes": owning_nodes,
             "assumption_refs": assumptions,
+            "estimate_refs": estimates,
+            "datasheet_refs": datasheets,
+            "non_empirical_refs": non_empirical,
             "empirical_refs": empirical,
             "eval_ref": eval_ref,
             "grounding": grounding,
@@ -835,7 +843,16 @@ def analyze_design_maturity(
             unverified_accepted.append(
                 {
                     "id": did,
+                    "kind": "assumption_only",
                     "reason": f"accepted decision relies on assumption-only evidence {assumptions}",
+                }
+            )
+        elif dec.get("status") == "accepted" and non_empirical and not empirical:
+            unverified_accepted.append(
+                {
+                    "id": did,
+                    "kind": "non_empirical_only",
+                    "reason": f"accepted decision relies on non-empirical evidence without run:/test: verification {non_empirical}",
                 }
             )
         if (
@@ -846,6 +863,7 @@ def analyze_design_maturity(
             unverified_accepted.append(
                 {
                     "id": did,
+                    "kind": "weak_grounding",
                     "reason": f"accepted decision relies on weak evaluator grounding {grounding!r} ({eval_ref})",
                 }
             )
@@ -866,6 +884,9 @@ def analyze_design_maturity(
                 "stale_count": sum(1 for d in node_decs if d["cascade_state"] == "stale"),
                 "assumption_only_count": sum(
                     1 for d in node_decs if d["assumption_refs"] and not d["empirical_refs"]
+                ),
+                "non_empirical_only_count": sum(
+                    1 for d in node_decs if d["non_empirical_refs"] and not d["empirical_refs"]
                 ),
             }
         )
@@ -920,7 +941,8 @@ def render_design_maturity_markdown(report: Mapping[str, Any]) -> str:
         lines.append(
             f"- `{n['id']}` (`track={n['development_track']}`, `tier={n['tier']}`): "
             f"decisions={n['decision_count']}, below_goal={n['below_goal_count']}, "
-            f"stale={n['stale_count']}, assumption_only={n['assumption_only_count']}"
+            f"stale={n['stale_count']}, assumption_only={n['assumption_only_count']}, "
+            f"non_empirical_only={n.get('non_empirical_only_count', n['assumption_only_count'])}"
         )
     lines.append("")
     if report.get("unverified_accepted"):
@@ -929,3 +951,410 @@ def render_design_maturity_markdown(report: Mapping[str, Any]) -> str:
             lines.append(f"- **{item['id']}**: {item['reason']}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _has_substantive_fail_closed_invariants(root: Path, cap_rel: str) -> bool:
+    """Return True when a CAP-* markdown doc has substantive content under `## Fail-Closed Invariants`."""
+    try:
+        cap_path = resolve_inside_root(cap_rel, root, field="cap_path", source="SpecResearchGraduation")
+        text = cap_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError, SpecGuardError):
+        return True
+    lines = text.splitlines()
+    start_idx: Optional[int] = None
+    for idx, ln in enumerate(lines):
+        if ln.strip() == "## Fail-Closed Invariants":
+            start_idx = idx + 1
+            break
+    if start_idx is None:
+        return False
+    body_lines: List[str] = []
+    for ln in lines[start_idx:]:
+        if ln.strip().startswith("## "):
+            break
+        cleaned = ln.strip().lstrip("-* ").strip().rstrip(".").lower()
+        if cleaned and cleaned not in ("none", "n/a", "na", "tbd"):
+            body_lines.append(cleaned)
+    return bool(body_lines)
+
+
+def _node_owned_caps_and_decs(
+    nid: str,
+    nodes_by_id: Mapping[str, Mapping[str, Any]],
+    caps_by_id: Mapping[str, Mapping[str, Any]],
+    decs_by_id: Mapping[str, Mapping[str, Any]],
+) -> Tuple[List[str], List[str]]:
+    node = nodes_by_id.get(nid) or {}
+    cap_ids: Set[str] = set(str(c) for c in (node.get("capabilities") or ()) if str(c).strip())
+    for cid, cap in caps_by_id.items():
+        if cap.get("owner_node") == nid or nid in (cap.get("owning_nodes") or ()):
+            cap_ids.add(cid)
+    dec_ids: Set[str] = set()
+    for cid in cap_ids:
+        cap = caps_by_id.get(cid)
+        if cap:
+            dec_ids.update(str(d) for d in (cap.get("decisions") or ()) if str(d).strip())
+    for did, dec in decs_by_id.items():
+        if set(dec.get("capabilities") or ()) & cap_ids:
+            dec_ids.add(did)
+    return sorted(cap_ids & set(caps_by_id)), sorted(dec_ids & set(decs_by_id))
+
+
+def _is_under_any_prefix(rel_posix: str, prefixes: Sequence[str]) -> bool:
+    norm_rel = rel_posix.replace("\\", "/").lstrip("./")
+    for raw in prefixes:
+        pfx = str(raw or "").replace("\\", "/").strip("/")
+        if not pfx:
+            continue
+        if pfx == "." or norm_rel == pfx or norm_rel.startswith(pfx + "/"):
+            return True
+    return False
+
+
+def audit_research_to_engineering_graduation(
+    root: Path,
+    validated: Mapping[str, Any],
+    cfg: ProjectConfig,
+    *,
+    base_graph_text: Optional[str],
+    base_ref: str,
+) -> Dict[str, Any]:
+    """Fail closed with `[SpecResearchGraduation]` when any node transitions `research -> engineering` without full readiness."""
+    if not base_graph_text:
+        return {"ok": True, "errors": [], "track_graduations": []}
+    try:
+        base_graph = json.loads(base_graph_text)
+    except (ValueError, json.JSONDecodeError):
+        return {"ok": True, "errors": [], "track_graduations": []}
+    if not isinstance(base_graph, dict) or not isinstance(base_graph.get("nodes"), list):
+        return {"ok": True, "errors": [], "track_graduations": []}
+
+    base_tracks: Dict[str, str] = {}
+    for raw_n in base_graph["nodes"]:
+        if isinstance(raw_n, dict) and isinstance(raw_n.get("id"), str) and raw_n["id"].strip():
+            base_tracks[raw_n["id"].strip()] = str(raw_n.get("development_track") or "engineering").strip()
+
+    nodes_by_id: Mapping[str, Mapping[str, Any]] = validated.get("nodes") or {}
+    caps_by_id: Mapping[str, Mapping[str, Any]] = validated.get("capabilities") or {}
+    decs_by_id: Mapping[str, Mapping[str, Any]] = validated.get("decisions") or {}
+    evals_by_id: Mapping[str, Mapping[str, Any]] = validated.get("evals") or {}
+
+    graduated_nodes = [
+        nid
+        for nid, node in sorted(nodes_by_id.items())
+        if base_tracks.get(nid) == "research"
+        and str(node.get("development_track") or "engineering").strip() == "engineering"
+    ]
+    if not graduated_nodes:
+        return {"ok": True, "errors": [], "track_graduations": []}
+
+    staleness = analyze_stale_decisions(root, validated, cfg)
+    stale_by_id = {d["id"]: d for d in staleness["decisions"]}
+
+    errors: List[str] = []
+    track_graduations: List[Dict[str, Any]] = []
+
+    for nid in graduated_nodes:
+        node_errors: List[str] = []
+        owned_caps, owned_decs = _node_owned_caps_and_decs(nid, nodes_by_id, caps_by_id, decs_by_id)
+        if not owned_caps and not owned_decs:
+            node_errors.append(
+                f"[SpecResearchGraduation] Node {nid!r} transitioned 'research' -> 'engineering' since {base_ref} "
+                "but owns zero CAP-* or DEC-* specifications"
+            )
+
+        # Build set of superseded decisions that are cleanly replaced by an accepted decision on this node
+        replaced_superseded: Set[str] = set()
+        for did in owned_decs:
+            dec = decs_by_id[did]
+            if str(dec.get("status") or "") == "accepted":
+                for sup_id in dec.get("supersedes") or ():
+                    replaced_superseded.add(str(sup_id))
+
+        for did in owned_decs:
+            dec = decs_by_id[did]
+            rel = str(dec.get("path") or did)
+            status = str(dec.get("status") or "provisional")
+            if status == "superseded" and did in replaced_superseded:
+                continue
+            if status != "accepted":
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned decision {did} ({rel}) has status={status!r} (must be 'accepted')"
+                )
+
+            open_blocking = [
+                str(oq.get("id") or "open_question")
+                for oq in (dec.get("open_questions") or ())
+                if str(oq.get("blocking_for") or "") in ("preprod", "release")
+            ]
+            if open_blocking:
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned decision {did} ({rel}) has blocking open_questions {open_blocking}"
+                )
+
+            st_info = stale_by_id.get(did, {})
+            cascade_state = str(st_info.get("state") or "resolved")
+            if cascade_state != "resolved":
+                reason_summary = "; ".join(st_info.get("reasons") or ()) or cascade_state
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned decision {did} ({rel}) is in cascade state {cascade_state!r} ({reason_summary})"
+                )
+
+            ev_refs = [str(r) for r in (dec.get("evidence_refs") or ())]
+            non_empirical = [r for r in ev_refs if r.startswith(NON_EMPIRICAL_REF_PREFIXES)]
+            empirical = [r for r in ev_refs if r.startswith(("run:", "test:"))]
+            if non_empirical and not empirical:
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned decision {did} ({rel}) relies on non-empirical evidence without run:/test: verification {non_empirical}"
+                )
+
+            eval_ref = dec.get("eval_ref")
+            if eval_ref and eval_ref in evals_by_id:
+                grounding = str(evals_by_id[eval_ref].get("grounding") or "")
+                if grounding in WEAK_RELEASE_GROUNDING:
+                    node_errors.append(
+                        f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                        f"owned decision {did} ({rel}) relies on weak evaluator grounding {grounding!r} ({eval_ref})"
+                    )
+
+            vtests = list(dec.get("verification_tests") or ())
+            if not vtests:
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned decision {did} ({rel}) requires non-empty existing 'verification_tests'"
+                )
+            else:
+                validate_verification_test_refs(
+                    vtests,
+                    repo_root=root,
+                    rel=rel,
+                    prefix="[SpecResearchGraduation]",
+                    field="verification_tests",
+                    errors=node_errors,
+                )
+
+            neg_vtests = list(dec.get("negative_verification_tests") or ())
+            if dec.get("anti_specs") and not neg_vtests:
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned decision {did} ({rel}) declares anti_specs and requires non-empty 'negative_verification_tests'"
+                )
+            if neg_vtests:
+                validate_verification_test_refs(
+                    neg_vtests,
+                    repo_root=root,
+                    rel=rel,
+                    prefix="[SpecResearchGraduation]",
+                    field="negative_verification_tests",
+                    errors=node_errors,
+                    require_node_id=True,
+                    require_negative_assertion=True,
+                )
+
+        for cid in owned_caps:
+            cap = caps_by_id[cid]
+            rel = str(cap.get("path") or cid)
+            vtests = list(cap.get("verification_tests") or ())
+            if not vtests:
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned capability {cid} ({rel}) requires non-empty existing 'verification_tests'"
+                )
+            else:
+                validate_verification_test_refs(
+                    vtests,
+                    repo_root=root,
+                    rel=rel,
+                    prefix="[SpecResearchGraduation]",
+                    field="verification_tests",
+                    errors=node_errors,
+                )
+
+            neg_vtests = list(cap.get("negative_verification_tests") or ())
+            needs_neg = bool(cap.get("anti_specs")) or _has_substantive_fail_closed_invariants(root, rel)
+            if needs_neg and not neg_vtests:
+                node_errors.append(
+                    f"[SpecResearchGraduation] Node {nid!r} cannot graduate 'research' -> 'engineering': "
+                    f"owned capability {cid} ({rel}) declares Fail-Closed Invariants / anti_specs and requires "
+                    "non-empty 'negative_verification_tests'"
+                )
+            if neg_vtests:
+                validate_verification_test_refs(
+                    neg_vtests,
+                    repo_root=root,
+                    rel=rel,
+                    prefix="[SpecResearchGraduation]",
+                    field="negative_verification_tests",
+                    errors=node_errors,
+                    require_node_id=True,
+                    require_negative_assertion=True,
+                )
+
+        errors.extend(node_errors)
+        track_graduations.append(
+            {
+                "node_id": nid,
+                "from_track": "research",
+                "to_track": "engineering",
+                "owned_capabilities": owned_caps,
+                "owned_decisions": owned_decs,
+                "ok": not node_errors,
+            }
+        )
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "track_graduations": track_graduations,
+    }
+
+
+def audit_probe_to_production_distillation(
+    root: Path,
+    validated: Mapping[str, Any],
+    cfg: ProjectConfig,
+    *,
+    diff_entries: Sequence[Tuple[str, Optional[str], str]],
+) -> List[str]:
+    """Fail closed with `[SpecDistillationGoalGap]` when new `strict_src_dirs` modules land while linked `EVAL-*`/`project_goals` are unmet or unverified."""
+    probe_dirs = tuple(getattr(cfg.spec, "probe_dirs", ()))
+    strict_prefixes = tuple(str(d).replace("\\", "/").strip("/") for d in cfg.rule0.strict_src_dirs if str(d).strip())
+    source_exts = {ext.lower() for ext in cfg.spec.source_extensions}
+    ignore_globs = cfg.spec.module_coverage_ignore_globs
+    if not strict_prefixes:
+        return []
+
+    nodes_by_id: Mapping[str, Mapping[str, Any]] = validated.get("nodes") or {}
+    caps_by_id: Mapping[str, Mapping[str, Any]] = validated.get("capabilities") or {}
+    decs_by_id: Mapping[str, Mapping[str, Any]] = validated.get("decisions") or {}
+    evals_by_id: Mapping[str, Mapping[str, Any]] = validated.get("evals") or {}
+
+    # Fast exit for classic SDID repos with zero Design Development decisions
+    has_dd_dec = any(
+        bool(d.get("project_goals") or d.get("eval_ref") or d.get("best_so_far"))
+        for d in decs_by_id.values()
+    )
+    if not has_dd_dec:
+        return []
+
+    diff_touches_probe = bool(probe_dirs) and any(
+        _is_under_any_prefix(new_p, probe_dirs) or (old_p is not None and _is_under_any_prefix(old_p, probe_dirs))
+        for _st, old_p, new_p in diff_entries
+    )
+
+    candidate_new_modules: List[Tuple[str, bool]] = []
+    for status, old_p, new_p in diff_entries:
+        if status == "D":
+            continue
+        norm_new = new_p.replace("\\", "/")
+        if Path(norm_new).suffix.lower() not in source_exts:
+            continue
+        if any(match_module_glob(norm_new, pat) for pat in ignore_globs):
+            continue
+        if not _is_under_any_prefix(norm_new, strict_prefixes):
+            continue
+        from_probe = bool(probe_dirs and old_p is not None and _is_under_any_prefix(old_p, probe_dirs))
+        is_new_in_strict = status == "A" or (
+            status.startswith(("R", "C"))
+            and (old_p is None or not _is_under_any_prefix(old_p, strict_prefixes))
+        )
+        if is_new_in_strict or from_probe:
+            candidate_new_modules.append((norm_new, from_probe or diff_touches_probe))
+
+    if not candidate_new_modules:
+        return []
+
+    node_globs = {
+        nid: tuple(n.get("module_globs") or ())
+        for nid, n in sorted(nodes_by_id.items())
+        if n.get("module_globs")
+    }
+    staleness = analyze_stale_decisions(root, validated, cfg)
+    stale_by_id = {d["id"]: d for d in staleness["decisions"]}
+    latest_runs_by_suite = _load_latest_ledger_runs_by_suite(root, cfg)
+
+    violations: List[str] = []
+    checked_pairs: Set[Tuple[str, str]] = set()
+    for rel_p, probe_related in candidate_new_modules:
+        owning_nodes = sorted(
+            nid for nid, globs in node_globs.items() if any(match_module_glob(rel_p, g) for g in globs)
+        )
+        for nid in owning_nodes:
+            track = str(nodes_by_id[nid].get("development_track") or "engineering").strip()
+            # Gate engineering-track nodes whenever probe_dirs or DD goals are active,
+            # and gate research-track nodes whenever the diff directly distills/co-modifies probe_dirs.
+            if track == "research" and not probe_related:
+                continue
+            _caps, owned_decs = _node_owned_caps_and_decs(nid, nodes_by_id, caps_by_id, decs_by_id)
+            for did in owned_decs:
+                if (rel_p, did) in checked_pairs:
+                    continue
+                checked_pairs.add((rel_p, did))
+                dec = decs_by_id[did]
+                if not (dec.get("project_goals") or dec.get("eval_ref") or dec.get("best_so_far")):
+                    continue
+                status = str(dec.get("status") or "provisional")
+                st_info = stale_by_id.get(did, {})
+                cascade_state = str(st_info.get("state") or "resolved")
+                bsf = dec.get("best_so_far") if isinstance(dec.get("best_so_far"), dict) else {}
+                bsf_status = str(bsf.get("status") or "").strip()
+                regime_grad = dec.get("regime_graduation") or ()
+                has_graduated_regime = any(
+                    isinstance(r, Mapping) and str(r.get("status") or "") == "graduated"
+                    for r in regime_grad
+                )
+
+                if cascade_state == "below_goal":
+                    if not (status == "accepted" and has_graduated_regime):
+                        reasons = "; ".join(st_info.get("reasons") or ()) or "below_goal"
+                        violations.append(
+                            f"[SpecDistillationGoalGap] {rel_p} (node {nid!r}) cannot land in strict_src_dirs "
+                            f"while linked decision {did} is 'below_goal' ({reasons})"
+                        )
+                elif cascade_state in ("stale", "blocked_upstream"):
+                    reasons = "; ".join(st_info.get("reasons") or ()) or cascade_state
+                    violations.append(
+                        f"[SpecDistillationGoalGap] {rel_p} (node {nid!r}) cannot land in strict_src_dirs "
+                        f"while linked decision {did} is {cascade_state!r} ({reasons})"
+                    )
+                elif bsf_status == "unverified":
+                    violations.append(
+                        f"[SpecDistillationGoalGap] {rel_p} (node {nid!r}) cannot land in strict_src_dirs "
+                        f"while linked decision {did} has best_so_far.status='unverified'"
+                    )
+                elif dec.get("project_goals") and status != "accepted":
+                    # Check whether a latest ledger run exists and satisfies every project_goal metric
+                    eval_ref = dec.get("eval_ref")
+                    ev = evals_by_id.get(eval_ref) if eval_ref else None
+                    suite = str(ev.get("eval_suite") or "") if ev else ""
+                    latest_run = latest_runs_by_suite.get(suite) if suite else None
+                    metrics = latest_run.get("metrics") if isinstance(latest_run, dict) and isinstance(latest_run.get("metrics"), dict) else {}
+                    unverified_goals: List[str] = []
+                    for g in dec.get("project_goals") or ():
+                        parsed_g = parse_goal_constraint(g)
+                        if not parsed_g:
+                            continue
+                        m_name, op, thresh = parsed_g
+                        val = metrics.get(m_name)
+                        if not isinstance(val, (int, float)) or isinstance(val, bool) or not evaluate_goal_constraint(float(val), op, thresh):
+                            unverified_goals.append(g)
+                    if unverified_goals:
+                        violations.append(
+                            f"[SpecDistillationGoalGap] {rel_p} (node {nid!r}) cannot land in strict_src_dirs "
+                            f"while linked decision {did} ({status!r}) has unverified/unmet project_goals {unverified_goals}"
+                        )
+
+                eval_ref = dec.get("eval_ref")
+                if eval_ref and eval_ref in evals_by_id:
+                    grounding = str(evals_by_id[eval_ref].get("grounding") or "")
+                    if grounding in WEAK_RELEASE_GROUNDING:
+                        violations.append(
+                            f"[SpecDistillationGoalGap] {rel_p} (node {nid!r}) cannot land in strict_src_dirs "
+                            f"while linked decision {did} relies on weak evaluator grounding {grounding!r} ({eval_ref})"
+                        )
+
+    return violations
