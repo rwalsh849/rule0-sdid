@@ -198,6 +198,8 @@ class SpecConfig:
     enforce_numeric_bounds: bool = False
     enforce_si_units: bool = False
     numeric_audit_ratchet: Optional[str] = None
+    boundary_schemas: Tuple[str, ...] = ()
+    runtime_schema_command: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -262,6 +264,8 @@ _KNOWN_SPEC_KEYS = frozenset(
         "enforce_numeric_bounds",
         "enforce_si_units",
         "numeric_audit_ratchet",
+        "boundary_schemas",
+        "runtime_schema_command",
     }
 )
 
@@ -527,6 +531,12 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         numeric_audit_ratchet=_require_str(raw["numeric_audit_ratchet"], "spec.numeric_audit_ratchet")
         if raw.get("numeric_audit_ratchet") is not None
         else defaults.numeric_audit_ratchet,
+        boundary_schemas=_require_str_tuple(raw["boundary_schemas"], "spec.boundary_schemas")
+        if "boundary_schemas" in raw
+        else defaults.boundary_schemas,
+        runtime_schema_command=_require_str_tuple(raw["runtime_schema_command"], "spec.runtime_schema_command")
+        if "runtime_schema_command" in raw
+        else defaults.runtime_schema_command,
     )
 
 

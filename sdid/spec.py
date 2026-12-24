@@ -51,6 +51,7 @@ from sdid._spec_evals import (
     validate_evals,
 )
 from sdid._spec_numeric import (
+    audit_boundary_schemas_and_parity,
     audit_schema_numeric_bounds_and_units,
     audit_spec_markdown_numeric_units,
 )
@@ -223,6 +224,8 @@ def validate_spec(
     validate_brownfield_spec_ratchet(nodes_by_id, caps, decs, cfg, errors)
     if getattr(cfg.spec, "enforce_numeric_bounds", False) or getattr(cfg.spec, "enforce_si_units", False):
         audit_schema_numeric_bounds_and_units(spec_path, root, spec_rel, cfg, errors)
+    if getattr(cfg.spec, "boundary_schemas", ()) or getattr(cfg.spec, "runtime_schema_command", ()):
+        audit_boundary_schemas_and_parity(spec_path, root, spec_rel, cfg, errors)
     if getattr(cfg.spec, "enforce_si_units", False):
         audit_spec_markdown_numeric_units(spec_path, root, spec_rel, cfg, errors)
     coverage = build_coverage(caps, decs)
@@ -724,6 +727,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enforce curated SI unit metadata on numeric Layer-2 JSON Schema properties and spec/ markdown threshold literals",
     )
     parser.add_argument(
+        "--check-boundary-schemas",
+        action="store_true",
+        help="Validate configured boundary_schemas / runtime_schema_command bounds and spec-to-boundary parity",
+    )
+    parser.add_argument(
         "--export-assurance-brief",
         action="store_true",
         help="Export a strict allowlist-projected, IP-safe Requirements Assurance Brief bound to spec_tree_sha256",
@@ -831,6 +839,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.design_maturity,
             args.check_numeric_bounds,
             args.check_si_units,
+            args.check_boundary_schemas,
             args.export_assurance_brief,
         ]
     ):
@@ -846,14 +855,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(args.repo_root).resolve()
     cfg = load_config(root, config_path=Path(args.config) if args.config else None)
     eff_spec_dir = args.spec_dir if args.spec_dir is not None else cfg.spec.spec_dir
-    if args.check_numeric_bounds or args.check_si_units:
+    if args.check_numeric_bounds or args.check_si_units or args.check_boundary_schemas:
         from dataclasses import replace
 
         cfg = replace(
             cfg,
             spec=replace(
                 cfg.spec,
-                enforce_numeric_bounds=cfg.spec.enforce_numeric_bounds or bool(args.check_numeric_bounds),
+                enforce_numeric_bounds=cfg.spec.enforce_numeric_bounds or bool(args.check_numeric_bounds or args.check_boundary_schemas),
                 enforce_si_units=cfg.spec.enforce_si_units or bool(args.check_si_units),
             ),
         )
@@ -871,6 +880,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.design_maturity
         or args.check_numeric_bounds
         or args.check_si_units
+        or args.check_boundary_schemas
     ):
         res = validate_spec(
             root,
@@ -895,7 +905,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not res["ok"]:
             exit_code = 1
             spec_friction_msgs.extend(res["errors"])
-        if args.check or args.check_numeric_bounds or args.check_si_units:
+        if args.check or args.check_numeric_bounds or args.check_si_units or args.check_boundary_schemas:
             if args.json:
                 json_payload["check"] = {
                     "ok": res["ok"],
