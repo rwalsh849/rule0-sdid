@@ -78,6 +78,7 @@
 | `DEC-003` | `accepted` | Never write an assurance brief to disk when post-render [AssuranceLeakGuard] detects a leaked path, excerpt, or caller-forbidden confidential term |
 | `DEC-004` | `provisional` | Never add CODEOWNERS parsing or contract-policy logic into rwalsh849/rule0 core when SdidPlugin.on_review_pack(), on_check_diff(), on_pre_tool_use(), and on_assurance_brief() already carry full blast-radius and Tier-2 escalation |
 | `DEC-004` | `provisional` | Never allow a breaking schema or behavioral change on a governed CONTRACT-* to merge silently without a major SemVer bump, producer + consumer test updates, and explicit consumer acknowledgment |
+| `DEC-004` | `provisional` | Never allow a node, team, or external consumer listed in forbidden_consumers to bind to a contract or contradict system_graph.json forbidden_deps without failing closed |
 | `DEC-004` | `provisional` | Never leak internal producer source code, file paths, or private spec bodies into exported cross-repo contracts.lock.json files |
 | `DEC-004` | `provisional` | Never require existing plain-Markdown CONTRACT-*.md files to add YAML frontmatter before sdid spec --check passes (zero migration tax) |
 
