@@ -35,3 +35,4 @@ jobs:
         run: |
           python3 -m pip install --no-cache-dir --no-deps --quiet "rule0>=1.0.0"
           rule0 guard --repo-root . --check --no-cache
+          rule0 test-audit --repo-root . --run-unittest --check-static --fail-on-budget --fail-on-static
