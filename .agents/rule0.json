@@ -26,6 +26,11 @@
     "source_extensions": [".py"]
   },
   "test_audit": {
-    "test_dirs": ["tests"]
+    "test_dirs": ["tests"],
+    "max_total_seconds": 90.0,
+    "max_test_seconds": 6.0,
+    "check_sleep_calls": true,
+    "max_sleep_seconds": 0.2,
+    "max_subprocesses_per_test": 12
   }
 }
