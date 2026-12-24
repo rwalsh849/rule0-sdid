@@ -2,6 +2,18 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.3.1 (2026-12-23)
+
+Ratified `DEC-002` Option A (`development_track: "engineering" | "research"`) and surfaced node tracks + linked `EVAL-*` contracts in `SPEC_INDEX.md` and `sdid spec --context-for` (`rwalsh849/rule0-sdid#4`).
+
+### Added
+- **`SPEC_INDEX.md` `Track` Column (Opt-In):** Renders a `Track` column in `## System Nodes` whenever any node declares `development_track`, while remaining 100% byte-identical for classic SDID repositories that omit `development_track`.
+- **`--context-for` Track Badges & Linked `EVAL-*` Surfacing:** `sdid spec --context-for <path_or_id>` now surfaces `` `track=<engineering|research>` `` on nodes declaring `development_track` and attaches linked `## Governed Evaluation Contracts (EVAL-*)` (`evals` in JSON) when matching decisions reference `EVAL-*`.
+- Ratified `spec/decisions/DEC-002.md` (`status: accepted`, Option A selected) with positive and negative verification tests in `tests/test_design_development.py`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.3.0` → `0.3.1`):** Classic SDID repositories that do not set `development_track` produce 100% byte-identical `spec_graph.json`, `SPEC_INDEX.md`, and `--context-for` outputs. Repositories declaring `development_track` on `system_graph.json` nodes should re-run `sdid spec --repo-root . --compile-index` after upgrading (`pip install -U "rule0-sdid==0.3.1"` or `pip install -U "rule0[sdid]"`).
+
 ## 0.3.0 (2026-12-23)
 
 Opt-in cross-layer numeric `[min, max]` bounds ratchet and SI unit enforcement for robotics, embedded, hardware-control, medical, industrial, and simulation repositories (`rwalsh849/rule0-sdid#3`).
