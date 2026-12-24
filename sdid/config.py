@@ -195,6 +195,9 @@ class SpecConfig:
     unspecd_node_cap: Optional[int] = None
     spec_first_legacy_nodes: Tuple[str, ...] = ()
     enforce_pre_edit_context: Optional[bool] = None
+    enforce_numeric_bounds: bool = False
+    enforce_si_units: bool = False
+    numeric_audit_ratchet: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -256,6 +259,9 @@ _KNOWN_SPEC_KEYS = frozenset(
         "unspecd_node_cap",
         "spec_first_legacy_nodes",
         "enforce_pre_edit_context",
+        "enforce_numeric_bounds",
+        "enforce_si_units",
+        "numeric_audit_ratchet",
     }
 )
 
@@ -512,6 +518,15 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         unspecd_node_cap=unspecd_node_cap,
         spec_first_legacy_nodes=spec_first_legacy_nodes,
         enforce_pre_edit_context=enforce_pre_edit_context,
+        enforce_numeric_bounds=_require_bool(raw["enforce_numeric_bounds"], "spec.enforce_numeric_bounds")
+        if "enforce_numeric_bounds" in raw
+        else defaults.enforce_numeric_bounds,
+        enforce_si_units=_require_bool(raw["enforce_si_units"], "spec.enforce_si_units")
+        if "enforce_si_units" in raw
+        else defaults.enforce_si_units,
+        numeric_audit_ratchet=_require_str(raw["numeric_audit_ratchet"], "spec.numeric_audit_ratchet")
+        if raw.get("numeric_audit_ratchet") is not None
+        else defaults.numeric_audit_ratchet,
     )
 
 

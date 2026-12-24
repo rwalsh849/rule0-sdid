@@ -1,0 +1,546 @@
+"""Opt-in cross-layer numeric `[min, max]` bounds ratchet and SI unit enforcement (`rwalsh849/rule0-sdid#3`).
+
+Pure Python standard library (`0s` startup). Disabled by default (`enforce_numeric_bounds=False`,
+`enforce_si_units=False`) so typical web/CRUD repositories experience zero overhead or behavior
+changes. Designed for robotics, embedded, hardware-control, medical, industrial, and simulation
+repositories requiring fail-closed numeric bounds and explicit SI units across spec layers.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from sdid._spec_yaml import SpecGuardError, ensure_path_inside_root, resolve_inside_root
+from sdid.config import ProjectConfig
+
+VALID_SI_UNITS: frozenset[str] = frozenset(
+    {
+        # SI base & coherent derived units
+        "m",
+        "s",
+        "kg",
+        "m/s",
+        "m/s^2",
+        "rad",
+        "rad/s",
+        "rad/s^2",
+        "K",
+        "degC",
+        "Hz",
+        "N",
+        "N*m",
+        "V",
+        "A",
+        "W",
+        "J",
+        "Pa",
+        "m^2",
+        "m^3",
+        "kg/m^3",
+        "ohm",
+        "F",
+        "H",
+        "T",
+        "lm",
+        "lx",
+        # Digital / image / signal units
+        "px",
+        "B",
+        "B/s",
+        "bps",
+        "dB",
+        # Explicit dimensionless classes
+        "1",
+        "count",
+        "ratio",
+        "%",
+        "dimensionless",
+        "index",
+        "flag",
+    }
+)
+
+LEGACY_NON_SI_UNITS: frozenset[str] = frozenset(
+    {
+        "deg",
+        "deg/s",
+        "ms",
+        "us",
+        "ns",
+        "min",
+        "h",
+        "km",
+        "km/h",
+        "cm",
+        "mm",
+        "Wh",
+        "mWh",
+        "Ah",
+        "mAh",
+        "bar",
+        "mbar",
+        "psi",
+        "ft",
+        "in",
+        "lb",
+        "rpm",
+    }
+)
+
+_BOUND_KEYS: Tuple[str, ...] = ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum")
+_UNIT_KEYS: Tuple[str, ...] = ("x-si-unit", "unit", "x-si-equivalent")
+
+# High-precision pattern for explicit `param_name = <number>` declarations in spec markdown
+# (e.g. `timeout = 0.5`, `max_velocity = 12.0 m/s`) that avoids false positives on prose/versions/dates.
+_MD_ASSIGN_RE = re.compile(
+    r"(?:`|\b)([a-z][a-z0-9_]{2,})\s*=\s*([+-]?(?:\d+\.\d+|\d+)(?:[eE][+-]?\d+)?)(?:\s*([A-Za-z%/^0-9*]+))?(?:`|\b)"
+)
+_EXEMPT_MD_PARAM_NAMES: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "version",
+        "status",
+        "code",
+        "exit_code",
+        "port",
+        "year",
+        "line",
+        "lines",
+        "step",
+        "tier",
+        "level",
+        "layer",
+        "phase",
+        "seed",
+        "id",
+        "pr",
+        "issue",
+    }
+)
+_UNIT_EXEMPT_MARKER_RE = re.compile(r"\bsdid-unit-ok\b|\brule0-ok\s*:", re.IGNORECASE)
+_NEG_TEST_SIGNAL_RE = re.compile(
+    r"(assertRaises|pytest\.raises|ValueError|TypeError|RangeError|out[_ -]?of[_ -]?range|"
+    r"nan|inf|math\.inf|float\(['\"]nan['\"]\)|float\(['\"]inf['\"]\)|bool|negative|below[_ ]?min|above[_ ]?max|reject)",
+    re.IGNORECASE,
+)
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _schema_is_numeric(node: Mapping[str, Any]) -> bool:
+    raw_type = node.get("type")
+    if isinstance(raw_type, str):
+        return raw_type in ("number", "integer")
+    if isinstance(raw_type, list):
+        return any(t in ("number", "integer") for t in raw_type)
+    return False
+
+
+def _iter_numeric_schema_nodes(
+    schema_obj: Any,
+    *,
+    pointer: str = "",
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively collect `(json_pointer, subschema)` pairs for all numeric schema nodes."""
+    found: List[Tuple[str, Dict[str, Any]]] = []
+    if not isinstance(schema_obj, dict):
+        return found
+
+    if _schema_is_numeric(schema_obj):
+        found.append((pointer or "$", schema_obj))
+
+    for map_key in ("properties", "patternProperties", "$defs", "definitions"):
+        sub = schema_obj.get(map_key)
+        if isinstance(sub, dict):
+            for k, v in sorted(sub.items()):
+                sub_ptr = f"{pointer}.{map_key}.{k}" if pointer else f"{map_key}.{k}"
+                found.extend(_iter_numeric_schema_nodes(v, pointer=sub_ptr))
+
+    items = schema_obj.get("items")
+    if isinstance(items, dict):
+        sub_ptr = f"{pointer}.items" if pointer else "items"
+        found.extend(_iter_numeric_schema_nodes(items, pointer=sub_ptr))
+    elif isinstance(items, list):
+        for idx, item in enumerate(items):
+            sub_ptr = f"{pointer}.items[{idx}]" if pointer else f"items[{idx}]"
+            found.extend(_iter_numeric_schema_nodes(item, pointer=sub_ptr))
+
+    for comb_key in ("allOf", "anyOf", "oneOf"):
+        comb = schema_obj.get(comb_key)
+        if isinstance(comb, list):
+            for idx, item in enumerate(comb):
+                sub_ptr = f"{pointer}.{comb_key}[{idx}]" if pointer else f"{comb_key}[{idx}]"
+                found.extend(_iter_numeric_schema_nodes(item, pointer=sub_ptr))
+
+    return found
+
+
+def load_numeric_audit_ratchet(
+    root: Path,
+    ratchet_rel: Optional[str],
+    errors: List[str],
+) -> Tuple[Set[str], Set[str]]:
+    """Load optional brownfield monotonic ratchet allowlists (`bounds_allowlist`, `units_allowlist`)."""
+    if not ratchet_rel or not str(ratchet_rel).strip():
+        return set(), set()
+    try:
+        rp = resolve_inside_root(str(ratchet_rel), root, field="spec.numeric_audit_ratchet", source="config")
+    except SpecGuardError as exc:
+        errors.append(f"[SpecNumericRatchet] {exc}")
+        return set(), set()
+    if not rp.is_file():
+        errors.append(f"[SpecNumericRatchet] Configured ratchet baseline file does not exist: {ratchet_rel!r}")
+        return set(), set()
+    try:
+        data = json.loads(rp.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        errors.append(f"[SpecNumericRatchet] Failed parsing ratchet file {ratchet_rel!r}: {exc}")
+        return set(), set()
+    if not isinstance(data, dict):
+        errors.append(f"[SpecNumericRatchet] Ratchet file {ratchet_rel!r} must contain a JSON object")
+        return set(), set()
+
+    bounds_allow: Set[str] = set()
+    units_allow: Set[str] = set()
+    for field_name, target_set in (("bounds_allowlist", bounds_allow), ("units_allowlist", units_allow)):
+        raw_list = data.get(field_name, [])
+        if not isinstance(raw_list, list) or not all(isinstance(x, str) and x.strip() for x in raw_list):
+            errors.append(
+                f"[SpecNumericRatchet] {ratchet_rel!r} field {field_name!r} must be a list of non-empty strings"
+            )
+            continue
+        target_set.update(x.strip() for x in raw_list)
+    return bounds_allow, units_allow
+
+
+def _validate_single_numeric_node_bounds(key: str, node: Mapping[str, Any]) -> List[str]:
+    # Fixed categorical const/enum values are not configurable ranges
+    if "const" in node or "enum" in node:
+        return []
+
+    has_min = "minimum" in node
+    has_emin = "exclusiveMinimum" in node
+    has_max = "maximum" in node
+    has_emax = "exclusiveMaximum" in node
+
+    lower_val: Optional[float] = None
+    lower_excl = False
+    if has_min:
+        if not _is_finite_number(node["minimum"]):
+            return [f"[SpecNumericBounds] {key}: 'minimum' must be a finite non-boolean number, got {node['minimum']!r}"]
+        lower_val = float(node["minimum"])
+    elif has_emin:
+        if not _is_finite_number(node["exclusiveMinimum"]):
+            return [
+                f"[SpecNumericBounds] {key}: 'exclusiveMinimum' must be a finite non-boolean number, "
+                f"got {node['exclusiveMinimum']!r}"
+            ]
+        lower_val = float(node["exclusiveMinimum"])
+        lower_excl = True
+
+    upper_val: Optional[float] = None
+    upper_excl = False
+    if has_max:
+        if not _is_finite_number(node["maximum"]):
+            return [f"[SpecNumericBounds] {key}: 'maximum' must be a finite non-boolean number, got {node['maximum']!r}"]
+        upper_val = float(node["maximum"])
+    elif has_emax:
+        if not _is_finite_number(node["exclusiveMaximum"]):
+            return [
+                f"[SpecNumericBounds] {key}: 'exclusiveMaximum' must be a finite non-boolean number, "
+                f"got {node['exclusiveMaximum']!r}"
+            ]
+        upper_val = float(node["exclusiveMaximum"])
+        upper_excl = True
+
+    if lower_val is None or upper_val is None:
+        missing = []
+        if lower_val is None:
+            missing.append("minimum/exclusiveMinimum")
+        if upper_val is None:
+            missing.append("maximum/exclusiveMaximum")
+        return [
+            f"[SpecNumericBounds] {key}: numeric schema property must define finite [min, max] bounds "
+            f"(missing {', '.join(missing)})"
+        ]
+
+    if lower_val > upper_val or ((lower_excl or upper_excl) and lower_val >= upper_val):
+        return [
+            f"[SpecNumericBounds] {key}: invalid numeric bounds lower={lower_val} (exclusive={lower_excl}) "
+            f"vs upper={upper_val} (exclusive={upper_excl})"
+        ]
+    return []
+
+
+def _validate_single_numeric_node_unit(key: str, node: Mapping[str, Any]) -> List[str]:
+    raw_unit = node.get("x-si-unit") if "x-si-unit" in node else node.get("unit")
+    if not isinstance(raw_unit, str) or not raw_unit.strip():
+        return [
+            f"[SpecSIUnit] {key}: numeric schema property is missing explicit SI unit metadata "
+            "('x-si-unit' or 'unit')"
+        ]
+    unit = raw_unit.strip()
+    if unit in VALID_SI_UNITS:
+        return []
+    if unit in LEGACY_NON_SI_UNITS:
+        equiv = node.get("x-si-equivalent")
+        if isinstance(equiv, str) and equiv.strip() in VALID_SI_UNITS:
+            return []
+        return [
+            f"[SpecSIUnit] {key}: legacy non-SI unit {unit!r} requires explicit 'x-si-equivalent' "
+            f"from curated SI allowlist (e.g. 'rad', 's', 'J')"
+        ]
+    return [
+        f"[SpecSIUnit] {key}: unrecognized unit {unit!r}; must be in curated SI/dimensionless allowlist "
+        "(or a legacy wire unit paired with 'x-si-equivalent')"
+    ]
+
+
+def audit_schema_numeric_bounds_and_units(
+    spec_path: Path,
+    repo_root: Path,
+    spec_rel: str,
+    cfg: ProjectConfig,
+    errors: List[str],
+    *,
+    enforce_bounds: Optional[bool] = None,
+    enforce_units: Optional[bool] = None,
+    strict_keys: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """Validate Layer-2 JSON schemas for finite `[min, max]` bounds and curated SI units (with optional ratchet)."""
+    do_bounds = (
+        bool(enforce_bounds)
+        if enforce_bounds is not None
+        else bool(getattr(cfg.spec, "enforce_numeric_bounds", False))
+    )
+    do_units = (
+        bool(enforce_units)
+        if enforce_units is not None
+        else bool(getattr(cfg.spec, "enforce_si_units", False))
+    )
+    if not do_bounds and not do_units:
+        return {"checked_schemas": 0, "checked_properties": 0, "ratcheted_keys": []}
+
+    ratchet_rel = getattr(cfg.spec, "numeric_audit_ratchet", None)
+    bounds_allow, units_allow = load_numeric_audit_ratchet(repo_root, ratchet_rel, errors)
+    unratchetable = strict_keys or set()
+
+    schemas_dir = spec_path / "schemas"
+    if not schemas_dir.is_dir():
+        return {"checked_schemas": 0, "checked_properties": 0, "ratcheted_keys": []}
+
+    checked_schemas = 0
+    checked_props = 0
+    ratcheted_hits: List[str] = []
+
+    for schema_file in sorted(schemas_dir.glob("*.schema.json")):
+        try:
+            resolved_schema, rel = ensure_path_inside_root(
+                schema_file, repo_root, source=f"{spec_rel}/schemas/{schema_file.name}"
+            )
+            obj = json.loads(resolved_schema.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SpecGuardError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        checked_schemas += 1
+
+        for ptr, node in _iter_numeric_schema_nodes(obj):
+            checked_props += 1
+            key = f"{rel}#{ptr}"
+            if do_bounds:
+                b_errs = _validate_single_numeric_node_bounds(key, node)
+                if b_errs:
+                    if key in bounds_allow and key not in unratchetable:
+                        ratcheted_hits.append(f"bounds:{key}")
+                    else:
+                        errors.extend(b_errs)
+            if do_units:
+                u_errs = _validate_single_numeric_node_unit(key, node)
+                if u_errs:
+                    if key in units_allow and key not in unratchetable:
+                        ratcheted_hits.append(f"units:{key}")
+                    else:
+                        errors.extend(u_errs)
+
+    return {
+        "checked_schemas": checked_schemas,
+        "checked_properties": checked_props,
+        "ratcheted_keys": sorted(ratcheted_hits),
+    }
+
+
+def audit_spec_markdown_numeric_units(
+    spec_path: Path,
+    repo_root: Path,
+    spec_rel: str,
+    cfg: ProjectConfig,
+    errors: List[str],
+    *,
+    enforce_units: Optional[bool] = None,
+) -> int:
+    """Audit explicit `param = <number>` threshold literals in `spec/` Markdown docs for SI units."""
+    do_units = (
+        bool(enforce_units)
+        if enforce_units is not None
+        else bool(getattr(cfg.spec, "enforce_si_units", False))
+    )
+    if not do_units:
+        return 0
+
+    checked_docs = 0
+    doc_globs = (
+        ("capabilities", "CAP-*.md"),
+        ("decisions", "DEC-*.md"),
+        ("contracts", "CONTRACT-*.md"),
+    )
+    for subdir, pattern in doc_globs:
+        folder = spec_path / subdir
+        if not folder.is_dir():
+            continue
+        for fp in sorted(folder.glob(pattern)):
+            try:
+                resolved_fp, rel = ensure_path_inside_root(fp, repo_root, source=f"{spec_rel}/{subdir}/{fp.name}")
+                raw_text = resolved_fp.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError, SpecGuardError):
+                continue
+            checked_docs += 1
+
+            lines = raw_text.splitlines()
+            in_frontmatter = False
+            in_fence = False
+            for idx, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if idx == 1 and stripped == "---":
+                    in_frontmatter = True
+                    continue
+                if in_frontmatter:
+                    if stripped == "---":
+                        in_frontmatter = False
+                    continue
+                if stripped.startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence or _UNIT_EXEMPT_MARKER_RE.search(line):
+                    continue
+                for m in _MD_ASSIGN_RE.finditer(line):
+                    param_name, num_str, trailing_unit = m.group(1), m.group(2), m.group(3)
+                    if param_name in _EXEMPT_MD_PARAM_NAMES:
+                        continue
+                    if not trailing_unit:
+                        errors.append(
+                            f"[SpecLiteralSIUnit] {rel}:{idx}: numeric threshold `{param_name} = {num_str}` "
+                            "is missing an explicit SI unit (e.g. 's', 'm/s', 'Hz', 'count', or mark with 'sdid-unit-ok')"
+                        )
+                    elif trailing_unit not in VALID_SI_UNITS and trailing_unit not in LEGACY_NON_SI_UNITS:
+                        errors.append(
+                            f"[SpecLiteralSIUnit] {rel}:{idx}: numeric threshold `{param_name} = {num_str} {trailing_unit}` "
+                            f"uses unrecognized unit {trailing_unit!r}"
+                        )
+    return checked_docs
+
+
+def _extract_schema_numeric_signature(schema_text: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    if not schema_text:
+        return {}
+    try:
+        obj = json.loads(schema_text)
+    except (ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    sig: Dict[str, Dict[str, Any]] = {}
+    for ptr, node in _iter_numeric_schema_nodes(obj):
+        sig[ptr] = {k: node[k] for k in (*_BOUND_KEYS, *_UNIT_KEYS) if k in node}
+    return sig
+
+
+def audit_schema_bounds_api_drift(
+    root: Path,
+    cfg: ProjectConfig,
+    *,
+    spec_rel: str,
+    diff_entries: Sequence[Tuple[str, Optional[str], str]],
+    git_show_fn: Any,
+    merge_base: str,
+    has_valid_ack: bool = False,
+) -> List[str]:
+    """Flag modified schema `[min, max]` bounds or SI units in `--check-api-drift` unless paired with negative boundary tests."""
+    do_bounds = bool(getattr(cfg.spec, "enforce_numeric_bounds", False))
+    do_units = bool(getattr(cfg.spec, "enforce_si_units", False))
+    if not do_bounds and not do_units:
+        return []
+
+    schema_prefix = f"{spec_rel}/schemas/"
+    changed_bound_keys: List[Tuple[str, str]] = []
+    modified_strict_keys: Set[str] = set()
+
+    for status, old_p, new_p in diff_entries:
+        if status == "D" or not new_p.startswith(schema_prefix) or not new_p.endswith(".schema.json"):
+            continue
+        new_text = git_show_fn(root, "HEAD", new_p)
+        old_text = git_show_fn(root, merge_base, old_p) if old_p is not None else None
+        new_sig = _extract_schema_numeric_signature(new_text)
+        old_sig = _extract_schema_numeric_signature(old_text)
+        for ptr, new_meta in sorted(new_sig.items()):
+            old_meta = old_sig.get(ptr)
+            if old_meta != new_meta:
+                full_key = f"{new_p}#{ptr}"
+                modified_strict_keys.add(full_key)
+                if old_meta is not None:
+                    changed_bound_keys.append((new_p, ptr))
+
+    violations: List[str] = []
+    # Modified or newly added properties cannot hide behind brownfield numeric_audit_ratchet!
+    if modified_strict_keys:
+        spec_path = (root / spec_rel).resolve()
+        audit_schema_numeric_bounds_and_units(
+            spec_path,
+            root,
+            spec_rel,
+            cfg,
+            violations,
+            strict_keys=modified_strict_keys,
+        )
+
+    if not changed_bound_keys or has_valid_ack:
+        return violations
+
+    test_dirs = tuple(str(d).replace("\\", "/").strip("/") for d in cfg.test_audit.test_dirs if str(d).strip()) or ("tests",)
+    touched_tests: List[str] = []
+    for status, _old_p, new_p in diff_entries:
+        if status == "D":
+            continue
+        norm = new_p.replace("\\", "/")
+        if any(norm == td or norm.startswith(td + "/") for td in test_dirs) and norm.endswith(".py"):
+            touched_tests.append(norm)
+
+    if not touched_tests:
+        summary = ", ".join(f"{p}#{ptr}" for p, ptr in changed_bound_keys[:4])
+        violations.append(
+            f"[SpecBoundsDrift] Schema numeric bounds/units changed ({summary}) without updating tests "
+            f"under {list(test_dirs)} (add negative boundary tests for out-of-range/NaN/Inf/bool fail-closed checks)"
+        )
+        return violations
+
+    has_negative_boundary_test = False
+    for t_rel in touched_tests:
+        t_text = git_show_fn(root, "HEAD", t_rel) or ""
+        if _NEG_TEST_SIGNAL_RE.search(t_text):
+            has_negative_boundary_test = True
+            break
+
+    if not has_negative_boundary_test:
+        summary = ", ".join(f"{p}#{ptr}" for p, ptr in changed_bound_keys[:4])
+        violations.append(
+            f"[SpecBoundsDrift] Schema numeric bounds/units changed ({summary}); modified test(s) {touched_tests} "
+            "lack fail-closed negative boundary assertions (assertRaises/ValueError/out-of-range/NaN/Inf/bool)"
+        )
+
+    return violations

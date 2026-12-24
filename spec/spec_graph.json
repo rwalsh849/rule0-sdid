@@ -69,7 +69,8 @@
       "id": "CAP-002",
       "negative_verification_tests": [
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed",
-        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs"
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs",
+        "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed"
       ],
       "owner_node": "spec_engine",
       "path": "spec/capabilities/CAP-002.md",
@@ -77,7 +78,8 @@
         "spec/schemas/sdid_config.schema.json"
       ],
       "source_issues": [
-        "rwalsh849/rule0-sdid#1"
+        "rwalsh849/rule0-sdid#1",
+        "rwalsh849/rule0-sdid#3"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -87,7 +89,9 @@
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_eval_contract_goal_gap_staleness_and_design_maturity_end_to_end",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_dir_import_leak_guard_dual_profile",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_to_production_distillation_goal_gap_gate",
-        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready"
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready",
+        "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
+        "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile"
       ]
     },
     {
@@ -115,26 +119,33 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 2,
+    "issue_count": 3,
     "issues": {
-      "rwalsh849/rule0#224": {
-        "capabilities": [],
-        "decisions": [
-          "DEC-002"
-        ]
-      },
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
           "CAP-002"
         ],
         "decisions": []
+      },
+      "rwalsh849/rule0-sdid#3": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#4": {
+        "capabilities": [],
+        "decisions": [
+          "DEC-002"
+        ]
       }
     },
     "pr_count": 0,
     "prs": {},
     "source_issues": [
-      "rwalsh849/rule0#224",
-      "rwalsh849/rule0-sdid#1"
+      "rwalsh849/rule0-sdid#1",
+      "rwalsh849/rule0-sdid#3",
+      "rwalsh849/rule0-sdid#4"
     ],
     "source_prs": []
   },
@@ -181,7 +192,7 @@
       "default_in_code": "Optional `development_track` in `{\"engineering\", \"research\"}` on `system_graph.json` nodes (defaults implicitly to `\"engineering\"` and omitted from compiled `spec_graph.json` when undeclared)",
       "evidence_refs": [
         "doc:standards/SDID.md",
-        "issue:rwalsh849/rule0#224"
+        "issue:rwalsh849/rule0-sdid#4"
       ],
       "extends": [
         "DEC-001"
@@ -194,16 +205,16 @@
       ],
       "path": "spec/decisions/DEC-002.md",
       "reopen_triggers": [
-        "Human decision resolves rwalsh849/rule0#224 in a post-`v0.1.0` release",
+        "Human decision resolves rwalsh849/rule0-sdid#4 in a post-`v0.1.0` release",
         "Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary"
       ],
       "source_issues": [
-        "rwalsh849/rule0#224"
+        "rwalsh849/rule0-sdid#4"
       ],
       "source_prs": [],
       "status": "pending_decision",
       "title": "Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos",
-      "tracking_issue": "rwalsh849/rule0#224"
+      "tracking_issue": "rwalsh849/rule0-sdid#4"
     }
   ],
   "nodes": [
@@ -298,7 +309,7 @@
       ],
       "path": "spec/decisions/DEC-002.md",
       "summary": "Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos",
-      "tracking_issue": "rwalsh849/rule0#224"
+      "tracking_issue": "rwalsh849/rule0-sdid#4"
     }
   ],
   "schema_version": "1.0",

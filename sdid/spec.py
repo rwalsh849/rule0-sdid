@@ -43,6 +43,10 @@ from sdid._spec_evals import (
     validate_eval_decision_cross_links,
     validate_evals,
 )
+from sdid._spec_numeric import (
+    audit_schema_numeric_bounds_and_units,
+    audit_spec_markdown_numeric_units,
+)
 from sdid._spec_validators import (
     CAP_REQUIRED_FRONTMATTER_KEYS as CAP_REQUIRED_FRONTMATTER_KEYS,
     CAP_REQUIRED_HEADINGS as CAP_REQUIRED_HEADINGS,
@@ -210,6 +214,10 @@ def validate_spec(
     validate_cross_links(nodes_by_id, caps, decs, errors)
     validate_eval_decision_cross_links(decs, evals, errors)
     validate_brownfield_spec_ratchet(nodes_by_id, caps, decs, cfg, errors)
+    if getattr(cfg.spec, "enforce_numeric_bounds", False) or getattr(cfg.spec, "enforce_si_units", False):
+        audit_schema_numeric_bounds_and_units(spec_path, root, spec_rel, cfg, errors)
+    if getattr(cfg.spec, "enforce_si_units", False):
+        audit_spec_markdown_numeric_units(spec_path, root, spec_rel, cfg, errors)
     coverage = build_coverage(caps, decs)
     pending_decisions = collect_pending_decisions(decs)
 
@@ -664,6 +672,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Scope --stale-decisions or --design-maturity to a single system_graph.json node ID",
     )
+    parser.add_argument(
+        "--check-numeric-bounds",
+        action="store_true",
+        help="Enforce finite [min, max] bounds on all numeric Layer-2 JSON Schema properties (honoring spec.numeric_audit_ratchet)",
+    )
+    parser.add_argument(
+        "--check-si-units",
+        action="store_true",
+        help="Enforce curated SI unit metadata on numeric Layer-2 JSON Schema properties and spec/ markdown threshold literals",
+    )
     add_snapshot_args(parser)
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
@@ -739,6 +757,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.reopen_triggers,
             args.stale_decisions,
             args.design_maturity,
+            args.check_numeric_bounds,
+            args.check_si_units,
         ]
     ):
         parser.error(
@@ -752,6 +772,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(args.repo_root).resolve()
     cfg = load_config(root, config_path=Path(args.config) if args.config else None)
     eff_spec_dir = args.spec_dir if args.spec_dir is not None else cfg.spec.spec_dir
+    if args.check_numeric_bounds or args.check_si_units:
+        from dataclasses import replace
+
+        cfg = replace(
+            cfg,
+            spec=replace(
+                cfg.spec,
+                enforce_numeric_bounds=cfg.spec.enforce_numeric_bounds or bool(args.check_numeric_bounds),
+                enforce_si_units=cfg.spec.enforce_si_units or bool(args.check_si_units),
+            ),
+        )
     exit_code = 0
     json_payload: Dict[str, Any] = {"ok": True}
     spec_friction_msgs: List[str] = []
@@ -764,6 +795,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.fail_on_blocking_decisions is not None
         or args.stale_decisions
         or args.design_maturity
+        or args.check_numeric_bounds
+        or args.check_si_units
     ):
         res = validate_spec(
             root,
@@ -788,7 +821,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not res["ok"]:
             exit_code = 1
             spec_friction_msgs.extend(res["errors"])
-        if args.check:
+        if args.check or args.check_numeric_bounds or args.check_si_units:
             if args.json:
                 json_payload["check"] = {
                     "ok": res["ok"],
