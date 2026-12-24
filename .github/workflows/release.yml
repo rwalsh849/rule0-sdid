@@ -241,12 +241,7 @@ jobs:
             "$RUNNER_TEMP/wheel-smoke-venv/bin/sdid" spec --repo-root "$GITHUB_WORKSPACE" --check --check-index-fresh
             "$RUNNER_TEMP/wheel-smoke-venv/bin/sdid" ledger --help >/dev/null
             "$RUNNER_TEMP/wheel-smoke-venv/bin/sdid" split-audit --help >/dev/null
-            "$RUNNER_TEMP/wheel-smoke-venv/bin/python" -c '
-import importlib.metadata as md
-eps = list(md.entry_points(group="rule0.plugins"))
-assert any(ep.name == "sdid" and ep.value == "sdid.rule0_plugin:create_plugin" for ep in eps), eps
-print("OK: rule0.plugins entry point verified:", eps)
-'
+            "$RUNNER_TEMP/wheel-smoke-venv/bin/python" -c 'import importlib.metadata as md; eps = list(md.entry_points(group="rule0.plugins")); assert any(ep.name == "sdid" and ep.value == "sdid.rule0_plugin:create_plugin" for ep in eps), eps; print("OK: rule0.plugins entry point verified:", eps)'
           )
 
       - name: Upload attested Python distributions for downstream PyPI job
