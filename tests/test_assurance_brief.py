@@ -10,8 +10,9 @@ import subprocess
 import tempfile
 import unittest
 
-from sdid._spec_assurance import audit_assurance_brief_for_leaks
+from sdid._spec_assurance import _collect_sensitive_leak_corpus, audit_assurance_brief_for_leaks
 from sdid._spec_snapshot import compute_spec_tree_sha256
+from sdid._spec_yaml import SpecGuardError
 from sdid.config import load_config
 from sdid.rule0_plugin import SdidPlugin
 from sdid.spec import (
@@ -142,6 +143,17 @@ def _write_proprietary_spec_repo(root: Path) -> None:
         "---\nid: DEC-001\ntitle: Confidential Covariance Filter Architecture\nstatus: accepted\n"
         "resolution_mode: metric_then_human\neval_ref: EVAL-001\n"
         "project_goals: ['recall_at_5 >= 0.92']\n"
+        "operating_envelope:\n"
+        "  max_crosswind_mps: 14.5\n"
+        "  thermal_ceiling_label: custom_optics_envelope_v4\n"
+        "best_so_far:\n"
+        "  run_id: run_secret_01\n"
+        "  status: meets_goal\n"
+        "  note: Proprietary optical fusion baseline exceeds target recall\n"
+        "regime_graduation:\n"
+        "  - slice: daylight_clear_corridor\n"
+        "    status: graduated\n"
+        "    note: Validated on confidential highland flight range\n"
         "evidence_refs: [run:run_secret_01]\n"
         "reopen_triggers: ['Hardware sensor revision changes noise floor']\n"
         "anti_specs: ['Never ship secret_optics_kernel_v9 without calibrated bench test']\n"
@@ -232,6 +244,11 @@ class TestRequirementsAssuranceBrief(unittest.TestCase):
                 "night_fog_glare",
                 "alpha_zeta_9",
                 "vendor X",
+                "max_crosswind_mps",
+                "custom_optics_envelope_v4",
+                "run_secret_01",
+                "Proprietary optical fusion baseline",
+                "daylight_clear_corridor",
                 "CAP-001",
                 "DEC-001",
                 "HAZ-001",
@@ -395,6 +412,45 @@ class TestRequirementsAssuranceBrief(unittest.TestCase):
                 res_tier_leak = export_assurance_brief(root, redaction_level=tier, allow_dirty=True)
                 self.assertFalse(res_tier_leak["ok"], f"{tier} tier failed to block leaked public_summary")
                 self.assertTrue(any("[AssuranceLeakGuard]" in e for e in res_tier_leak["errors"]))
+
+            # 2f. Leaking best_so_far.note or operating_envelope values in public_summary fails closed
+            cap_orig = cap_p.read_text(encoding="utf-8")
+            cap_p.write_text(
+                cap_orig.replace(
+                    "public_summary: Exposes proprietary_gain_coeff inside hyper_secret_fusion_node.",
+                    "public_summary: Tuned for custom_optics_envelope_v4 with Proprietary optical fusion baseline.",
+                ),
+                encoding="utf-8",
+            )
+            for tier in ("partner", "auditor"):
+                res_bsf_leak = export_assurance_brief(root, redaction_level=tier, allow_dirty=True)
+                self.assertFalse(res_bsf_leak["ok"], f"{tier} tier failed to block leaked best_so_far/operating_envelope")
+                self.assertTrue(any("[AssuranceLeakGuard]" in e for e in res_bsf_leak["errors"]))
+
+            # 2g. Malformed DEC frontmatter still fails closed when corpus builder parses it
+            dec_p = root / "spec" / "decisions" / "DEC-001.md"
+            dec_orig = dec_p.read_text(encoding="utf-8")
+            dec_p.write_text(
+                dec_orig.replace(
+                    "operating_envelope:\n",
+                    "unsupported_nested_block:\n  nested_key: nope\noperating_envelope:\n",
+                ),
+                encoding="utf-8",
+            )
+            res_bad_fm = export_assurance_brief(root, redaction_level="public", allow_dirty=True)
+            self.assertFalse(res_bad_fm["ok"])
+            self.assertTrue(
+                any("unsupported_nested_block" in e or "[AssuranceLeakGuard]" in e for e in res_bad_fm["errors"]),
+                res_bad_fm["errors"],
+            )
+            with self.assertRaises(SpecGuardError) as ctx_bad_fm:
+                _collect_sensitive_leak_corpus(
+                    root,
+                    {"decisions": {"DEC-001": {"path": "spec/decisions/DEC-001.md", "title": "Bad"}}},
+                    redaction_level="public",
+                )
+            self.assertIn("[AssuranceLeakGuard]", str(ctx_bad_fm.exception))
+            dec_p.write_text(dec_orig, encoding="utf-8")
 
             # 3. Direct unit check of audit_assurance_brief_for_leaks rejects leaked paths and body excerpts
             leaks = audit_assurance_brief_for_leaks(

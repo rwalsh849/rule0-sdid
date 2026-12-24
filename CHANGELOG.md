@@ -2,6 +2,18 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.4.1 (2026-12-23)
+
+Fixed `[AssuranceLeakGuard]` failing closed on valid `spec/decisions/DEC-*.md` documents containing `DEC_FLAT_MAPPING_KEYS` (`operating_envelope:` or `best_so_far:`) during `sdid spec --export-assurance-brief` and composed `rule0 assurance-brief`.
+
+### Fixed
+- **Decision Flat-Mapping Frontmatter Parsing in Assurance Leak Screening (`sdid/_spec_assurance.py`):** Passed `flat_mapping_keys=DEC_FLAT_MAPPING_KEYS` when parsing `DEC-*.md` files in `_collect_sensitive_leak_corpus()`, matching `sdid/_spec_validators.py` and all other `DEC-*.md` frontmatter parsers.
+- **Enhanced Leak Screening for Decision Metadata (`sdid/_spec_assurance.py`):** Added leak-corpus screening for `operating_envelope` keys/string values, `best_so_far` `run_id`/`note`/values, and `regime_graduation` slices/notes across all redaction tiers so `public`/`partner`/`auditor` briefs cannot leak proprietary decision metadata while remaining fail-closed on malformed frontmatter.
+- Added positive and negative regression tests in `tests/test_assurance_brief.py` covering `best_so_far`, `operating_envelope`, and `regime_graduation` across `public`, `partner`, and `auditor` tiers.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.4.0` → `0.4.1`):** Zero breaking changes. Consumer repositories using `best_so_far:` or `operating_envelope:` in `DEC-*.md` should upgrade via `pip install -U "rule0-sdid==0.4.1"` (or `pip install -U "rule0[sdid]"`).
+
 ## 0.4.0 (2026-12-23)
 
 IP-Safe Requirements Assurance Briefs (`sdid spec --export-assurance-brief`), strict per-tier allowlist projection (`public` | `partner` | `auditor`), cryptographic `spec_tree_sha256` attestation, fail-closed `[AssuranceLeakGuard]`, and `SdidPlugin.on_assurance_brief()` composition seam (`CAP-004`, `DEC-003`, `rwalsh849/rule0-sdid#8`).
