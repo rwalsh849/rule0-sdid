@@ -34,6 +34,21 @@
       "anti_spec": "Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code",
       "decision_id": "DEC-002",
       "status": "accepted"
+    },
+    {
+      "anti_spec": "Never auto-excerpt internal CAP-*/DEC-*/HAZ-*/EVAL-* prose bodies, anti_specs, file paths, module_globs, or numeric thresholds into public or partner briefs",
+      "decision_id": "DEC-003",
+      "status": "provisional"
+    },
+    {
+      "anti_spec": "Never generate an IP-safe assurance brief by regex-redacting or denylist-filtering a full SDID_SNAPSHOT (always project strictly from a typed per-tier allowlist)",
+      "decision_id": "DEC-003",
+      "status": "provisional"
+    },
+    {
+      "anti_spec": "Never write an assurance brief to disk when post-render [AssuranceLeakGuard] detects a leaked path, excerpt, or caller-forbidden confidential term",
+      "decision_id": "DEC-003",
+      "status": "provisional"
     }
   ],
   "capabilities": [
@@ -115,11 +130,30 @@
         "tests/test_ledger.py",
         "tests/test_split_audit.py"
       ]
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-003"
+      ],
+      "id": "CAP-004",
+      "owner_node": "spec_engine",
+      "path": "spec/capabilities/CAP-004.md",
+      "schemas": [
+        "spec/schemas/sdid_config.schema.json"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-sdid#8"
+      ],
+      "source_prs": [],
+      "status": "provisional",
+      "tier": "domain",
+      "title": "IP-Safe Requirements Assurance Brief & Allowlist Redaction Engine"
     }
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 3,
+    "issue_count": 4,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -138,6 +172,14 @@
         "decisions": [
           "DEC-002"
         ]
+      },
+      "rwalsh849/rule0-sdid#8": {
+        "capabilities": [
+          "CAP-004"
+        ],
+        "decisions": [
+          "DEC-003"
+        ]
       }
     },
     "pr_count": 0,
@@ -145,7 +187,8 @@
     "source_issues": [
       "rwalsh849/rule0-sdid#1",
       "rwalsh849/rule0-sdid#3",
-      "rwalsh849/rule0-sdid#4"
+      "rwalsh849/rule0-sdid#4",
+      "rwalsh849/rule0-sdid#8"
     ],
     "source_prs": []
   },
@@ -231,6 +274,48 @@
       "verification_tests": [
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_dec002_development_track_context_and_index_scoping_and_invalid_track_fails_closed"
       ]
+    },
+    {
+      "alternatives_considered": [
+        {
+          "option": "Denylist redaction pass over existing SDID_SNAPSHOT.md / SDID_SNAPSHOT.json",
+          "rejected_reason": "Violates fail-closed security hygiene; IP leakage must be structurally impossible by construction.",
+          "status": "rejected",
+          "tradeoffs": "Faster to prototype, but fragile: any new frontmatter field, prose section, or schema property silently leaks IP until explicitly added to a denylist."
+        },
+        {
+          "option": "Strict allowlist-only projection (`public` | `partner` | `auditor`) + `spec_tree_sha256` commitment + fail-closed post-render `[AssuranceLeakGuard]`",
+          "status": "selected",
+          "tradeoffs": "Guarantees new internal spec fields can never leak by default while still letting NDA-bound auditors cryptographically verify the public brief matches the exact full snapshot later."
+        }
+      ],
+      "anti_specs": [
+        "Never generate an IP-safe assurance brief by regex-redacting or denylist-filtering a full SDID_SNAPSHOT (always project strictly from a typed per-tier allowlist)",
+        "Never auto-excerpt internal CAP-*/DEC-*/HAZ-*/EVAL-* prose bodies, anti_specs, file paths, module_globs, or numeric thresholds into public or partner briefs",
+        "Never write an assurance brief to disk when post-render [AssuranceLeakGuard] detects a leaked path, excerpt, or caller-forbidden confidential term"
+      ],
+      "capabilities": [
+        "CAP-004"
+      ],
+      "evidence_refs": [
+        "doc:standards/SDID.md",
+        "issue:rwalsh849/rule0-sdid#8"
+      ],
+      "extends": [
+        "DEC-001"
+      ],
+      "id": "DEC-003",
+      "path": "spec/decisions/DEC-003.md",
+      "reopen_triggers": [
+        "Enterprise compliance audits require a machine-verifiable zero-knowledge or Merkle-tree selective disclosure proof over individual CAP-*/HAZ-* leaves beyond a top-level spec_tree_sha256 commitment",
+        "External stakeholders require an additional redaction tier between partner and auditor"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-sdid#8"
+      ],
+      "source_prs": [],
+      "status": "provisional",
+      "title": "Allowlist-Only Redaction Tiers, Cryptographic Binding & Post-Render Leak Guard for IP-Safe Assurance Briefs"
     }
   ],
   "nodes": [
@@ -290,7 +375,8 @@
     },
     {
       "capabilities": [
-        "CAP-002"
+        "CAP-002",
+        "CAP-004"
       ],
       "depends_on": [
         "config_core",
