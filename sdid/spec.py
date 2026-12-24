@@ -1272,7 +1272,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 root,
                 spec_dir=eff_spec_dir,
                 hazards_dir=args.hazards_dir,
-                ledger_path=Path(args.ledger_path) if args.ledger_path else None,
+                ledger_paths=args.ledger_path,
                 verify_ledger=bool(args.verify_ledger),
                 redaction_level=args.redaction_level,
                 allow_dirty=bool(args.allow_dirty),

@@ -460,6 +460,65 @@ class TestRequirementsAssuranceBrief(unittest.TestCase):
             self.assertEqual(len(leaks), 1)
             self.assertIn("[AssuranceLeakGuard]", leaks[0])
 
+    def test_assurance_brief_globbed_ledger_paths_and_cli_ledger_path_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _write_proprietary_spec_repo(root)
+
+            # Move ledger into a globbed multi-eval directory layout (rwalsh849/rule0-sdid#12)
+            orig_ledger_text = (root / "experiments" / "ledger.jsonl").read_text(encoding="utf-8")
+            (root / "experiments" / "ledger.jsonl").unlink()
+            glob_dir = root / "evals" / "suite_a"
+            glob_dir.mkdir(parents=True, exist_ok=True)
+            glob_ledger = glob_dir / "experiment_ledger.jsonl"
+            glob_ledger.write_text(orig_ledger_text, encoding="utf-8")
+
+            cfg_path = root / ".agents" / "sdid.json"
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_data["spec"]["ledger_paths"] = ["evals/*/experiment_ledger.jsonl"]
+            cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+            _git_init_and_commit(root, "chore: use globbed ledger_paths")
+
+            # 1. Globbed spec.ledger_paths works cleanly in export_assurance_brief & SdidPlugin
+            res_glob = export_assurance_brief(root, redaction_level="public")
+            self.assertTrue(res_glob["ok"], res_glob["errors"])
+            self.assertEqual(res_glob["brief"]["empirical_evaluation"]["ledger_files_checked"], 1)
+            self.assertEqual(res_glob["brief"]["empirical_evaluation"]["split_audit_verified_runs"], 1)
+
+            plugin_res = SdidPlugin().on_assurance_brief(root, load_config(root), redaction_level="public")
+            self.assertIsNotNone(plugin_res)
+            self.assertTrue(plugin_res["ok"], plugin_res.get("errors"))
+            self.assertEqual(plugin_res["brief"]["empirical_evaluation"]["ledger_files_checked"], 1)
+
+            # 2. CLI --export-assurance-brief --ledger-path <path> passes list[str] cleanly without TypeError
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = spec_main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--export-assurance-brief",
+                        "--ledger-path",
+                        "evals/suite_a/experiment_ledger.jsonl",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            cli_data = json.loads(buf.getvalue())
+            self.assertTrue(cli_data["ok"])
+            self.assertEqual(cli_data["assurance_brief"]["brief"]["empirical_evaluation"]["ledger_files_checked"], 1)
+
+            # 3. Globbed symlink escaping repo root still fails closed
+            with tempfile.TemporaryDirectory() as outside_tmp:
+                outside_file = Path(outside_tmp).resolve() / "escaped.jsonl"
+                outside_file.write_text(orig_ledger_text, encoding="utf-8")
+                esc_dir = root / "evals" / "suite_escape"
+                esc_dir.mkdir(parents=True, exist_ok=True)
+                (esc_dir / "experiment_ledger.jsonl").symlink_to(outside_file)
+                res_esc = export_assurance_brief(root, redaction_level="public", allow_dirty=True)
+                self.assertFalse(res_esc["ok"])
+                self.assertTrue(any("escapes repository root" in e or "AssuranceBrief" in e for e in res_esc["errors"]), res_esc["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
