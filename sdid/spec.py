@@ -35,6 +35,7 @@ from sdid._spec_assurance import (
     VALID_REDACTION_LEVELS,
     build_requirements_assurance_brief,
     load_forbid_terms_file,
+    write_assurance_brief_atomic,
 )
 from sdid._spec_diff_audits import (
     audit_accepted_spec_amendments_impl,
@@ -363,10 +364,15 @@ def export_assurance_brief(
     repo_root: Path,
     *,
     spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
     redaction_level: str = "public",
     allow_dirty: bool = False,
     forbid_terms: Sequence[str] = (),
     config: Optional[ProjectConfig] = None,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     """Build an allowlist-projected, IP-safe Requirements Assurance Brief bound to `spec_tree_sha256`."""
     return build_requirements_assurance_brief(
@@ -376,10 +382,15 @@ def export_assurance_brief(
         audit_spec_graph_imports_fn=audit_spec_graph_imports,
         audit_spec_module_coverage_fn=audit_spec_module_coverage,
         spec_dir=spec_dir,
+        hazards_dir=hazards_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
         redaction_level=redaction_level,
         allow_dirty=allow_dirty,
         forbid_terms=forbid_terms,
         config=config,
+        use_cache=use_cache,
     )
 
 
@@ -828,7 +839,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--scaffold-missing-caps, --coverage-report, --check-graph-imports, --check-module-coverage, "
             "--check-api-drift, --check-spec-first, --check-accepted-amendments, --check-polyglot-roots, "
             "--check-pending-fragments, --fail-on-pending-fragments, --defrag, "
-            "--pending-decisions, --fail-on-blocking-decisions, --elicit-decision, --reopen-triggers, or --context-for"
+            "--pending-decisions, --fail-on-blocking-decisions, --elicit-decision, --reopen-triggers, "
+            "--export-assurance-brief, or --context-for"
         )
 
     root = Path(args.repo_root).resolve()
@@ -1259,19 +1271,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ab_res = export_assurance_brief(
                 root,
                 spec_dir=eff_spec_dir,
+                hazards_dir=args.hazards_dir,
+                ledger_path=Path(args.ledger_path) if args.ledger_path else None,
+                verify_ledger=bool(args.verify_ledger),
                 redaction_level=args.redaction_level,
                 allow_dirty=bool(args.allow_dirty),
                 forbid_terms=forbid_terms,
                 config=cfg,
+                use_cache=not args.no_cache,
             )
         if not ab_res["ok"]:
             exit_code = 1
         elif args.assurance_output is not None:
-            out_path = Path(args.assurance_output)
-            target_p = out_path.resolve() if out_path.is_absolute() else (root / out_path).resolve()
-            target_p.parent.mkdir(parents=True, exist_ok=True)
-            use_json_fmt = args.assurance_format == "json" or args.json
-            target_p.write_text(ab_res["json_text"] if use_json_fmt else ab_res["markdown"], encoding="utf-8")
+            content = ab_res["json_text"] if args.assurance_format == "json" else ab_res["markdown"]
+            try:
+                write_assurance_brief_atomic(root, args.assurance_output, content)
+            except SpecGuardError as exc:
+                ab_res = {"ok": False, "errors": [str(exc)]}
+                exit_code = 1
 
         if args.json:
             json_payload["assurance_brief"] = {

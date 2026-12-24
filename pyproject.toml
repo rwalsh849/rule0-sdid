@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rule0-sdid"
-version = "0.3.1"
+version = "0.4.0"
 description = "Twin-Loop Spec-Driven Iterative Development (Design Development + Verified Embodiment), governed evaluation contracts, experiment ledger, and split-audit guardrails."
 readme = "README.md"
 license = "Apache-2.0"

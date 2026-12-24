@@ -1462,11 +1462,15 @@ class SdidPlugin(_Rule0PluginBase):
         allow_dirty: bool = False,
         forbid_terms: Sequence[str] = (),
     ) -> Optional[Dict[str, Any]]:
+        from sdid._spec_yaml import SpecGuardError, resolve_inside_root
         from sdid.spec import export_assurance_brief
 
         root = Path(repo_root).resolve()
         cfg = coerce_project_config(config, root)
-        spec_dir = (root / cfg.spec.spec_dir).resolve()
+        try:
+            spec_dir = resolve_inside_root(cfg.spec.spec_dir, root, field="spec.spec_dir", source="SdidPlugin.on_assurance_brief")
+        except SpecGuardError as exc:
+            return {"ok": False, "errors": [str(exc)]}
         if not spec_dir.is_dir():
             return None
         return export_assurance_brief(

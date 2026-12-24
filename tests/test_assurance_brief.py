@@ -19,6 +19,7 @@ from sdid.spec import (
     export_assurance_brief,
     main as spec_main,
 )
+from sdid.split_audit import compute_split_audit_sha256
 
 
 def _git_init_and_commit(root: Path, msg: str = "chore: init") -> None:
@@ -165,14 +166,22 @@ def _write_proprietary_spec_repo(root: Path) -> None:
         encoding="utf-8",
     )
     (root / "experiments").mkdir(parents=True, exist_ok=True)
+    split_block = {
+        "zero_leakage_verified": True,
+        "content_hash_overlaps": 0,
+        "group_overlaps": 0,
+        "train_groups": ["flight_zone_a"],
+        "eval_groups": ["flight_zone_b"],
+    }
+    split_block["audit_sha256"] = compute_split_audit_sha256(split_block)
     (root / "experiments" / "ledger.jsonl").write_text(
         json.dumps(
             {
                 "run_id": "run_secret_01",
                 "eval_suite": "secret_flight_suite",
-                "status": "completed",
+                "status": "promoted",
                 "metrics": {"recall_at_5": 0.96},
-                "split_provenance": {"zero_leakage_verified": True},
+                "split_audit": split_block,
             }
         )
         + "\n",
@@ -248,16 +257,32 @@ class TestRequirementsAssuranceBrief(unittest.TestCase):
             self.assertNotIn("secret_optics_kernel_v9", res_aud["json_text"])
             self.assertNotIn("kalman_fusion.py", res_aud["json_text"])
 
-            # 4. CLI --export-assurance-brief --output writes file cleanly & SdidPlugin.on_assurance_brief() works
+            # 4. CLI --export-assurance-brief --format md --output <md> --json writes MARKDOWN to file & JSON to stdout
             out_file = root / "out_brief.md"
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = spec_main(
-                    ["--repo-root", str(root), "--export-assurance-brief", "--redaction-level", "public", "--output", str(out_file)]
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--export-assurance-brief",
+                        "--redaction-level",
+                        "public",
+                        "--format",
+                        "md",
+                        "--output",
+                        str(out_file),
+                        "--json",
+                    ]
                 )
             self.assertEqual(rc, 0, buf.getvalue())
             self.assertTrue(out_file.is_file())
-            self.assertIn(expected_tree_sha, out_file.read_text(encoding="utf-8"))
+            written_md = out_file.read_text(encoding="utf-8")
+            self.assertTrue(written_md.startswith("# Requirements Assurance Brief"))
+            self.assertIn(expected_tree_sha, written_md)
+            cli_env = json.loads(buf.getvalue())
+            self.assertTrue(cli_env["ok"])
+            self.assertEqual(cli_env["assurance_brief"]["brief"]["empirical_evaluation"]["split_audit_verified_runs"], 1)
             out_file.unlink()
 
             plugin_res = SdidPlugin().on_assurance_brief(root, load_config(root), redaction_level="public")
@@ -305,7 +330,71 @@ class TestRequirementsAssuranceBrief(unittest.TestCase):
                 )
             self.assertEqual(rc_leak, 1, buf.getvalue())
             self.assertIn("[AssuranceLeakGuard]", buf.getvalue())
+            self.assertNotIn("Multi-sensor", buf.getvalue())
             self.assertFalse(blocked_out.exists())
+
+            # 2b. Empty --forbid-terms-file "" fails closed (never silently disables filtering)
+            buf_empty = io.StringIO()
+            with redirect_stdout(buf_empty):
+                rc_empty = spec_main(
+                    ["--repo-root", str(root), "--export-assurance-brief", "--allow-dirty", "--forbid-terms-file", ""]
+                )
+            self.assertEqual(rc_empty, 1, buf_empty.getvalue())
+            self.assertIn("[AssuranceLeakGuard]", buf_empty.getvalue())
+
+            # 2c. Symlink --output target fails closed
+            target_real = root / "real_target.md"
+            target_real.write_text("do not overwrite\n", encoding="utf-8")
+            sym_out = root / "sym_brief.md"
+            sym_out.symlink_to(target_real)
+            buf_sym = io.StringIO()
+            with redirect_stdout(buf_sym):
+                rc_sym = spec_main(
+                    ["--repo-root", str(root), "--export-assurance-brief", "--allow-dirty", "--output", str(sym_out)]
+                )
+            self.assertEqual(rc_sym, 1, buf_sym.getvalue())
+            self.assertEqual(target_real.read_text(encoding="utf-8"), "do not overwrite\n")
+
+            # 2d. Tampered split_audit (forged audit_sha256) fails closed with [SplitAuditInvalid]
+            orig_ledger = (root / "experiments" / "ledger.jsonl").read_text(encoding="utf-8")
+            (root / "experiments" / "ledger.jsonl").write_text(
+                json.dumps(
+                    {
+                        "run_id": "run_secret_01",
+                        "eval_suite": "secret_flight_suite",
+                        "status": "promoted",
+                        "metrics": {"recall_at_5": 0.96},
+                        "split_audit": {
+                            "zero_leakage_verified": True,
+                            "content_hash_overlaps": 0,
+                            "group_overlaps": 0,
+                            "train_groups": ["a"],
+                            "eval_groups": ["b"],
+                            "audit_sha256": "0" * 64,
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_forged = export_assurance_brief(root, redaction_level="public", allow_dirty=True)
+            self.assertFalse(res_forged["ok"])
+            self.assertTrue(any("[SplitAuditInvalid]" in e for e in res_forged["errors"]), res_forged["errors"])
+            (root / "experiments" / "ledger.jsonl").write_text(orig_ledger, encoding="utf-8")
+
+            # 2e. Partner/Auditor tiers still block node_id / schema_property / title leaked in public_summary
+            cap_p = root / "spec" / "capabilities" / "CAP-001.md"
+            cap_p.write_text(
+                cap_p.read_text(encoding="utf-8").replace(
+                    "public_summary: Real-time state estimation with formal fail-closed safety envelopes.",
+                    "public_summary: Exposes proprietary_gain_coeff inside hyper_secret_fusion_node.",
+                ),
+                encoding="utf-8",
+            )
+            for tier in ("partner", "auditor"):
+                res_tier_leak = export_assurance_brief(root, redaction_level=tier, allow_dirty=True)
+                self.assertFalse(res_tier_leak["ok"], f"{tier} tier failed to block leaked public_summary")
+                self.assertTrue(any("[AssuranceLeakGuard]" in e for e in res_tier_leak["errors"]))
 
             # 3. Direct unit check of audit_assurance_brief_for_leaks rejects leaked paths and body excerpts
             leaks = audit_assurance_brief_for_leaks(
