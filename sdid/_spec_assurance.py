@@ -70,6 +70,9 @@ def _build_static_template_tokens() -> frozenset[str]:
             "nodes_by_track": {},
             "schema_count": 0,
             "contract_count": 0,
+            "governed_contract_count": 0,
+            "contracts_with_consumer_tests_pct": 100.0,
+            "active_deprecations_count": 0,
             "dependency_edges": 0,
             "forbidden_edges": 0,
             "probe_isolation_enabled": True,
@@ -679,6 +682,7 @@ def build_requirements_assurance_brief(
     evals_map: Mapping[str, Mapping[str, Any]] = validated.get("evals") or {}
     schemas_map: Mapping[str, Mapping[str, Any]] = validated.get("schemas") or {}
     contracts_list: Sequence[str] = validated.get("contracts") or ()
+    governed_contracts_map: Mapping[str, Mapping[str, Any]] = validated.get("governed_contracts") or {}
     pending_list: Sequence[Mapping[str, Any]] = validated.get("pending_decisions") or ()
 
     has_module_globs = any(bool(n.get("module_globs")) for n in nodes_map.values())
@@ -757,6 +761,12 @@ def build_requirements_assurance_brief(
             "nodes_by_track": dict(sorted(nodes_by_track.items())),
             "schema_count": len(schemas_map),
             "contract_count": len(contracts_list),
+            "governed_contract_count": len(governed_contracts_map),
+            "contracts_with_consumer_tests_pct": _pct(
+                sum(1 for c in governed_contracts_map.values() if c.get("consumer_verification_tests")),
+                len(governed_contracts_map),
+            ),
+            "active_deprecations_count": sum(len(c.get("deprecations") or ()) for c in governed_contracts_map.values()),
             "dependency_edges": sum(len(n.get("depends_on") or ()) for n in nodes_list),
             "forbidden_edges": sum(len(n.get("forbidden_deps") or ()) for n in nodes_list),
             "probe_isolation_enabled": bool(getattr(cfg.spec, "probe_dirs", ())),

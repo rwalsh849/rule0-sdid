@@ -25,7 +25,7 @@
 | `CAP-002` | Twin-Loop SDID Validation, Design Development Primitives & Rule0Plugin Adapter | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-001, DEC-002 | - |
 | `CAP-003` | Append-Only Experiment Ledger, Environment Provenance & Split-Leakage Auditing | `implemented` | `ledger_engine` | `domain` | - | DEC-001 | - |
 | `CAP-004` | IP-Safe Requirements Assurance Brief & Allowlist Redaction Engine | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-003 | - |
-| `CAP-005` | Governed Cross-Component & Cross-Team Contracts, Breaking-Change Classifier, and Cross-Repo Contract Lockfiles | `provisional` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-004 | - |
+| `CAP-005` | Governed Cross-Component & Cross-Team Contracts, Breaking-Change Classifier, and Cross-Repo Contract Lockfiles | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-004 | - |
 
 ## Decisions & Reopen Triggers
 
@@ -34,7 +34,7 @@
 | `DEC-001` | Standalone Twin-Loop SDID Architecture with Orthogonal Opt-In Design Development and Rule0Plugin Interoperability | `accepted` | CAP-001, CAP-002, CAP-003 | doc:standards/EVAL_AND_OUTPUT_AUDIT.md, doc:standards/EXPERIMENT_LEDGER.md, doc:standards/ML_HILL_CLIMBING.md, doc:standards/SDID.md | Empirical adoption shows structured flat goal constraints need multi-dimensional Pareto dominance or statistical confidence interval schemas; Cross-node operating_envelope budget rollups require non-additive aggregation operators beyond linear sum and min/max bounds |
 | `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `accepted` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#4, test:tests/test_design_development.py | Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
 | `DEC-003` | Allowlist-Only Redaction Tiers, Cryptographic Binding & Post-Render Leak Guard for IP-Safe Assurance Briefs | `accepted` | CAP-004 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#8, test:tests/test_assurance_brief.py | Enterprise compliance audits require a machine-verifiable zero-knowledge or Merkle-tree selective disclosure proof over individual CAP-*/HAZ-* leaves beyond a top-level spec_tree_sha256 commitment; External stakeholders require an additional redaction tier between partner and auditor |
-| `DEC-004` | Opt-In Governed CONTRACT-* Frontmatter, Option A Breaking-Change Gate, Zero rule0 Core Bloat, and Cross-Repo Contract Lockfiles | `provisional` | CAP-005 | doc:spec/capabilities/CAP-005.md, issue:rwalsh849/rule0-sdid#13 | A real multi-team consumer repository begins enforcing GitHub CODEOWNERS routing and needs a thin required_reviewers / CODEOWNERS pass-through in rwalsh849/rule0 core; Multi-team deployments require hard expand-and-contract prohibition on in-place breaking changes (Option B) even when major SemVer, producer/consumer tests, and consumer_acks are all satisfied; Cross-repo contract lockfiles require cryptographic publisher signatures (e.g., Sigstore/DSSE) beyond deterministic SHA-256 content digests |
+| `DEC-004` | Opt-In Governed CONTRACT-* Frontmatter, Option A Breaking-Change Gate, Zero rule0 Core Bloat, and Cross-Repo Contract Lockfiles | `accepted` | CAP-005 | doc:spec/capabilities/CAP-005.md, doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#13, test:tests/test_contracts.py | A real multi-team consumer repository begins enforcing GitHub CODEOWNERS routing and needs a thin required_reviewers / CODEOWNERS pass-through in rwalsh849/rule0 core; Multi-team deployments require hard expand-and-contract prohibition on in-place breaking changes (Option B) even when major SemVer, producer/consumer tests, and consumer_acks are all satisfied; Cross-repo contract lockfiles require cryptographic publisher signatures (e.g., Sigstore/DSSE) beyond deterministic SHA-256 content digests |
 
 ### Decision Lineage & Operating Envelopes
 
@@ -76,11 +76,11 @@
 | `DEC-003` | `accepted` | Never auto-excerpt internal CAP-*/DEC-*/HAZ-*/EVAL-* prose bodies, anti_specs, file paths, module_globs, or numeric thresholds into public or partner briefs |
 | `DEC-003` | `accepted` | Never generate an IP-safe assurance brief by regex-redacting or denylist-filtering a full SDID_SNAPSHOT (always project strictly from a typed per-tier allowlist) |
 | `DEC-003` | `accepted` | Never write an assurance brief to disk when post-render [AssuranceLeakGuard] detects a leaked path, excerpt, or caller-forbidden confidential term |
-| `DEC-004` | `provisional` | Never add CODEOWNERS parsing or contract-policy logic into rwalsh849/rule0 core when SdidPlugin.on_review_pack(), on_check_diff(), on_pre_tool_use(), and on_assurance_brief() already carry full blast-radius and Tier-2 escalation |
-| `DEC-004` | `provisional` | Never allow a breaking schema or behavioral change on a governed CONTRACT-* to merge silently without a major SemVer bump, producer + consumer test updates, and explicit consumer acknowledgment |
-| `DEC-004` | `provisional` | Never allow a node, team, or external consumer listed in forbidden_consumers to bind to a contract or contradict system_graph.json forbidden_deps without failing closed |
-| `DEC-004` | `provisional` | Never leak internal producer source code, file paths, or private spec bodies into exported cross-repo contracts.lock.json files |
-| `DEC-004` | `provisional` | Never require existing plain-Markdown CONTRACT-*.md files to add YAML frontmatter before sdid spec --check passes (zero migration tax) |
+| `DEC-004` | `accepted` | Never add CODEOWNERS parsing or contract-policy logic into rwalsh849/rule0 core when SdidPlugin.on_review_pack(), on_check_diff(), on_pre_tool_use(), and on_assurance_brief() already carry full blast-radius and Tier-2 escalation |
+| `DEC-004` | `accepted` | Never allow a breaking schema or behavioral change on a governed CONTRACT-* to merge silently without a major SemVer bump, producer + consumer test updates, and explicit consumer acknowledgment |
+| `DEC-004` | `accepted` | Never allow a node, team, or external consumer listed in forbidden_consumers to bind to a contract or contradict system_graph.json forbidden_deps without failing closed |
+| `DEC-004` | `accepted` | Never leak internal producer source code, file paths, or private spec bodies into exported cross-repo contracts.lock.json files |
+| `DEC-004` | `accepted` | Never require existing plain-Markdown CONTRACT-*.md files to add YAML frontmatter before sdid spec --check passes (zero migration tax) |
 
 ## Historical PR / Issue Reconstruction Traceability
 

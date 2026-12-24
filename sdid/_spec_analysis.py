@@ -832,6 +832,17 @@ def build_spec_context_from_validated(
             matched_eval_ids.add(eid)
     eval_list = [_attach_body(dict(evals_map[eid]), "eval_path") for eid in sorted(matched_eval_ids)]
 
+    # Surface governed & implicit cross-node contract blast radius + contract anti-specs (CAP-005)
+    blast_map = validated.get("contract_blast_radius") or {}
+    contract_details: List[Dict[str, Any]] = []
+    for c_rel, br in sorted(blast_map.items()):
+        ref_nodes = set(br.get("referencing_nodes") or ())
+        if c_rel in matched_contract_paths or (ref_nodes & matched_node_ids):
+            matched_contract_paths.add(c_rel)
+            contract_details.append(dict(br))
+            for cas in br.get("anti_specs") or ():
+                anti_specs.append({"decision_id": br.get("id", c_rel), "anti_spec": str(cas)})
+
     ctx_payload: Dict[str, Any] = {
         "ok": True, "errors": [], "spec_dir": validated["spec_dir"], "targets": resolved_targets,
         "nodes": [dict(nodes[nid]) for nid in sorted(matched_node_ids)],
@@ -847,6 +858,8 @@ def build_spec_context_from_validated(
     }
     if eval_list:
         ctx_payload["evals"] = eval_list
+    if contract_details:
+        ctx_payload["contract_blast_radius"] = contract_details
     return ctx_payload
 
 
@@ -971,8 +984,21 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
         lines.extend(["", "## Schemas & Contracts"])
         for sch in schemas:
             lines.append(f"- Schema `{sch['path']}` ({sch['title']}, `{sch['type']}`)")
+        br_by_path = {item["path"]: item for item in (ctx.get("contract_blast_radius") or ()) if isinstance(item, dict) and item.get("path")}
         for ctr in contracts:
-            lines.append(f"- Contract `{ctr}`")
+            br = br_by_path.get(ctr)
+            if br and br.get("governed"):
+                cons = ", ".join(br.get("consumer_nodes") or ()) or "none"
+                forb = ", ".join(br.get("forbidden_consumers") or ())
+                forb_txt = f"; forbidden_consumers=[{forb}]" if forb else ""
+                lines.append(
+                    f"- Contract `{ctr}` (v{br.get('version')}, producer=`{br.get('producer_node')}`, consumers=[{cons}]{forb_txt})"
+                )
+            elif br and br.get("is_cross_node"):
+                refs = ", ".join(br.get("referencing_nodes") or ())
+                lines.append(f"- Contract `{ctr}` (implicit cross-node blast radius: [{refs}])")
+            else:
+                lines.append(f"- Contract `{ctr}`")
 
     return "\n".join(lines)
 
