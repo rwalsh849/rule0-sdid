@@ -320,6 +320,73 @@ class TestGovernedCrossComponentContracts(unittest.TestCase):
             self.assertFalse(ver_drift["ok"])
             self.assertTrue(any("[SpecContractLockDrift]" in e for e in ver_drift["errors"]), ver_drift["errors"])
 
+            # Forged lockfile with path traversal, empty contracts, or non-list forbidden_consumers fails closed (B2)
+            forged_path = root / "forged.lock.json"
+            forged_path.write_text(
+                json.dumps({"schema_version": "1.0", "contracts": []}),
+                encoding="utf-8",
+            )
+            self.assertFalse(verify_contract_lock(root, forged_path)["ok"])
+
+            forged_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "contracts": [
+                            {
+                                "id": "../../../etc/passwd",
+                                "version": "1.0.0",
+                                "contract_sha256": "a" * 64,
+                                "forbidden_consumers": "team-bad",
+                                "schemas": [{"name": "/etc/passwd", "sha256": "a" * 64}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ver_trav = verify_contract_lock(root, forged_path, consumer_id="team-bad")
+            self.assertFalse(ver_trav["ok"])
+            self.assertTrue(any("[SpecContractLock]" in e for e in ver_trav["errors"]), ver_trav["errors"])
+
+    def test_schema_diff_combinators_exclusive_bounds_and_deleted_contract_fail_closed(self) -> None:
+        from sdid._spec_contracts import classify_schema_diff
+
+        # exclusiveMinimum / $defs / anyOf breaking changes (H2)
+        d_excl = classify_schema_diff(
+            {"type": "number", "minimum": 0, "maximum": 10},
+            {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+        )
+        self.assertEqual(d_excl["classification"], "breaking")
+
+        d_defs = classify_schema_diff(
+            {"$defs": {"Item": {"type": "object", "properties": {"a": {"type": "integer"}}}}},
+            {"$defs": {"Item": {"type": "object", "properties": {}}}},
+        )
+        self.assertEqual(d_defs["classification"], "breaking")
+
+        d_any = classify_schema_diff(
+            {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            {"anyOf": [{"type": "integer"}]},
+        )
+        self.assertEqual(d_any["classification"], "breaking")
+
+        # Deleting a governed contract fails closed with [SpecContractBreakingChange] (H3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _write_multi_component_repo(root)
+            _git_init_and_commit(root, "chore: baseline")
+            (root / "spec" / "contracts" / "CONTRACT-001-order-event.md").unlink()
+            for cap_id in ("CAP-001", "CAP-002"):
+                cp = root / "spec" / "capabilities" / f"{cap_id}.md"
+                cp.write_text(
+                    cp.read_text(encoding="utf-8").replace('"spec/contracts/CONTRACT-001-order-event.md", ', ""),
+                    encoding="utf-8",
+                )
+            cc_del = check_contracts(root, base_ref="main")
+            self.assertFalse(cc_del["ok"])
+            self.assertTrue(any("deleted" in e for e in cc_del["errors"]), cc_del["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

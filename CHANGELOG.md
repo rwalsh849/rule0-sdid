@@ -2,6 +2,23 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.5.0 (2026-12-24)
+
+Governed cross-component & cross-team contracts (`CAP-005`, `DEC-004`, `rwalsh849/rule0-sdid#13`) and contract-driven external boundary JSON-Schema validation & bounds parity (`rwalsh849/rule0-sdid#7`).
+
+### Added
+- **Governed Cross-Component & Cross-Team Contracts (`sdid/_spec_contracts.py`, `sdid/spec.py`, `sdid/_spec_analysis.py`, `sdid/_spec_assurance.py`, `sdid/_spec_review_pillars.py`, `sdid/rule0_plugin.py`, `standards/SDID.md` §14 — closes #13):**
+  - **Zero-Migration Baseline:** Plain-Markdown `CONTRACT-*.md` files without YAML frontmatter remain 100% valid while deriving implicit cross-node blast radius via `CAP-*.md` references in `--context-for`.
+  - **Opt-In Structured `CONTRACT-*.md` Frontmatter & Contract Anti-Contracts:** Supports SemVer `version`, `producer_node`/`consumer_nodes`, optional `producer_team`/`consumer_teams`, AST-verified `producer_verification_tests` & `consumer_verification_tests`, `deprecations`, `consumer_acks`, and contract-level anti-contracts (`forbidden_consumers` enforced with `[SpecContractForbiddenConsumer]` + behavioral `anti_specs` surfaced to producer and consumer agents).
+  - **Mechanical Breaking-Change Classifier & Option A Gate (`--check-contracts --base-ref <ref>`):** Classifies JSON Schema diffs (`additive` vs. `breaking` across properties, `exclusiveMinimum`/`exclusiveMaximum`, `$defs`/`definitions`, `allOf`/`anyOf`/`oneOf`, `patternProperties`, and units) and behavioral section edits. Enforces Option A on breaking changes (major SemVer bump + both producer & consumer tests updated + explicit `consumer_acks`), detects deleted/downgraded governed contracts and removed/renamed schemas, and auto-escalates breaking contract diffs to Tier 2 in `rule0 review-pack`.
+  - **Phase 2 Cross-Repo IP-Safe Contract Lockfiles (`--export-contract-lock` / `--verify-contract-lock`):** Atomic, symlink-safe SHA-256 lockfile export and strictly repo-confined consumer verification (`[SpecContractLockDrift]`, `[SpecContractForbiddenConsumer]`, `[SpecContractBreakingChange]`).
+- **Contract-Driven External Boundary JSON-Schema Validation & Parity (`sdid/_spec_numeric.py`, `sdid/config.py`, `sdid/spec.py` — closes #7):**
+  - Added opt-in `spec.boundary_schemas`, `spec.runtime_schema_command`, and `--check-boundary-schemas` enforcing finite `[min, max]` bounds (`[SpecBoundaryNumericBounds]`), SI units (`[SpecBoundarySIUnit]`), brownfield `numeric_audit_ratchet` (`#` key separator), and Spec-to-Boundary Parity (`[SpecSchemaCodeBoundsDrift]`, including Pydantic v2 `Optional[T]` `anyOf` branches and `exclusiveMinimum`/`exclusiveMaximum`).
+
+### Upgrade Notes
+- **100% backwards-compatible minor release (`0.4.2` → `0.5.0`):** Existing plain-Markdown `CONTRACT-*.md` files without frontmatter and repos without `boundary_schemas`/`runtime_schema_command` experience zero breaking changes.
+- Upgrade via `pip install -U "rule0-sdid==0.5.0"` (or `pip install -U "rule0[sdid]==1.2.0"` / `git -C .sdid fetch --tags && git -C .sdid checkout v0.5.0`).
+
 ## 0.4.2 (2026-12-24)
 
 Fixed globbed `spec.ledger_paths` confinement (`PosixPath` passed to `resolve_inside_root`) and `--export-assurance-brief --ledger-path <path>` `list[str]` `TypeError` (`rwalsh849/rule0-sdid#12`).

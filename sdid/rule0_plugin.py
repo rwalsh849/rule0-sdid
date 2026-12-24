@@ -1193,19 +1193,35 @@ class SdidPlugin(_Rule0PluginBase):
                     seen.add(sv)
                     violations.append(sv)
         if not staged and (resolved_base or base_ref):
-            from sdid.spec import check_contracts as check_contracts_fn, validate_spec as validate_spec_fn
+            from sdid._spec_contracts import audit_contracts_diff
+            from sdid._spec_yaml import SpecGuardError, resolve_inside_root
+            from sdid.spec import validate_spec as validate_spec_fn
 
-            spec_path = (root / config.spec.spec_dir).resolve()
-            if spec_path.is_dir():
-                val_c = validate_spec_fn(root, spec_dir=config.spec.spec_dir, config=config)
-                if val_c.get("governed_contracts"):
-                    cc_res = check_contracts_fn(
+            spec_prefix = config.spec.spec_dir.rstrip("/") + "/"
+            touches_contract_surface = any(
+                str(p).startswith(spec_prefix) or "CONTRACT-" in str(p) or str(p).endswith(".schema.json")
+                for p in diff_files
+            )
+            if touches_contract_surface:
+                try:
+                    spec_path = resolve_inside_root(config.spec.spec_dir, root, field="spec.spec_dir", source="SdidPlugin.on_check_diff")
+                except SpecGuardError as exc:
+                    violations.append(str(exc))
+                    spec_path = None
+                if spec_path is not None and spec_path.is_dir():
+                    val_c = validate_spec_fn(root, spec_dir=config.spec.spec_dir, config=config)
+                    seen_c = set(violations)
+                    for err in val_c.get("errors") or ():
+                        if ("[Contracts]" in err or "[SpecContract" in err) and err not in seen_c:
+                            seen_c.add(err)
+                            violations.append(err)
+                    cc_res = audit_contracts_diff(
                         root,
                         base_ref=str(resolved_base or base_ref),
-                        spec_dir=config.spec.spec_dir,
-                        config=config,
+                        governed_contracts=val_c.get("governed_contracts") or {},
+                        blast_radius=val_c.get("contract_blast_radius") or {},
+                        spec_rel=val_c.get("spec_dir") or config.spec.spec_dir,
                     )
-                    seen_c = set(violations)
                     for err in cc_res.get("errors") or ():
                         if err not in seen_c:
                             seen_c.add(err)

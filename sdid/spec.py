@@ -414,6 +414,7 @@ def check_contracts(
     repo_root: Path,
     *,
     base_ref: str,
+    head_ref: Optional[str] = None,
     spec_dir: Optional[str] = None,
     config: Optional[ProjectConfig] = None,
 ) -> Dict[str, Any]:
@@ -427,8 +428,10 @@ def check_contracts(
     return audit_contracts_diff(
         root,
         base_ref=base_ref,
+        head_ref=head_ref,
         governed_contracts=validated.get("governed_contracts") or {},
         blast_radius=validated.get("contract_blast_radius") or {},
+        spec_rel=validated.get("spec_dir") or eff_spec_dir,
     )
 
 
@@ -975,14 +978,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(args.repo_root).resolve()
     cfg = load_config(root, config_path=Path(args.config) if args.config else None)
     eff_spec_dir = args.spec_dir if args.spec_dir is not None else cfg.spec.spec_dir
-    if args.check_numeric_bounds or args.check_si_units or args.check_boundary_schemas:
+    if args.check_numeric_bounds or args.check_si_units:
         from dataclasses import replace
 
         cfg = replace(
             cfg,
             spec=replace(
                 cfg.spec,
-                enforce_numeric_bounds=cfg.spec.enforce_numeric_bounds or bool(args.check_numeric_bounds or args.check_boundary_schemas),
+                enforce_numeric_bounds=cfg.spec.enforce_numeric_bounds or bool(args.check_numeric_bounds),
                 enforce_si_units=cfg.spec.enforce_si_units or bool(args.check_si_units),
             ),
         )
@@ -1022,6 +1025,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             if not trans["ok"]:
                 res = dict(res, ok=False, errors=[*res["errors"], *trans["errors"]])
+        if args.check_boundary_schemas and not (cfg.spec.boundary_schemas or cfg.spec.runtime_schema_command):
+            res = dict(
+                res,
+                ok=False,
+                errors=[
+                    *res["errors"],
+                    "[SpecBoundaryNumericBounds] --check-boundary-schemas requested, but neither spec.boundary_schemas nor spec.runtime_schema_command is configured",
+                ],
+            )
         if not res["ok"]:
             exit_code = 1
             spec_friction_msgs.extend(res["errors"])

@@ -131,7 +131,13 @@ _NEG_TEST_SIGNAL_RE = re.compile(
 
 
 def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
 
 
 def _schema_is_numeric(node: Mapping[str, Any]) -> bool:
@@ -230,35 +236,39 @@ def _validate_single_numeric_node_bounds(key: str, node: Mapping[str, Any]) -> L
     has_max = "maximum" in node
     has_emax = "exclusiveMaximum" in node
 
-    lower_val: Optional[float] = None
+    lower_val: Optional[int | float] = None
     lower_excl = False
     if has_min:
         if not _is_finite_number(node["minimum"]):
             return [f"[SpecNumericBounds] {key}: 'minimum' must be a finite non-boolean number, got {node['minimum']!r}"]
-        lower_val = float(node["minimum"])
-    elif has_emin:
+        lower_val = node["minimum"]
+    if has_emin:
         if not _is_finite_number(node["exclusiveMinimum"]):
             return [
                 f"[SpecNumericBounds] {key}: 'exclusiveMinimum' must be a finite non-boolean number, "
                 f"got {node['exclusiveMinimum']!r}"
             ]
-        lower_val = float(node["exclusiveMinimum"])
-        lower_excl = True
+        ex_low = node["exclusiveMinimum"]
+        if lower_val is None or ex_low > lower_val or (ex_low == lower_val and not lower_excl):
+            lower_val = ex_low
+            lower_excl = True
 
-    upper_val: Optional[float] = None
+    upper_val: Optional[int | float] = None
     upper_excl = False
     if has_max:
         if not _is_finite_number(node["maximum"]):
             return [f"[SpecNumericBounds] {key}: 'maximum' must be a finite non-boolean number, got {node['maximum']!r}"]
-        upper_val = float(node["maximum"])
-    elif has_emax:
+        upper_val = node["maximum"]
+    if has_emax:
         if not _is_finite_number(node["exclusiveMaximum"]):
             return [
                 f"[SpecNumericBounds] {key}: 'exclusiveMaximum' must be a finite non-boolean number, "
                 f"got {node['exclusiveMaximum']!r}"
             ]
-        upper_val = float(node["exclusiveMaximum"])
-        upper_excl = True
+        ex_high = node["exclusiveMaximum"]
+        if upper_val is None or ex_high < upper_val or (ex_high == upper_val and not upper_excl):
+            upper_val = ex_high
+            upper_excl = True
 
     if lower_val is None or upper_val is None:
         missing = []
@@ -547,23 +557,50 @@ def audit_schema_bounds_api_drift(
     return violations
 
 
-def _extract_numeric_bounds(node: Mapping[str, Any]) -> Tuple[Optional[float], bool, Optional[float], bool]:
-    lower_val: Optional[float] = None
+def _extract_numeric_bounds(node: Mapping[str, Any]) -> Tuple[Optional[int | float], bool, Optional[int | float], bool]:
+    lower_val: Optional[int | float] = None
     lower_excl = False
     if "minimum" in node and _is_finite_number(node["minimum"]):
-        lower_val = float(node["minimum"])
-    elif "exclusiveMinimum" in node and _is_finite_number(node["exclusiveMinimum"]):
-        lower_val = float(node["exclusiveMinimum"])
-        lower_excl = True
+        lower_val = node["minimum"]
+    if "exclusiveMinimum" in node and _is_finite_number(node["exclusiveMinimum"]):
+        ex_low = node["exclusiveMinimum"]
+        if lower_val is None or ex_low > lower_val or (ex_low == lower_val and not lower_excl):
+            lower_val = ex_low
+            lower_excl = True
 
-    upper_val: Optional[float] = None
+    upper_val: Optional[int | float] = None
     upper_excl = False
     if "maximum" in node and _is_finite_number(node["maximum"]):
-        upper_val = float(node["maximum"])
-    elif "exclusiveMaximum" in node and _is_finite_number(node["exclusiveMaximum"]):
-        upper_val = float(node["exclusiveMaximum"])
-        upper_excl = True
+        upper_val = node["maximum"]
+    if "exclusiveMaximum" in node and _is_finite_number(node["exclusiveMaximum"]):
+        ex_high = node["exclusiveMaximum"]
+        if upper_val is None or ex_high < upper_val or (ex_high == upper_val and not upper_excl):
+            upper_val = ex_high
+            upper_excl = True
     return lower_val, lower_excl, upper_val, upper_excl
+
+
+def _resolve_raw_schema_pointer(schema_obj: Mapping[str, Any], pointer: str) -> Optional[Dict[str, Any]]:
+    cur: Any = schema_obj
+    if not pointer or pointer == "$":
+        return cur if isinstance(cur, dict) else None
+    for part in pointer.split("."):
+        if not isinstance(cur, dict):
+            return None
+        if "[" in part and part.endswith("]"):
+            key, idx_s = part[:-1].split("[", 1)
+            seq = cur.get(key)
+            if not isinstance(seq, list) or not idx_s.isdigit():
+                return None
+            idx = int(idx_s)
+            if idx >= len(seq):
+                return None
+            cur = seq[idx]
+        else:
+            if part not in cur:
+                return None
+            cur = cur[part]
+    return cur if isinstance(cur, dict) else None
 
 
 def _load_runtime_boundary_schemas(
@@ -601,17 +638,25 @@ def _load_runtime_boundary_schemas(
 
     out: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
     if isinstance(payload, list):
+        if not payload:
+            errors.append("[SpecBoundaryNumericBounds] runtime_schema_command emitted an empty schema list")
+            return []
         for idx, item in enumerate(payload):
-            if isinstance(item, dict):
-                label = str(item.get("title") or f"runtime_schema[{idx}]")
-                spec_ref = str(item["x-spec-schema"]).strip() if isinstance(item.get("x-spec-schema"), str) else None
-                out.append((label, spec_ref, item))
+            if not isinstance(item, dict):
+                errors.append(f"[SpecBoundaryNumericBounds] runtime_schema_command[{idx}] must be a JSON object")
+                continue
+            label = str(item.get("title") or f"runtime_schema[{idx}]")
+            spec_ref = str(item["x-spec-schema"]).strip() if isinstance(item.get("x-spec-schema"), str) else None
+            out.append((label, spec_ref, item))
         return out
-    if not isinstance(payload, dict):
-        errors.append("[SpecBoundaryNumericBounds] runtime_schema_command must emit a JSON object or list of schemas")
+    if not isinstance(payload, dict) or not payload:
+        errors.append("[SpecBoundaryNumericBounds] runtime_schema_command must emit a non-empty JSON object or list of schemas")
         return []
 
-    if isinstance(payload.get("schemas"), list):
+    if "schemas" in payload:
+        if not isinstance(payload["schemas"], list) or not payload["schemas"]:
+            errors.append("[SpecBoundaryNumericBounds] runtime_schema_command 'schemas' must be a non-empty list")
+            return []
         for idx, entry in enumerate(payload["schemas"]):
             if isinstance(entry, dict) and isinstance(entry.get("schema"), dict):
                 label = str(entry.get("name") or entry["schema"].get("title") or f"runtime_schema[{idx}]")
@@ -621,6 +666,8 @@ def _load_runtime_boundary_schemas(
                 label = str(entry.get("title") or f"runtime_schema[{idx}]")
                 spec_ref = entry.get("x-spec-schema")
                 out.append((label, str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None, entry))
+            else:
+                errors.append(f"[SpecBoundaryNumericBounds] runtime_schema_command schemas[{idx}] must be a JSON object")
         return out
 
     if any(k in payload for k in ("properties", "type", "$schema", "$defs", "definitions")):
@@ -630,11 +677,13 @@ def _load_runtime_boundary_schemas(
         return out
 
     for key, val in sorted(payload.items()):
-        if isinstance(val, dict):
-            spec_ref = val.get("x-spec-schema")
-            if not (isinstance(spec_ref, str) and spec_ref.strip()) and str(key).endswith(".schema.json"):
-                spec_ref = str(key)
-            out.append((str(key), str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None, val))
+        if not isinstance(val, dict):
+            errors.append(f"[SpecBoundaryNumericBounds] runtime_schema_command[{key!r}] must be a JSON object")
+            continue
+        spec_ref = val.get("x-spec-schema")
+        if not (isinstance(spec_ref, str) and spec_ref.strip()) and str(key).endswith(".schema.json"):
+            spec_ref = str(key)
+        out.append((str(key), str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None, val))
     return out
 
 
@@ -722,7 +771,7 @@ def audit_boundary_schemas_and_parity(
 
         for ptr, node in b_nodes:
             checked_props += 1
-            key = f"{label}:{ptr}"
+            key = f"{label}#{ptr}"
             if do_bounds and key not in bounds_allow:
                 for b_err in _validate_single_numeric_node_bounds(key, node):
                     errors.append(b_err.replace("[SpecNumericBounds]", "[SpecBoundaryNumericBounds]", 1))
@@ -760,7 +809,19 @@ def audit_boundary_schemas_and_parity(
                 continue
             b_node = b_nodes_map.get(ptr)
             if b_node is None:
-                continue
+                # Match Pydantic v2 Optional[T] (`anyOf`/`oneOf`) numeric branches or untyped boundary property drift
+                for comb in ("anyOf", "oneOf"):
+                    prefix = f"{ptr}.{comb}["
+                    comb_matches = [n for k, n in b_nodes_map.items() if k.startswith(prefix)]
+                    if comb_matches:
+                        b_node = comb_matches[0]
+                        break
+            if b_node is None:
+                raw_prop = _resolve_raw_schema_pointer(b_obj, ptr)
+                if raw_prop is not None:
+                    b_node = raw_prop
+                else:
+                    continue
             b_min, b_min_excl, b_max, b_max_excl = _extract_numeric_bounds(b_node)
             if s_min is not None:
                 if b_min is None:

@@ -31,10 +31,11 @@ from sdid._spec_yaml import (
     require_str_list,
     resolve_inside_root,
 )
-from sdid.config import ProjectConfig
 
 CONTRACT_LOCK_SCHEMA_VERSION = "1.0"
 _SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_SAFE_CONTRACT_ID_RE = re.compile(r"^CONTRACT-[A-Za-z0-9._-]+$")
+_SAFE_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.json$")
 
 VALID_CONTRACT_STATUSES: frozenset[str] = frozenset({"draft", "active", "deprecated", "retired"})
 VALID_CONTRACT_COMPATIBILITY: frozenset[str] = frozenset(
@@ -92,15 +93,70 @@ def _sha256_text(text: str) -> str:
 
 
 def _is_finite_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
+def _effective_lower(node: Mapping[str, Any]) -> Tuple[Optional[int | float], bool]:
+    low: Optional[int | float] = None
+    excl = False
+    if "minimum" in node and _is_finite_num(node["minimum"]):
+        low = node["minimum"]
+        excl = False
+    if "exclusiveMinimum" in node and _is_finite_num(node["exclusiveMinimum"]):
+        ex_v = node["exclusiveMinimum"]
+        if low is None or ex_v > low or (ex_v == low and not excl):
+            low = ex_v
+            excl = True
+    return low, excl
+
+
+def _effective_upper(node: Mapping[str, Any]) -> Tuple[Optional[int | float], bool]:
+    high: Optional[int | float] = None
+    excl = False
+    if "maximum" in node and _is_finite_num(node["maximum"]):
+        high = node["maximum"]
+        excl = False
+    if "exclusiveMaximum" in node and _is_finite_num(node["exclusiveMaximum"]):
+        ex_v = node["exclusiveMaximum"]
+        if high is None or ex_v < high or (ex_v == high and not excl):
+            high = ex_v
+            excl = True
+    return high, excl
 
 
 def _extract_behavioral_sections(body: str) -> Dict[str, str]:
-    """Extract normalized Markdown text under recognized behavioral contract headings."""
+    """Extract normalized Markdown text under recognized behavioral contract headings (skipping fenced code blocks)."""
     sections: Dict[str, List[str]] = {}
     current_heading: Optional[str] = None
+    fence_char: Optional[str] = None
+    fence_len = 0
     for ln in body.splitlines():
         stripped = ln.strip()
+        if fence_char is None:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                ch = stripped[0]
+                run = 0
+                while run < len(stripped) and stripped[run] == ch:
+                    run += 1
+                fence_char = ch
+                fence_len = run
+                if current_heading is not None:
+                    sections[current_heading].append(ln.rstrip())
+                continue
+        else:
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char).strip() == "":
+                fence_char = None
+                fence_len = 0
+            if current_heading is not None:
+                sections[current_heading].append(ln.rstrip())
+            continue
+
         if stripped.startswith("## "):
             current_heading = stripped if stripped in BEHAVIORAL_SECTION_HEADINGS else None
             if current_heading is not None:
@@ -143,7 +199,6 @@ def validate_governed_contracts(
     governed: Dict[str, Dict[str, Any]] = {}
     contracts_dir = spec_dir / "contracts"
 
-    # Collect all known contract relpaths (directory scan + CAP-* references)
     contract_paths: Set[str] = set()
     if contracts_dir.is_dir():
         for cf in sorted(contracts_dir.glob("CONTRACT-*.md")):
@@ -158,7 +213,6 @@ def validate_governed_contracts(
             if isinstance(c_rel, str) and c_rel.strip():
                 contract_paths.add(c_rel.strip())
 
-    # Build implicit CAP-* ownership map for every contract
     implicit_nodes_by_contract: Dict[str, Set[str]] = {c: set() for c in contract_paths}
     implicit_caps_by_contract: Dict[str, Set[str]] = {c: set() for c in contract_paths}
     implicit_schemas_by_contract: Dict[str, Set[str]] = {c: set() for c in contract_paths}
@@ -188,7 +242,6 @@ def validate_governed_contracts(
             errors.append(f"[Contracts] {rel}: failed reading file: {exc}")
             continue
 
-        # Zero-migration baseline: plain Markdown contracts without frontmatter stay 100% valid
         if not _has_yaml_frontmatter(raw_text):
             continue
 
@@ -220,8 +273,8 @@ def validate_governed_contracts(
             errors.append(f"[Contracts] {exc}")
             continue
 
-        if cid != resolved.stem:
-            errors.append(f"[Contracts] {rel}: id {cid!r} must match filename stem {resolved.stem!r}")
+        if cid != resolved.stem or not _SAFE_CONTRACT_ID_RE.fullmatch(cid):
+            errors.append(f"[Contracts] {rel}: id {cid!r} must match filename stem {resolved.stem!r} and start with CONTRACT-")
         if cid in governed:
             errors.append(f"[Contracts] {rel}: duplicate contract id {cid!r}")
             continue
@@ -279,7 +332,6 @@ def validate_governed_contracts(
             except SpecGuardError as exc:
                 errors.append(f"[Contracts] {exc}")
 
-        # Validate producer/consumer verification tests (AST-verified parity)
         prod_tests: List[str] = []
         if "producer_verification_tests" in fm and fm["producer_verification_tests"] is not None:
             try:
@@ -310,7 +362,6 @@ def validate_governed_contracts(
             except SpecGuardError as exc:
                 errors.append(f"[Contracts] {exc}")
 
-        # Optional deprecations & consumer_acks (list of flat dicts)
         deprecations: List[Dict[str, str]] = []
         if "deprecations" in fm and fm["deprecations"] is not None:
             raw_dep = fm["deprecations"]
@@ -339,7 +390,6 @@ def validate_governed_contracts(
                         errors.append(f"[Contracts] {rel}: consumer_acks[{idx}].version must be valid SemVer")
                     consumer_acks.append(clean_a)
 
-        # Contract-level anti-contract enforcement ([SpecContractForbiddenConsumer])
         forb_set = set(forbidden_consumers)
         if producer_node in forb_set:
             errors.append(
@@ -360,7 +410,6 @@ def validate_governed_contracts(
             errors.append(
                 f"[SpecContractForbiddenConsumer] {rel} ({cid}): CAP-* owned by forbidden node(s) {cap_forb_nodes} references forbidden contract"
             )
-        # Cross-consistency with system_graph.json forbidden_deps: if a forbidden_consumer node declares depends_on producer_node
         if producer_node in nodes:
             for fn in sorted(forb_set):
                 if fn in nodes and producer_node in (nodes[fn].get("depends_on") or ()):
@@ -389,7 +438,6 @@ def validate_governed_contracts(
             "contract_sha256": _sha256_text(raw_text),
         }
 
-    # Build unified blast-radius map covering BOTH plain-Markdown and governed contracts
     governed_by_path = {c["path"]: c for c in governed.values()}
     blast_radius: Dict[str, Dict[str, Any]] = {}
     for rel in sorted(contract_paths):
@@ -430,7 +478,7 @@ def validate_governed_contracts(
 
 
 def classify_schema_diff(old_schema: Mapping[str, Any], new_schema: Mapping[str, Any], *, pointer: str = "$") -> Dict[str, Any]:
-    """Classify a JSON Schema diff as `none`, `additive`, or `breaking` using pure stdlib."""
+    """Classify a JSON Schema diff as `none`, `additive`, or `breaking` across properties, defs, combinators, and exclusive bounds."""
     breaking: List[str] = []
     additive: List[str] = []
 
@@ -444,7 +492,11 @@ def classify_schema_diff(old_schema: Mapping[str, Any], new_schema: Mapping[str,
 
     old_types = _norm_types(old_schema)
     new_types = _norm_types(new_schema)
-    if old_types is not None and new_types is not None and old_types != new_types:
+    if old_types is None and new_types is not None:
+        breaking.append(f"{pointer}: added type constraint {sorted(new_types)}")
+    elif old_types is not None and new_types is None:
+        additive.append(f"{pointer}: removed type constraint")
+    elif old_types is not None and new_types is not None and old_types != new_types:
         removed_t = sorted(old_types - new_types)
         added_t = sorted(new_types - old_types)
         if removed_t:
@@ -452,12 +504,21 @@ def classify_schema_diff(old_schema: Mapping[str, Any], new_schema: Mapping[str,
         elif added_t:
             additive.append(f"{pointer}: widened type (added {added_t})")
 
-    if "const" in old_schema and old_schema.get("const") != new_schema.get("const"):
-        breaking.append(f"{pointer}: changed const from {old_schema.get('const')!r} to {new_schema.get('const')!r}")
+    if "const" in old_schema:
+        if "const" not in new_schema:
+            additive.append(f"{pointer}: removed const constraint")
+        elif old_schema.get("const") != new_schema.get("const"):
+            breaking.append(f"{pointer}: changed const from {old_schema.get('const')!r} to {new_schema.get('const')!r}")
+    elif "const" in new_schema:
+        breaking.append(f"{pointer}: added const constraint {new_schema.get('const')!r}")
 
-    if isinstance(old_schema.get("enum"), list) and isinstance(new_schema.get("enum"), list):
-        old_enum = list(old_schema["enum"])
-        new_enum = list(new_schema["enum"])
+    old_enum = old_schema.get("enum") if isinstance(old_schema.get("enum"), list) else None
+    new_enum = new_schema.get("enum") if isinstance(new_schema.get("enum"), list) else None
+    if old_enum is None and new_enum is not None:
+        breaking.append(f"{pointer}: added enum constraint {new_enum}")
+    elif old_enum is not None and new_enum is None:
+        additive.append(f"{pointer}: removed enum constraint")
+    elif old_enum is not None and new_enum is not None:
         removed_enum = [v for v in old_enum if v not in new_enum]
         added_enum = [v for v in new_enum if v not in old_enum]
         if removed_enum:
@@ -465,31 +526,46 @@ def classify_schema_diff(old_schema: Mapping[str, Any], new_schema: Mapping[str,
         if added_enum:
             additive.append(f"{pointer}: added enum value(s) {added_enum}")
 
-    # Numeric bounds & SI unit tightening/changes
-    old_min = old_schema.get("minimum") if _is_finite_num(old_schema.get("minimum")) else None
-    new_min = new_schema.get("minimum") if _is_finite_num(new_schema.get("minimum")) else None
-    if old_min is not None and new_min is not None and float(new_min) > float(old_min):
-        breaking.append(f"{pointer}: tightened minimum from {old_min} to {new_min}")
-    elif old_min is None and new_min is not None:
-        breaking.append(f"{pointer}: added minimum bound {new_min}")
-    elif old_min is not None and new_min is not None and float(new_min) < float(old_min):
-        additive.append(f"{pointer}: widened minimum from {old_min} to {new_min}")
+    # Effective lower & upper bounds (covering both inclusive minimum/maximum and exclusiveMinimum/exclusiveMaximum)
+    old_min, old_min_excl = _effective_lower(old_schema)
+    new_min, new_min_excl = _effective_lower(new_schema)
+    if old_min is None and new_min is not None:
+        breaking.append(f"{pointer}: added lower bound {new_min} (exclusive={new_min_excl})")
+    elif old_min is not None and new_min is None:
+        additive.append(f"{pointer}: removed lower bound")
+    elif old_min is not None and new_min is not None:
+        if new_min > old_min or (new_min == old_min and new_min_excl and not old_min_excl):
+            breaking.append(
+                f"{pointer}: tightened lower bound from {old_min} (excl={old_min_excl}) to {new_min} (excl={new_min_excl})"
+            )
+        elif new_min < old_min or (new_min == old_min and not new_min_excl and old_min_excl):
+            additive.append(
+                f"{pointer}: widened lower bound from {old_min} (excl={old_min_excl}) to {new_min} (excl={new_min_excl})"
+            )
 
-    old_max = old_schema.get("maximum") if _is_finite_num(old_schema.get("maximum")) else None
-    new_max = new_schema.get("maximum") if _is_finite_num(new_schema.get("maximum")) else None
-    if old_max is not None and new_max is not None and float(new_max) < float(old_max):
-        breaking.append(f"{pointer}: tightened maximum from {old_max} to {new_max}")
-    elif old_max is None and new_max is not None:
-        breaking.append(f"{pointer}: added maximum bound {new_max}")
-    elif old_max is not None and new_max is not None and float(new_max) > float(old_max):
-        additive.append(f"{pointer}: widened maximum from {old_max} to {new_max}")
+    old_max, old_max_excl = _effective_upper(old_schema)
+    new_max, new_max_excl = _effective_upper(new_schema)
+    if old_max is None and new_max is not None:
+        breaking.append(f"{pointer}: added upper bound {new_max} (exclusive={new_max_excl})")
+    elif old_max is not None and new_max is None:
+        additive.append(f"{pointer}: removed upper bound")
+    elif old_max is not None and new_max is not None:
+        if new_max < old_max or (new_max == old_max and new_max_excl and not old_max_excl):
+            breaking.append(
+                f"{pointer}: tightened upper bound from {old_max} (excl={old_max_excl}) to {new_max} (excl={new_max_excl})"
+            )
+        elif new_max > old_max or (new_max == old_max and not new_max_excl and old_max_excl):
+            additive.append(
+                f"{pointer}: widened upper bound from {old_max} (excl={old_max_excl}) to {new_max} (excl={new_max_excl})"
+            )
 
     old_unit = old_schema.get("x-si-unit") or old_schema.get("unit")
     new_unit = new_schema.get("x-si-unit") or new_schema.get("unit")
-    if old_unit and new_unit and str(old_unit).strip() != str(new_unit).strip():
+    if old_unit and not new_unit:
+        breaking.append(f"{pointer}: removed unit {old_unit!r}")
+    elif old_unit and new_unit and str(old_unit).strip() != str(new_unit).strip():
         breaking.append(f"{pointer}: changed unit from {old_unit!r} to {new_unit!r}")
 
-    # additionalProperties tightening
     old_ap = old_schema.get("additionalProperties", True)
     new_ap = new_schema.get("additionalProperties", True)
     if old_ap is not False and new_ap is False:
@@ -497,7 +573,6 @@ def classify_schema_diff(old_schema: Mapping[str, Any], new_schema: Mapping[str,
     elif old_ap is False and new_ap is not False:
         additive.append(f"{pointer}: relaxed additionalProperties")
 
-    # required fields
     old_req = set(old_schema.get("required") or ()) if isinstance(old_schema.get("required"), list) else set()
     new_req = set(new_schema.get("required") or ()) if isinstance(new_schema.get("required"), list) else set()
     added_req = sorted(new_req - old_req)
@@ -507,25 +582,60 @@ def classify_schema_diff(old_schema: Mapping[str, Any], new_schema: Mapping[str,
     if removed_req:
         additive.append(f"{pointer}: made field(s) optional {removed_req}")
 
-    # properties
-    old_props = old_schema.get("properties") if isinstance(old_schema.get("properties"), dict) else {}
-    new_props = new_schema.get("properties") if isinstance(new_schema.get("properties"), dict) else {}
-    for prop in sorted(set(old_props) - set(new_props)):
-        breaking.append(f"{pointer}.properties.{prop}: removed property")
-    for prop in sorted(set(new_props) - set(old_props)):
-        if prop not in added_req:
-            additive.append(f"{pointer}.properties.{prop}: added optional property")
-    for prop in sorted(set(old_props) & set(new_props)):
-        if isinstance(old_props[prop], dict) and isinstance(new_props[prop], dict):
-            sub = classify_schema_diff(old_props[prop], new_props[prop], pointer=f"{pointer}.properties.{prop}")
-            breaking.extend(sub["breaking_reasons"])
-            additive.extend(sub["additive_reasons"])
+    # Recursive mapping sections (`properties`, `patternProperties`, `$defs`, `definitions`)
+    for map_key in ("properties", "patternProperties", "$defs", "definitions"):
+        old_map = old_schema.get(map_key) if isinstance(old_schema.get(map_key), dict) else {}
+        new_map = new_schema.get(map_key) if isinstance(new_schema.get(map_key), dict) else {}
+        for prop in sorted(set(old_map) - set(new_map)):
+            breaking.append(f"{pointer}.{map_key}.{prop}: removed entry")
+        for prop in sorted(set(new_map) - set(old_map)):
+            if map_key != "properties" or prop not in added_req:
+                additive.append(f"{pointer}.{map_key}.{prop}: added entry")
+        for prop in sorted(set(old_map) & set(new_map)):
+            if isinstance(old_map[prop], dict) and isinstance(new_map[prop], dict):
+                sub = classify_schema_diff(old_map[prop], new_map[prop], pointer=f"{pointer}.{map_key}.{prop}")
+                breaking.extend(sub["breaking_reasons"])
+                additive.extend(sub["additive_reasons"])
 
-    # items
-    if isinstance(old_schema.get("items"), dict) and isinstance(new_schema.get("items"), dict):
-        sub_i = classify_schema_diff(old_schema["items"], new_schema["items"], pointer=f"{pointer}.items")
-        breaking.extend(sub_i["breaking_reasons"])
-        additive.extend(sub_i["additive_reasons"])
+    # `items` (dict or tuple list) & `prefixItems`
+    for seq_key in ("items", "prefixItems"):
+        old_it = old_schema.get(seq_key)
+        new_it = new_schema.get(seq_key)
+        if isinstance(old_it, dict) and isinstance(new_it, dict):
+            sub_i = classify_schema_diff(old_it, new_it, pointer=f"{pointer}.{seq_key}")
+            breaking.extend(sub_i["breaking_reasons"])
+            additive.extend(sub_i["additive_reasons"])
+        elif isinstance(old_it, list) and isinstance(new_it, list):
+            for idx in range(min(len(old_it), len(new_it))):
+                if isinstance(old_it[idx], dict) and isinstance(new_it[idx], dict):
+                    sub_i = classify_schema_diff(old_it[idx], new_it[idx], pointer=f"{pointer}.{seq_key}[{idx}]")
+                    breaking.extend(sub_i["breaking_reasons"])
+                    additive.extend(sub_i["additive_reasons"])
+            if len(new_it) < len(old_it):
+                breaking.append(f"{pointer}.{seq_key}: shrank tuple items from {len(old_it)} to {len(new_it)}")
+            elif len(new_it) > len(old_it):
+                additive.append(f"{pointer}.{seq_key}: expanded tuple items from {len(old_it)} to {len(new_it)}")
+
+    # Combinators (`allOf`, `anyOf`, `oneOf`)
+    for comb_key in ("allOf", "anyOf", "oneOf"):
+        old_c = old_schema.get(comb_key) if isinstance(old_schema.get(comb_key), list) else None
+        new_c = new_schema.get(comb_key) if isinstance(new_schema.get(comb_key), list) else None
+        if old_c is None and new_c is not None:
+            breaking.append(f"{pointer}: added {comb_key} constraint")
+        elif old_c is not None and new_c is None:
+            additive.append(f"{pointer}: removed {comb_key} constraint")
+        elif old_c is not None and new_c is not None:
+            if comb_key == "allOf" and len(new_c) > len(old_c):
+                breaking.append(f"{pointer}.allOf: added branch ({len(old_c)} -> {len(new_c)})")
+            elif comb_key in ("anyOf", "oneOf") and len(new_c) < len(old_c):
+                breaking.append(f"{pointer}.{comb_key}: removed branch ({len(old_c)} -> {len(new_c)})")
+            elif comb_key in ("anyOf", "oneOf") and len(new_c) > len(old_c):
+                additive.append(f"{pointer}.{comb_key}: added branch ({len(old_c)} -> {len(new_c)})")
+            for idx in range(min(len(old_c), len(new_c))):
+                if isinstance(old_c[idx], dict) and isinstance(new_c[idx], dict):
+                    sub_c = classify_schema_diff(old_c[idx], new_c[idx], pointer=f"{pointer}.{comb_key}[{idx}]")
+                    breaking.extend(sub_c["breaking_reasons"])
+                    additive.extend(sub_c["additive_reasons"])
 
     classification = "breaking" if breaking else ("additive" if additive else "none")
     return {"classification": classification, "breaking_reasons": breaking, "additive_reasons": additive}
@@ -549,10 +659,17 @@ def _git_show_at_rev(root: Path, rev: str, rel_posix: str) -> Optional[str]:
     return proc.stdout
 
 
-def _git_diff_entries(root: Path, base_ref: str) -> Tuple[Optional[str], List[Tuple[str, str]], Optional[str]]:
+def _git_diff_entries(
+    root: Path,
+    base_ref: str,
+    *,
+    head_ref: Optional[str] = None,
+) -> Tuple[Optional[str], List[Tuple[str, str, str]], Optional[str]]:
+    """Return `(merge_base, [(status, old_path, new_path), ...], error)` with `-c core.quotepath=false`."""
+    target_rev = head_ref if head_ref else "HEAD"
     try:
         mb = subprocess.run(
-            ["git", "-C", str(root), "merge-base", base_ref, "HEAD"],
+            ["git", "-C", str(root), "merge-base", base_ref, target_rev],
             capture_output=True,
             text=True,
             check=False,
@@ -563,9 +680,12 @@ def _git_diff_entries(root: Path, base_ref: str) -> Tuple[Optional[str], List[Tu
     if mb.returncode != 0 or not mb.stdout.strip():
         return None, [], f"Cannot resolve merge-base against {base_ref!r}"
     merge_base = mb.stdout.strip()
+    diff_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-status", "-M", merge_base]
+    if head_ref:
+        diff_cmd.append(head_ref)
     try:
         diff_proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--name-status", merge_base],
+            diff_cmd,
             capture_output=True,
             text=True,
             check=False,
@@ -575,16 +695,34 @@ def _git_diff_entries(root: Path, base_ref: str) -> Tuple[Optional[str], List[Tu
         return merge_base, [], f"git diff failed: {exc}"
     if diff_proc.returncode != 0:
         return merge_base, [], f"git diff --name-status failed: {diff_proc.stderr.strip()}"
-    entries: List[Tuple[str, str]] = []
+    entries: List[Tuple[str, str, str]] = []
     for ln in diff_proc.stdout.splitlines():
         parts = ln.strip().split("\t")
-        if len(parts) >= 2:
-            entries.append((parts[0], parts[-1].replace("\\", "/")))
+        if not parts:
+            continue
+        st = parts[0]
+        if (st.startswith("R") or st.startswith("C")) and len(parts) >= 3:
+            entries.append((st, parts[1].replace("\\", "/"), parts[2].replace("\\", "/")))
+        elif len(parts) >= 2:
+            p = parts[1].replace("\\", "/")
+            entries.append((st, p, p))
     return merge_base, entries, None
 
 
 def _test_ref_file(ref: str) -> str:
     return ref.split("::", 1)[0].strip().replace("\\", "/")
+
+
+def _read_current_text(root: Path, rel_posix: str, head_ref: Optional[str]) -> Optional[str]:
+    if head_ref:
+        return _git_show_at_rev(root, head_ref, rel_posix)
+    fp = (root / rel_posix).resolve()
+    if not fp.is_file():
+        return None
+    try:
+        return fp.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def audit_contracts_diff(
@@ -593,28 +731,51 @@ def audit_contracts_diff(
     base_ref: str,
     governed_contracts: Mapping[str, Mapping[str, Any]],
     blast_radius: Mapping[str, Mapping[str, Any]],
+    head_ref: Optional[str] = None,
+    spec_rel: str = "spec",
 ) -> Dict[str, Any]:
-    """Audit changed governed contracts & linked schemas against `base_ref` (Option A breaking-change gate)."""
+    """Audit changed/deleted governed contracts & linked schemas against `base_ref` (Option A breaking-change gate)."""
     root = Path(repo_root).resolve()
-    merge_base, entries, git_err = _git_diff_entries(root, base_ref)
+    merge_base, entries, git_err = _git_diff_entries(root, base_ref, head_ref=head_ref)
     if git_err is not None or merge_base is None:
         return {"ok": False, "errors": [f"[SpecContracts] {git_err}"], "impacted_contracts": []}
 
-    touched_paths = {p for _st, p in entries}
+    touched_paths = {new_p for _st, _old_p, new_p in entries}
+    old_path_by_new = {new_p: old_p for _st, old_p, new_p in entries}
     violations: List[str] = []
     impacted: List[Dict[str, Any]] = []
+    governed_paths = {str(c["path"]) for c in governed_contracts.values()}
+
+    # 0. Catch deleted or downgraded (frontmatter stripped) governed contracts from merge_base!
+    contract_prefix = f"{spec_rel.rstrip('/')}/contracts/CONTRACT-"
+    for st, old_p, new_p in entries:
+        if not (old_p.startswith(contract_prefix) and old_p.endswith(".md")):
+            continue
+        old_txt = _git_show_at_rev(root, merge_base, old_p)
+        if old_txt is None or not _has_yaml_frontmatter(old_txt):
+            continue
+        if st == "D":
+            violations.append(
+                f"[SpecContractBreakingChange] {old_p}: governed contract was deleted without consumer migration/retirement"
+            )
+            impacted.append({"id": Path(old_p).stem, "path": old_p, "classification": "breaking", "breaking_reasons": ["contract deleted"]})
+        elif new_p not in governed_paths:
+            violations.append(
+                f"[SpecContractBreakingChange] {new_p}: governed contract frontmatter was removed/downgraded from {old_p}"
+            )
+            impacted.append({"id": Path(new_p).stem, "path": new_p, "classification": "breaking", "breaking_reasons": ["frontmatter stripped"]})
 
     for cid, contract in sorted(governed_contracts.items()):
         c_rel = str(contract["path"])
+        old_c_rel = old_path_by_new.get(c_rel, c_rel)
         c_schemas = list(contract.get("schemas") or ())
         c_touched = c_rel in touched_paths
         touched_schemas = [s for s in c_schemas if s in touched_paths]
         if not c_touched and not touched_schemas:
             continue
 
-        old_c_text = _git_show_at_rev(root, merge_base, c_rel)
+        old_c_text = _git_show_at_rev(root, merge_base, old_c_rel)
         if old_c_text is None or not _has_yaml_frontmatter(old_c_text):
-            # Newly governed contract in this diff
             impacted.append(
                 {
                     "id": cid,
@@ -628,8 +789,10 @@ def audit_contracts_diff(
             continue
 
         try:
-            old_parsed = parse_yaml_subset_frontmatter(old_c_text, source=f"{merge_base[:12]}:{c_rel}")
-            new_text = (root / c_rel).read_text(encoding="utf-8")
+            old_parsed = parse_yaml_subset_frontmatter(old_c_text, source=f"{merge_base[:12]}:{old_c_rel}")
+            new_text = _read_current_text(root, c_rel, head_ref)
+            if new_text is None:
+                raise SpecGuardError(f"Unable to read current contract {c_rel}")
             new_parsed = parse_yaml_subset_frontmatter(new_text, source=c_rel)
         except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
             violations.append(f"[SpecContracts] {c_rel}: failed diffing contract frontmatter: {exc}")
@@ -639,20 +802,39 @@ def audit_contracts_diff(
         old_ver = parse_semver(old_ver_str)
         new_ver = parse_semver(str(contract["version"]))
         if old_ver is None or new_ver is None:
+            violations.append(
+                f"[SpecContracts] {c_rel} ({cid}): invalid SemVer across diff (old={old_ver_str!r}, new={contract['version']!r})"
+            )
             continue
 
-        # 1. Classify JSON Schema diffs
+        # 1. Classify JSON Schema diffs (including schemas removed from contract.schemas and renamed schemas)
         breaking_reasons: List[str] = []
         additive_reasons: List[str] = []
+
+        old_schema_refs = set(
+            str(s).strip() for s in (old_parsed.frontmatter.get("schemas") or ()) if str(s).strip()
+        )
+        new_schema_refs = set(c_schemas)
+        # Account for renamed schemas so a pure rename isn't misreported as removal
+        renamed_old_schemas = {old_path_by_new.get(ns, ns) for ns in new_schema_refs}
+        for removed_s in sorted(old_schema_refs - renamed_old_schemas):
+            breaking_reasons.append(f"{removed_s}: removed schema from contract")
+
         for s_rel in touched_schemas:
-            old_s_text = _git_show_at_rev(root, merge_base, s_rel)
+            old_s_rel = old_path_by_new.get(s_rel, s_rel)
+            old_s_text = _git_show_at_rev(root, merge_base, old_s_rel)
             if old_s_text is None:
                 additive_reasons.append(f"{s_rel}: added schema")
                 continue
+            new_s_text = _read_current_text(root, s_rel, head_ref)
+            if new_s_text is None:
+                violations.append(f"[SpecContracts] {c_rel} ({cid}): failed reading current schema {s_rel}")
+                continue
             try:
                 old_s = json.loads(old_s_text)
-                new_s = json.loads((root / s_rel).read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):  # rule0-ok: schema JSON validity enforced by validate_schemas
+                new_s = json.loads(new_s_text)
+            except json.JSONDecodeError as exc:
+                violations.append(f"[SpecContracts] {c_rel} ({cid}): malformed JSON in schema {s_rel}: {exc}")
                 continue
             if isinstance(old_s, dict) and isinstance(new_s, dict):
                 s_diff = classify_schema_diff(old_s, new_s, pointer=s_rel)
@@ -665,8 +847,10 @@ def audit_contracts_diff(
         changed_beh_sections = sorted(
             h for h in (set(old_beh) | set(new_beh)) if old_beh.get(h, "") != new_beh.get(h, "")
         )
+        if changed_beh_sections:
+            breaking_reasons.append(f"modified behavioral section(s): {changed_beh_sections}")
 
-        classification = "breaking" if breaking_reasons else ("behavioral" if changed_beh_sections else ("additive" if additive_reasons else "none"))
+        classification = "breaking" if breaking_reasons else ("additive" if additive_reasons else "none")
         impacted.append(
             {
                 "id": cid,
@@ -685,20 +869,29 @@ def audit_contracts_diff(
         prod_test_files = {_test_ref_file(t) for t in (contract.get("producer_verification_tests") or ())}
         cons_test_files = {_test_ref_file(t) for t in (contract.get("consumer_verification_tests") or ())}
 
-        # Option A Breaking-Change Gate
+        # Option A Breaking-Change Gate (applies to breaking schema changes AND behavioral contract changes)
         if breaking_reasons:
+            tag = "[SpecContractBehaviorChange]" if (changed_beh_sections and len(breaking_reasons) == 1) else "[SpecContractBreakingChange]"
             sample = "; ".join(breaking_reasons[:3])
             if new_ver[0] <= old_ver[0]:
                 violations.append(
-                    f"[SpecContractBreakingChange] {c_rel} ({cid}): breaking schema change ({sample}) requires a major SemVer bump (currently {old_ver_str} -> {contract['version']})"
+                    f"{tag} {c_rel} ({cid}): breaking contract change ({sample}) requires a major SemVer bump (currently {old_ver_str} -> {contract['version']})"
                 )
-            if prod_test_files and not (prod_test_files & touched_paths):
+            if not prod_test_files:
                 violations.append(
-                    f"[SpecContractBreakingChange] {c_rel} ({cid}): breaking change requires updating producer_verification_tests ({sorted(prod_test_files)})"
+                    f"{tag} {c_rel} ({cid}): breaking change requires declared and updated producer_verification_tests"
                 )
-            if cons_test_files and not (cons_test_files & touched_paths):
+            elif not (prod_test_files & touched_paths):
                 violations.append(
-                    f"[SpecContractBreakingChange] {c_rel} ({cid}): breaking change requires updating consumer_verification_tests ({sorted(cons_test_files)})"
+                    f"{tag} {c_rel} ({cid}): breaking change requires updating producer_verification_tests ({sorted(prod_test_files)})"
+                )
+            if not cons_test_files:
+                violations.append(
+                    f"{tag} {c_rel} ({cid}): breaking change requires declared and updated consumer_verification_tests"
+                )
+            elif not (cons_test_files & touched_paths):
+                violations.append(
+                    f"{tag} {c_rel} ({cid}): breaking change requires updating consumer_verification_tests ({sorted(cons_test_files)})"
                 )
             expected_consumers = set(contract.get("consumer_nodes") or ()) | set(contract.get("consumer_teams") or ())
             acked_consumers = {
@@ -709,17 +902,7 @@ def audit_contracts_diff(
             missing_acks = sorted(expected_consumers - acked_consumers)
             if missing_acks:
                 violations.append(
-                    f"[SpecContractBreakingChange] {c_rel} ({cid}): breaking bump to {contract['version']} is missing explicit consumer_acks for {missing_acks}"
-                )
-        elif changed_beh_sections:
-            if new_ver <= old_ver:
-                violations.append(
-                    f"[SpecContractBehaviorChange] {c_rel} ({cid}): modified behavioral section(s) {changed_beh_sections} without bumping contract version ({old_ver_str} -> {contract['version']})"
-                )
-            all_test_files = prod_test_files | cons_test_files
-            if all_test_files and not (all_test_files & touched_paths):
-                violations.append(
-                    f"[SpecContractBehaviorChange] {c_rel} ({cid}): modified behavioral section(s) {changed_beh_sections} without updating contract verification tests ({sorted(all_test_files)})"
+                    f"{tag} {c_rel} ({cid}): breaking bump to {contract['version']} is missing explicit consumer_acks for {missing_acks}"
                 )
         elif additive_reasons:
             if (new_ver[0], new_ver[1]) <= (old_ver[0], old_ver[1]):
@@ -728,7 +911,6 @@ def audit_contracts_diff(
                     f"[SpecContractVersionBump] {c_rel} ({cid}): additive schema change ({sample}) requires at least a minor SemVer bump ({old_ver_str} -> {contract['version']})"
                 )
 
-    # Also record implicit touched plain-Markdown shared contracts for blast-radius visibility
     for rel, br in sorted(blast_radius.items()):
         if br.get("governed"):
             continue
@@ -795,6 +977,8 @@ def export_contract_lock(
     missing = sorted(wanted - set(governed_contracts.keys()))
     if missing:
         return {"ok": False, "errors": [f"[SpecContractLock] Unknown governed contract id(s): {missing}"]}
+    if not wanted:
+        return {"ok": False, "errors": ["[SpecContractLock] No governed contracts found to export"]}
 
     lock_entries: List[Dict[str, Any]] = []
     for cid in sorted(wanted):
@@ -838,8 +1022,13 @@ def verify_contract_lock(
     consumer_id: Optional[str] = None,
     spec_dir: str = "spec",
 ) -> Dict[str, Any]:
-    """Verify a pinned `contracts.lock.json` fail-closed against local contracts/schemas and consumer identity."""
+    """Verify a pinned `contracts.lock.json` fail-closed with strict repo-root path confinement."""
     root = Path(repo_root).resolve()
+    try:
+        confined_spec = resolve_inside_root(spec_dir, root, field="spec_dir", source="ContractLock")
+    except SpecGuardError as exc:
+        return {"ok": False, "errors": [f"[SpecContractLock] {exc}"]}
+
     raw_p = Path(str(lock_path))
     lp = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
     if not lp.is_file():
@@ -851,12 +1040,12 @@ def verify_contract_lock(
     if not isinstance(data, dict) or data.get("schema_version") != CONTRACT_LOCK_SCHEMA_VERSION:
         return {"ok": False, "errors": [f"[SpecContractLock] Invalid lockfile schema_version in {lock_path!r}"]}
     entries = data.get("contracts")
-    if not isinstance(entries, list):
-        return {"ok": False, "errors": [f"[SpecContractLock] Lockfile {lock_path!r} missing 'contracts' list"]}
+    if not isinstance(entries, list) or not entries:
+        return {"ok": False, "errors": [f"[SpecContractLock] Lockfile {lock_path!r} must contain a non-empty 'contracts' list"]}
 
     errors: List[str] = []
-    schemas_dir = (root / spec_dir / "schemas").resolve()
-    contracts_dir = (root / spec_dir / "contracts").resolve()
+    schemas_dir = (confined_spec / "schemas").resolve()
+    contracts_dir = (confined_spec / "contracts").resolve()
     eff_consumer = str(consumer_id or "").strip()
 
     for idx, entry in enumerate(entries):
@@ -866,21 +1055,41 @@ def verify_contract_lock(
         cid = str(entry.get("id") or "").strip()
         pinned_ver = str(entry.get("version") or "").strip()
         pinned_sha = str(entry.get("contract_sha256") or "").strip()
-        if not cid or parse_semver(pinned_ver) is None or not re.fullmatch(r"[0-9a-f]{64}", pinned_sha):
-            errors.append(f"[SpecContractLock] contracts[{idx}] ({cid or 'unknown'}) has malformed id/version/contract_sha256")
+        if (
+            not cid
+            or not _SAFE_CONTRACT_ID_RE.fullmatch(cid)
+            or parse_semver(pinned_ver) is None
+            or not re.fullmatch(r"[0-9a-f]{64}", pinned_sha)
+        ):
+            errors.append(
+                f"[SpecContractLock] contracts[{idx}] ({cid or 'unknown'}) has malformed id/version/contract_sha256"
+            )
             continue
 
-        forb = {str(x).strip() for x in (entry.get("forbidden_consumers") or ()) if str(x).strip()}
+        raw_forb = entry.get("forbidden_consumers", [])
+        if not isinstance(raw_forb, list) or not all(isinstance(x, str) for x in raw_forb):
+            errors.append(f"[SpecContractLock] {cid}: 'forbidden_consumers' must be a list of strings")
+            continue
+        forb = {x.strip() for x in raw_forb if x.strip()}
         if eff_consumer and eff_consumer in forb:
             errors.append(
                 f"[SpecContractForbiddenConsumer] Consumer {eff_consumer!r} is explicitly listed in forbidden_consumers for pinned contract {cid}"
             )
 
-        # Verify against local governed contract or mirrored contract file if present
         local_gov = governed_contracts.get(cid)
-        local_contract_file = (root / local_gov["path"]) if local_gov else (contracts_dir / f"{cid}.md")
+        cand_contract = (root / local_gov["path"]) if local_gov else (contracts_dir / f"{cid}.md")
+        try:
+            local_contract_file, _rel_c = ensure_path_inside_root(cand_contract, root, source="ContractLock")
+        except SpecGuardError as exc:
+            errors.append(f"[SpecContractLock] {cid}: {exc}")
+            continue
+
         if local_contract_file.is_file():
-            actual_sha = _sha256_text(local_contract_file.read_text(encoding="utf-8"))
+            try:
+                actual_sha = _sha256_text(local_contract_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(f"[SpecContractLock] {cid}: failed reading local contract: {exc}")
+                continue
             if actual_sha != pinned_sha:
                 errors.append(
                     f"[SpecContractLockDrift] {cid}: local contract SHA-256 ({actual_sha[:12]}) does not match pinned lock ({pinned_sha[:12]})"
@@ -895,16 +1104,32 @@ def verify_contract_lock(
         else:
             errors.append(f"[SpecContractLockDrift] {cid}: pinned contract file not found at {spec_dir}/contracts/{cid}.md")
 
-        for s_item in entry.get("schemas") or ():
+        raw_schemas = entry.get("schemas", [])
+        if not isinstance(raw_schemas, list):
+            errors.append(f"[SpecContractLock] {cid}: 'schemas' must be a list of objects")
+            continue
+        for s_idx, s_item in enumerate(raw_schemas):
             if not isinstance(s_item, dict):
+                errors.append(f"[SpecContractLock] {cid}: schemas[{s_idx}] must be an object")
                 continue
             s_name = str(s_item.get("name") or "").strip()
             s_sha = str(s_item.get("sha256") or "").strip()
-            local_s = schemas_dir / s_name
+            if not _SAFE_SCHEMA_NAME_RE.fullmatch(s_name) or not re.fullmatch(r"[0-9a-f]{64}", s_sha):
+                errors.append(f"[SpecContractLock] {cid}: schemas[{s_idx}] has invalid name {s_name!r} or sha256")
+                continue
+            try:
+                local_s, _rel_s = ensure_path_inside_root(schemas_dir / s_name, root, source="ContractLock")
+            except SpecGuardError as exc:
+                errors.append(f"[SpecContractLock] {cid}: {exc}")
+                continue
             if not local_s.is_file():
                 errors.append(f"[SpecContractLockDrift] {cid}: pinned schema {s_name!r} missing under {spec_dir}/schemas/")
             else:
-                actual_s_sha = _sha256_text(local_s.read_text(encoding="utf-8"))
+                try:
+                    actual_s_sha = _sha256_text(local_s.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError) as exc:
+                    errors.append(f"[SpecContractLock] {cid}: failed reading local schema {s_name!r}: {exc}")
+                    continue
                 if actual_s_sha != s_sha:
                     errors.append(
                         f"[SpecContractLockDrift] {cid}: schema {s_name!r} SHA-256 ({actual_s_sha[:12]}) does not match pinned lock ({s_sha[:12]})"
