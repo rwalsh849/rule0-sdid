@@ -1365,16 +1365,32 @@ def compute_sdid_review_pack_pillars(
         ledger_path_override=context.get("ledger_path"),
         require_eval=bool(context.get("require_eval", False)),
     )
-    # Surface cross-component contract blast radius & escalate breaking contract diffs to Tier 2 (CAP-005)
+    # Surface cross-component contract violations & escalate breaking contract diffs to Tier 2 (CAP-005)
+    from sdid._spec_yaml import SpecGuardError, resolve_inside_root
     from sdid.spec import check_contracts as check_contracts_fn
 
     eff_spec = str(context.get("spec_dir") or config.spec.spec_dir)
-    if (root / eff_spec).is_dir():
-        cc_res = check_contracts_fn(root, base_ref=str(context["eff_base_ref"]), spec_dir=eff_spec, config=config)
-        impacted_c = list(cc_res.get("impacted_contracts") or ())
-        if impacted_c:
-            pillar_design["contract_impact"] = impacted_c
-        for item in impacted_c:
+    try:
+        confined_spec = resolve_inside_root(eff_spec, root, field="spec_dir", source="ReviewPack")
+    except SpecGuardError:
+        confined_spec = None
+    if confined_spec is not None and confined_spec.is_dir():
+        cc_res = check_contracts_fn(
+            root,
+            base_ref=str(context["merge_base_sha"]),
+            head_ref=str(context["git_head_sha"]),
+            spec_dir=eff_spec,
+            config=config,
+        )
+        cc_errs = list(cc_res.get("errors") or ())
+        if cc_errs:
+            existing_v = list(pillar_design.get("violations") or ())
+            for err in cc_errs:
+                if err not in existing_v:
+                    existing_v.append(err)
+            pillar_design["violations"] = existing_v
+            pillar_design["ok"] = False
+        for item in cc_res.get("impacted_contracts") or ():
             if item.get("classification") == "breaking":
                 tamper = pillar_design.setdefault("tamper_alerts", {})
                 amended = list(tamper.get("amended_accepted_specs") or ())
@@ -1384,9 +1400,11 @@ def compute_sdid_review_pack_pillars(
                 tamper["amended_accepted_specs"] = amended
                 design_hotspots.append(
                     {
-                        "file": item["path"],
-                        "reason": f"Breaking governed contract change ({item['id']} -> consumers={item.get('consumer_nodes') or []})",
-                        "severity": "high",
+                        "kind": "accepted_spec_amendment",
+                        "path": item["path"],
+                        "line": 1,
+                        "symbol": item["id"],
+                        "detail": f"Breaking governed contract change ({item['id']} -> consumers={item.get('consumer_nodes') or []})",
                     }
                 )
     return {

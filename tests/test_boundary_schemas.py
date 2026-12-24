@@ -147,6 +147,30 @@ class TestBoundarySchemaParity(unittest.TestCase):
             self.assertFalse(res_crash["ok"])
             self.assertTrue(any("[SpecBoundaryNumericBounds]" in e for e in res_crash["errors"]), res_crash["errors"])
 
+            # Empty JSON list/object from runtime_schema_command fails closed (H4)
+            script.write_text("print('[]')\n", encoding="utf-8")
+            res_empty = validate_spec(root)
+            self.assertFalse(res_empty["ok"])
+            self.assertTrue(any("empty" in e.lower() for e in res_empty["errors"]), res_empty["errors"])
+
+            # Pydantic v2 Optional[int] (`anyOf`) widened upper bound is caught by parity check (H4)
+            script.write_text(
+                "import json\n"
+                "print(json.dumps({\n"
+                "  'title': 'SearchRequest',\n"
+                "  'x-spec-schema': 'spec/schemas/search_request.schema.json',\n"
+                "  'type': 'object',\n"
+                "  'properties': {\n"
+                "    'top_k': {'anyOf': [{'type': 'integer', 'minimum': 1, 'maximum': 500}, {'type': 'null'}]},\n"
+                "    'min_score': {'type': 'number', 'minimum': 0.0, 'maximum': 1.0}\n"
+                "  }\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            res_anyof = validate_spec(root)
+            self.assertFalse(res_anyof["ok"])
+            self.assertTrue(any("[SpecSchemaCodeBoundsDrift]" in e for e in res_anyof["errors"]), res_anyof["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
