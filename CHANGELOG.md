@@ -2,6 +2,23 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.4.0 (2026-12-23)
+
+IP-Safe Requirements Assurance Briefs (`sdid spec --export-assurance-brief`), strict per-tier allowlist projection (`public` | `partner` | `auditor`), cryptographic `spec_tree_sha256` attestation, fail-closed `[AssuranceLeakGuard]`, and `SdidPlugin.on_assurance_brief()` composition seam (`CAP-004`, `DEC-003`, `rwalsh849/rule0-sdid#8`).
+
+### Added
+- **IP-Safe Requirements Assurance Brief (`sdid/_spec_assurance.py`, `sdid/spec.py`):**
+  - Added `sdid spec --export-assurance-brief [--redaction-level public|partner|auditor] [--format md|json] [--output PATH] [--forbid-terms-file PATH] [--allow-dirty]` exporting executive Markdown or JSON metrics across architecture/boundary rigor, 3-Way Parity, FMEA hazard & numeric/SI bounds posture, empirical evaluation/ledger/split-audit maturity, and live gate verification receipts.
+  - Binds every brief cryptographically to `spec_tree_sha256` (plus `spec_version`, and `git_commit_sha` at `partner`/`auditor` tiers) for verifiable 1-to-1 NDA audit escalation against a full `SDID_SNAPSHOT`.
+  - Fails closed on dirty working trees (`[AssuranceDirtyTree]`) and unverifiable Git state unless `--allow-dirty` is explicitly passed (`certified: false`), verifies canonical `split_audit` `audit_sha256` hashes and ledger integrity, writes `--output` atomically while rejecting symlinks, and enforces post-render `[AssuranceLeakGuard]` over both JSON and Markdown without echoing caller secrets in error logs.
+- **Opt-In `public_summary` Metadata (`sdid/_spec_validators.py`):** Added optional `public_summary` on `system_graph.json` nodes and `CAP-*` frontmatter (emitted only at `partner`/`auditor` tiers and omitted when absent so classic specs stay byte-identical).
+- **`Rule0Plugin` Composition Hook (`sdid/rule0_plugin.py`):** Implemented `SdidPlugin.on_assurance_brief()` so `rule0 assurance-brief` (`rule0 v1.1.0+`) automatically composes requirements, safety, and evaluation assurance into a single unified brief when `rule0-sdid` is installed.
+- Documented the full workflow and redaction model in `standards/SDID.md` §13 and added positive/negative leak-guard, forged-ledger, and symlink-safety tests in `tests/test_assurance_brief.py`.
+
+### Upgrade Notes
+- **100% backwards-compatible minor release (`0.3.1` → `0.4.0`):** Existing `spec/` repositories experience zero schema or compiled-output changes (`public_summary` is strictly opt-in).
+- Upgrade via `pip install -U "rule0-sdid==0.4.0"` (or `pip install -U "rule0[sdid]"` / `git -C .sdid fetch --tags && git -C .sdid checkout v0.4.0`).
+
 ## 0.3.1 (2026-12-23)
 
 Ratified `DEC-002` Option A (`development_track: "engineering" | "research"`) and surfaced node tracks + linked `EVAL-*` contracts in `SPEC_INDEX.md` and `sdid spec --context-for` (`rwalsh849/rule0-sdid#4`).

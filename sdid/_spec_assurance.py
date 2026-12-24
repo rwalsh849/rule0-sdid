@@ -9,17 +9,19 @@ every brief cryptographically to `spec_tree_sha256`, and enforces a fail-closed 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid import __version__ as SDID_VERSION
 from sdid._spec_evals import WEAK_RELEASE_GROUNDING, analyze_design_maturity
 from sdid._spec_numeric import audit_schema_numeric_bounds_and_units
 from sdid._spec_snapshot import (
-    _check_working_tree_dirty,
-    _resolve_commit_sha,
+    check_working_tree_dirty,
     compute_spec_tree_sha256,
+    resolve_commit_sha,
 )
 from sdid._spec_yaml import SpecGuardError, parse_yaml_subset_frontmatter, resolve_inside_root
 from sdid.config import ProjectConfig, load_config
@@ -27,6 +29,7 @@ from sdid.config import ProjectConfig, load_config
 ASSURANCE_SCHEMA_VERSION = "1.0"
 VALID_REDACTION_LEVELS: Tuple[str, ...] = ("public", "partner", "auditor")
 VALID_ASSURANCE_FORMATS: Tuple[str, ...] = ("md", "json")
+
 
 def _build_static_template_tokens() -> frozenset[str]:
     """Collect lowercase identifier tokens already present in the static brief template.
@@ -116,7 +119,7 @@ def _build_static_template_tokens() -> frozenset[str]:
             "evals": [{"id": "EVAL-0", "eval_kind": "metric", "grounding": "empirical", "hard_case_slice_count": 0}],
         },
     }
-    sample = json.dumps(empty_brief, sort_keys=True) + "\n" + render_assurance_brief_markdown(empty_brief)
+    sample = json.dumps(empty_brief, sort_keys=True, allow_nan=False) + "\n" + render_assurance_brief_markdown(empty_brief)
     return frozenset(re.findall(r"[a-z0-9_]+", sample.lower()))
 
 
@@ -146,15 +149,22 @@ def _pct(num: int, denom: int) -> float:
 
 def load_forbid_terms_file(root: Path, terms_file: Optional[Path | str]) -> List[str]:
     """Load optional caller-supplied confidential terms (one per line, `#` comments ignored)."""
-    if terms_file is None or not str(terms_file).strip():
+    if terms_file is None:
         return []
-    raw_p = Path(terms_file)
+    raw_str = str(terms_file).strip()
+    if not raw_str:
+        raise SpecGuardError("[AssuranceLeakGuard] --forbid-terms-file must be a non-empty file path")
+    raw_p = Path(raw_str)
     path = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
     if not path.is_file():
         raise SpecGuardError(f"[AssuranceLeakGuard] --forbid-terms-file does not exist: {terms_file!r}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SpecGuardError(f"[AssuranceLeakGuard] Failed reading --forbid-terms-file {terms_file!r}: {exc}") from exc
     terms: List[str] = []
     seen: Set[str] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw_text.splitlines():
         clean = line.strip()
         if not clean or clean.startswith("#"):
             continue
@@ -165,69 +175,176 @@ def load_forbid_terms_file(root: Path, terms_file: Optional[Path | str]) -> List
     return terms
 
 
-def _collect_ledger_assurance_counts(root: Path, cfg: ProjectConfig) -> Dict[str, Any]:
-    """Collect purely aggregate ledger & split-audit counts (zero run IDs, paths, or metrics)."""
-    from sdid.ledger import audit_ledger_env_provenance, audit_ledger_split_provenance, load_ledger_entries
+def write_assurance_brief_atomic(root: Path, output_arg: str | Path, content: str) -> Path:
+    """Atomically write an assurance brief while rejecting empty paths and symlink targets."""
+    raw_str = str(output_arg).strip()
+    if not raw_str or "\x00" in raw_str:
+        raise SpecGuardError("[AssuranceBrief] --output must be a non-empty file path")
+    raw_p = Path(raw_str)
+    target = raw_p if raw_p.is_absolute() else (root / raw_p)
+    if target.is_symlink():
+        raise SpecGuardError(f"[AssuranceBrief] Refusing to overwrite symlink --output path: {output_arg!r}")
+    if target.exists() and target.is_dir():
+        raise SpecGuardError(f"[AssuranceBrief] --output path is a directory, not a file: {output_arg!r}")
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(parent),
+            prefix=".assurance_brief_",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if target.is_symlink():
+            raise SpecGuardError(f"[AssuranceBrief] Refusing to overwrite symlink --output path: {output_arg!r}")
+        os.replace(str(tmp_path), str(target))
+        tmp_path = None
+    except OSError as exc:
+        raise SpecGuardError(f"[AssuranceBrief] Failed writing --output {output_arg!r}: {exc}") from exc
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+    return target
 
+
+def _discover_confined_ledger_files(
+    root: Path,
+    cfg: ProjectConfig,
+    *,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+) -> Tuple[List[Path], List[str]]:
+    """Resolve repo-confined ledger files without escaping ``root``."""
+    errors: List[str] = []
     candidates: List[Path] = []
     seen: Set[Path] = set()
-    raw_paths = list(cfg.spec.ledger_paths)
-    if cfg.ledger.default_ledger_relpath:
-        raw_paths.append(cfg.ledger.default_ledger_relpath)
-    for raw in raw_paths:
-        if any(ch in raw for ch in ("*", "?", "[")):
-            for fp in sorted(root.glob(raw)):
-                if fp.is_file() and fp.resolve() not in seen:
-                    seen.add(fp.resolve())
-                    candidates.append(fp.resolve())
+
+    explicit_specs: List[Tuple[str | Path, bool]] = []
+    if ledger_path is not None:
+        explicit_specs.append((ledger_path, True))
+    for lp in ledger_paths:
+        explicit_specs.append((lp, True))
+
+    if explicit_specs:
+        raw_specs = explicit_specs
+    else:
+        raw_specs = [(lp, False) for lp in cfg.spec.ledger_paths]
+        if cfg.ledger.default_ledger_relpath:
+            raw_specs.append((cfg.ledger.default_ledger_relpath, False))
+
+    for raw, must_exist in raw_specs:
+        raw_s = str(raw).strip()
+        if not raw_s:
+            continue
+        if any(ch in raw_s for ch in ("*", "?", "[")):
+            matches = sorted(root.glob(raw_s))
+            if must_exist and not matches:
+                errors.append(f"[AssuranceLedger] Explicit ledger glob matched no files: {raw_s!r}")
+            for fp in matches:
+                try:
+                    confined = resolve_inside_root(fp, root, field="ledger_paths", source="AssuranceBrief")
+                except SpecGuardError as exc:
+                    errors.append(str(exc))
+                    continue
+                if confined.is_file() and confined not in seen:
+                    seen.add(confined)
+                    candidates.append(confined)
         else:
-            fp = (root / raw).resolve()
-            if fp.is_file() and fp not in seen:
-                seen.add(fp)
-                candidates.append(fp)
+            try:
+                confined = resolve_inside_root(raw_s, root, field="ledger_paths", source="AssuranceBrief")
+            except SpecGuardError as exc:
+                errors.append(str(exc))
+                continue
+            if confined.is_file():
+                if confined not in seen:
+                    seen.add(confined)
+                    candidates.append(confined)
+            elif must_exist:
+                errors.append(f"[AssuranceLedger] Explicit ledger file does not exist: {raw_s!r}")
+    return candidates, errors
+
+
+def _collect_ledger_assurance_counts(
+    root: Path,
+    cfg: ProjectConfig,
+    candidates: Sequence[Path],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Collect purely aggregate ledger & verified split-audit counts (zero run IDs, paths, or metrics)."""
+    from sdid.ledger import audit_ledger_split_provenance, load_ledger_entries, verify_ledger_file
+    from sdid.split_audit import verify_split_audit_block
 
     if not candidates:
-        return {
-            "ledger_present": False,
-            "ledger_files_checked": 0,
-            "ledger_verified_runs": 0,
-            "split_audit_verified_runs": 0,
-            "ledger_integrity_clean": True,
-        }
+        return (
+            {
+                "ledger_present": False,
+                "ledger_files_checked": 0,
+                "ledger_verified_runs": 0,
+                "split_audit_verified_runs": 0,
+                "ledger_integrity_clean": True,
+            },
+            [],
+        )
 
     total_runs = 0
     split_verified = 0
     integrity_clean = True
+    ledger_errors: List[str] = []
+
     for lp in candidates:
         try:
-            rows = load_ledger_entries(lp)
-        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
-            integrity_clean = False
-            continue
-        total_runs += len(rows)
-        for row in rows:
-            sp = row.get("split_provenance")
-            if isinstance(sp, dict) and sp.get("zero_leakage_verified") is True:
-                split_verified += 1
-        try:
-            if cfg.ledger.require_split_audit_for_promoted and audit_ledger_split_provenance(lp):
-                integrity_clean = False
-            if audit_ledger_env_provenance(
+            ver = verify_ledger_file(
                 lp,
+                check_prf1=cfg.ledger.check_prf1_consistency,
                 require_env_provenance_for_promoted=cfg.ledger.require_env_provenance_for_promoted,
                 forbid_dirty_tree_for_promoted=cfg.ledger.forbid_dirty_tree_for_promoted,
-            ):
+            )
+            if not ver.get("ok", False):
                 integrity_clean = False
-        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            rows = load_ledger_entries(lp)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
             integrity_clean = False
+            ledger_errors.append(f"[AssuranceLedger] Ledger verification failed: {type(exc).__name__}")
+            continue
 
-    return {
-        "ledger_present": True,
-        "ledger_files_checked": len(candidates),
-        "ledger_verified_runs": total_runs,
-        "split_audit_verified_runs": split_verified,
-        "ledger_integrity_clean": integrity_clean,
-    }
+        total_runs += len(rows)
+        for row in rows:
+            sa = row.get("split_audit")
+            if isinstance(sa, dict) and not verify_split_audit_block(sa, require_verified=True):
+                split_verified += 1
+
+        try:
+            if cfg.ledger.require_split_audit_for_promoted:
+                sp_issues = audit_ledger_split_provenance(
+                    lp,
+                    legacy_run_ids=cfg.ledger.split_audit_legacy_run_ids,
+                    required_phases=cfg.ledger.split_audit_required_phases,
+                    exempt_phases=cfg.ledger.split_audit_exempt_phases,
+                    required_run_kinds=cfg.ledger.split_audit_required_run_kinds,
+                    exempt_run_kinds=cfg.ledger.split_audit_exempt_run_kinds,
+                )
+                if sp_issues:
+                    integrity_clean = False
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            integrity_clean = False
+            ledger_errors.append(f"[AssuranceLedger] Split-audit provenance verification failed: {type(exc).__name__}")
+
+    return (
+        {
+            "ledger_present": True,
+            "ledger_files_checked": len(candidates),
+            "ledger_verified_runs": total_runs,
+            "split_audit_verified_runs": split_verified,
+            "ledger_integrity_clean": integrity_clean,
+        },
+        ledger_errors,
+    )
 
 
 def _collect_sensitive_leak_corpus(
@@ -240,6 +357,7 @@ def _collect_sensitive_leak_corpus(
     """Build `(category, needle)` pairs that must NEVER appear in the rendered assurance brief."""
     corpus: List[Tuple[str, str]] = []
     seen: Set[Tuple[str, str]] = set()
+    template_tokens = _get_static_template_tokens()
 
     def _add(category: str, value: str) -> None:
         clean = str(value or "").strip()
@@ -254,7 +372,7 @@ def _collect_sensitive_leak_corpus(
     for term in forbid_terms:
         _add("forbid_term", term)
 
-    # 2. Repo absolute path, module_globs, watch_paths, and spec file paths (always forbidden)
+    # 2. Repo absolute path, module_globs, watch_paths, node/schema/eval identifiers (always screened across all tiers)
     _add("repo_root_path", str(root.resolve()))
     nodes = validated.get("nodes") or {}
     caps = validated.get("capabilities") or {}
@@ -264,27 +382,42 @@ def _collect_sensitive_leak_corpus(
     schemas = validated.get("schemas") or {}
     contracts = validated.get("contracts") or ()
 
-    template_tokens = _get_static_template_tokens()
     for nid, node in sorted(nodes.items()):
         for g in node.get("module_globs") or ():
             _add("module_glob", str(g))
-        if redaction_level == "public" and len(nid) >= 6 and nid.lower() not in template_tokens:
+        if len(nid) >= 6 and nid.lower() not in template_tokens:
             _add("node_id", nid)
-        if redaction_level in ("public", "partner"):
-            purpose = str(node.get("purpose") or "").strip()
-            if len(purpose) >= 24:
-                _add("node_purpose", purpose)
+        node_name = str(node.get("name") or "").strip()
+        if len(node_name) >= 10 and node_name.lower() not in template_tokens:
+            _add("node_name", node_name)
+        purpose = str(node.get("purpose") or "").strip()
+        if len(purpose) >= 24:
+            _add("node_purpose", purpose)
 
     for sp, sch in sorted(schemas.items()):
         _add("schema_path", sp)
-        if redaction_level == "public":
-            for prop in sch.get("properties") or ():
-                prop_s = str(prop).strip()
-                if len(prop_s) >= 8 and prop_s.lower() not in template_tokens:
-                    _add("schema_property", prop_s)
+        sch_title = str(sch.get("title") or "").strip()
+        if len(sch_title) >= 8 and sch_title.lower() not in template_tokens:
+            _add("schema_title", sch_title)
+        for prop in sch.get("properties") or ():
+            prop_s = str(prop).strip()
+            if len(prop_s) >= 8 and prop_s.lower() not in template_tokens:
+                _add("schema_property", prop_s)
 
     for ctr in contracts:
-        _add("contract_path", str(ctr))
+        ctr_rel = str(ctr).strip()
+        if not ctr_rel:
+            continue
+        _add("contract_path", ctr_rel)
+        fp = resolve_inside_root(ctr_rel, root, field="contract_path", source="AssuranceLeakGuard")
+        try:
+            ctr_text = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SpecGuardError(f"[AssuranceLeakGuard] Cannot read contract for leak screening: {ctr_rel}") from exc
+        for ln in ctr_text.splitlines():
+            cleaned = ln.strip().lstrip("-*# ").strip()
+            if len(cleaned) >= 32 and not cleaned.startswith("|"):
+                _add("contract_body_prose", cleaned)
 
     for ev in evals.values():
         _add("eval_path", str(ev.get("path") or ""))
@@ -293,42 +426,46 @@ def _collect_sensitive_leak_corpus(
         for anti in ev.get("anti_specs") or ():
             if len(str(anti).strip()) >= 16:
                 _add("eval_anti_spec", str(anti))
-        if redaction_level == "public":
-            suite = str(ev.get("eval_suite") or "").strip()
-            if len(suite) >= 6 and suite.lower() not in template_tokens:
-                _add("eval_suite", suite)
-            for sl in ev.get("hard_case_slices") or ():
-                sl_s = str(sl).strip()
-                if len(sl_s) >= 6 and sl_s.lower() not in template_tokens:
-                    _add("hard_case_slice", sl_s)
+        suite = str(ev.get("eval_suite") or "").strip()
+        if len(suite) >= 6 and suite.lower() not in template_tokens:
+            _add("eval_suite", suite)
+        for sl in ev.get("hard_case_slices") or ():
+            sl_s = str(sl).strip()
+            if len(sl_s) >= 6 and sl_s.lower() not in template_tokens:
+                _add("hard_case_slice", sl_s)
 
-    # 3. Document paths, anti_specs, titles (at public/partner), and substantive prose lines
-    all_docs: List[Tuple[str, Mapping[str, Any]]] = [
-        *[("cap", c) for c in caps.values()],
-        *[("dec", d) for d in decs.values()],
-        *[("haz", h) for h in hazards.values()],
-        *[("eval", e) for e in evals.values()],
+    # 3. Document IDs (at public/partner), paths, titles, anti_specs, project_goals, reopen_triggers, and body prose
+    all_docs: List[Tuple[str, str, Mapping[str, Any]]] = [
+        *[("cap", cid, c) for cid, c in sorted(caps.items())],
+        *[("dec", did, d) for did, d in sorted(decs.items())],
+        *[("haz", hid, h) for hid, h in sorted(hazards.items())],
+        *[("eval", eid, e) for eid, e in sorted(evals.items())],
     ]
-    for kind, doc in all_docs:
+    for kind, doc_id, doc in all_docs:
+        if redaction_level in ("public", "partner"):
+            _add(f"{kind}_id", doc_id)
         rel = str(doc.get("path") or "").strip()
         if rel:
             _add(f"{kind}_path", rel)
-        if redaction_level in ("public", "partner"):
-            title = str(doc.get("title") or "").strip()
-            if len(title) >= 12:
-                _add(f"{kind}_title", title)
+        title = str(doc.get("title") or "").strip()
+        if len(title) >= 12:
+            _add(f"{kind}_title", title)
         for anti in doc.get("anti_specs") or ():
             if len(str(anti).strip()) >= 16:
                 _add(f"{kind}_anti_spec", str(anti))
-        # Read substantive body lines (len >= 32) to verify zero body prose leaks
+        for rt in doc.get("reopen_triggers") or ():
+            if len(str(rt).strip()) >= 20:
+                _add(f"{kind}_reopen_trigger", str(rt))
+        for goal in doc.get("project_goals") or ():
+            if len(str(goal).strip()) >= 12:
+                _add(f"{kind}_project_goal", str(goal))
         if rel:
+            fp = resolve_inside_root(rel, root, field="doc_path", source="AssuranceLeakGuard")
             try:
-                fp = resolve_inside_root(rel, root, field="doc_path", source="AssuranceLeakGuard")
                 parsed = parse_yaml_subset_frontmatter(fp.read_text(encoding="utf-8"), source=rel)
-                body_lines = parsed.body.splitlines()
-            except (OSError, UnicodeDecodeError, SpecGuardError):
-                body_lines = []
-            for ln in body_lines:
+            except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
+                raise SpecGuardError(f"[AssuranceLeakGuard] Cannot read spec document for leak screening: {rel}") from exc
+            for ln in parsed.body.splitlines():
                 cleaned = ln.strip().lstrip("-*# ").strip()
                 if len(cleaned) >= 32 and not cleaned.startswith("|"):
                     _add(f"{kind}_body_prose", cleaned)
@@ -344,6 +481,7 @@ def audit_assurance_brief_for_leaks(
     """Fail closed with `[AssuranceLeakGuard]` if any sensitive corpus item appears in rendered text."""
     violations: List[str] = []
     seen: Set[Tuple[str, str]] = set()
+    forbid_idx = 0
     for text in rendered_texts:
         lower_text = text.lower()
         for category, needle in sensitive_corpus:
@@ -357,11 +495,15 @@ def audit_assurance_brief_for_leaks(
                 matched = low_needle in lower_text
             if matched and (category, low_needle) not in seen:
                 seen.add((category, low_needle))
-                # Never echo full confidential prose back in errors; emit bounded safe diagnostic
-                preview = needle if len(needle) <= 40 else (needle[:37] + "...")
-                violations.append(
-                    f"[AssuranceLeakGuard] Blocked IP leak ({category}): prohibited token {preview!r} detected in rendered brief"
-                )
+                if category == "forbid_term":
+                    forbid_idx += 1
+                    violations.append(
+                        f"[AssuranceLeakGuard] Blocked IP leak (forbid_term): prohibited caller term #{forbid_idx} detected in rendered brief (redacted from log)"
+                    )
+                else:
+                    violations.append(
+                        f"[AssuranceLeakGuard] Blocked IP leak ({category}): prohibited internal spec content detected in rendered brief"
+                    )
     return violations
 
 
@@ -373,13 +515,20 @@ def build_requirements_assurance_brief(
     audit_spec_graph_imports_fn: Callable[..., List[str]],
     audit_spec_module_coverage_fn: Callable[..., List[str]],
     spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
     redaction_level: str = "public",
     allow_dirty: bool = False,
     forbid_terms: Sequence[str] = (),
     config: Optional[ProjectConfig] = None,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     """Build a strict allowlist-projected, IP-safe Requirements Assurance Brief bound to `spec_tree_sha256`."""
     root = Path(repo_root).resolve()
+    if not root.is_dir():
+        return {"ok": False, "errors": [f"[AssuranceBrief] Repository root does not exist: {repo_root!r}"]}
     cfg = config if config is not None else load_config(root)
     eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
 
@@ -392,15 +541,19 @@ def build_requirements_assurance_brief(
             ],
         }
 
-    # Check git cleanliness (fail-closed unless --allow-dirty)
+    # Check git cleanliness & HEAD SHA fail-closed (never silently mark certified=True on git errors)
     is_git_repo = (root / ".git").exists()
     dirty = False
+    git_clean_verified = False
     commit_sha: Optional[str] = None
     if is_git_repo:
         try:
-            dirty_entries = _check_working_tree_dirty(root)
-        except SpecGuardError:
-            dirty_entries = []
+            dirty_entries = check_working_tree_dirty(root)
+            git_clean_verified = True
+        except SpecGuardError as exc:
+            if not allow_dirty:
+                return {"ok": False, "errors": [f"[AssuranceDirtyTree] {exc}"]}
+            dirty_entries = ["git_status_unverifiable"]
         dirty = bool(dirty_entries)
         if dirty and not allow_dirty:
             return {
@@ -411,30 +564,54 @@ def build_requirements_assurance_brief(
                 ],
             }
         try:
-            commit_sha = _resolve_commit_sha(root, "HEAD")
-        except SpecGuardError:
+            commit_sha = resolve_commit_sha(root, "HEAD")
+        except SpecGuardError as exc:
+            if not allow_dirty:
+                return {"ok": False, "errors": [f"[AssuranceGitError] {exc}"]}
             commit_sha = None
 
-    validated = validate_spec_fn(root, spec_dir=eff_spec_dir, config=cfg)
+    ledger_candidates, ledger_path_errors = _discover_confined_ledger_files(
+        root,
+        cfg,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+    )
+    if ledger_path_errors:
+        return {"ok": False, "errors": ledger_path_errors}
+
+    eff_verify_ledger = bool(verify_ledger or ledger_candidates)
+    validate_kwargs: Dict[str, Any] = {
+        "spec_dir": eff_spec_dir,
+        "hazards_dir": hazards_dir,
+        "ledger_path": ledger_path,
+        "ledger_paths": ledger_paths,
+        "verify_ledger": eff_verify_ledger,
+        "config": cfg,
+        "use_cache": use_cache,
+    }
+    validated = validate_spec_fn(root, **validate_kwargs)
     if not validated.get("ok"):
         return {"ok": False, "errors": list(validated.get("errors") or ())}
 
-    spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="AssuranceBrief")
-    spec_rel = spec_path.relative_to(root).as_posix()
-    spec_tree_sha = str(compute_spec_tree_sha256(root, spec_dir=eff_spec_dir, config=cfg)["spec_tree_sha256"])
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="AssuranceBrief")
+        spec_rel = spec_path.relative_to(root).as_posix()
+        spec_tree_sha = str(compute_spec_tree_sha256(root, spec_dir=eff_spec_dir, config=cfg)["spec_tree_sha256"])
+    except SpecGuardError as exc:
+        return {"ok": False, "errors": [str(exc)]}
 
-    # Read optional spec_version from system_graph.json
+    # Read optional spec_version from system_graph.json (fail-closed on malformed JSON)
     spec_version: Optional[str] = None
     graph_file = spec_path / "architecture" / "system_graph.json"
     if graph_file.is_file():
         try:
             raw_graph = json.loads(graph_file.read_text(encoding="utf-8"))
-            if isinstance(raw_graph, dict) and isinstance(raw_graph.get("spec_version"), str) and raw_graph["spec_version"].strip():
-                spec_version = raw_graph["spec_version"].strip()
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            spec_version = None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:  # rule0-ok: fail-closed structured error dict
+            return {"ok": False, "errors": [f"[AssuranceBrief] Failed reading system_graph.json: {type(exc).__name__}"]}
+        if isinstance(raw_graph, dict) and isinstance(raw_graph.get("spec_version"), str) and raw_graph["spec_version"].strip():
+            spec_version = raw_graph["spec_version"].strip()
 
-    index_res = check_index_fresh_fn(root, spec_dir=eff_spec_dir, config=cfg)
+    index_res = check_index_fresh_fn(root, **validate_kwargs)
     index_fresh = bool(index_res.get("ok")) if isinstance(index_res, Mapping) else (not index_res)
     import_errs = audit_spec_graph_imports_fn(root, spec_dir=eff_spec_dir, config=cfg)
     probe_leak_errs = [e for e in import_errs if "[SpecProbeImportLeak]" in e]
@@ -492,7 +669,7 @@ def build_requirements_assurance_brief(
         1 for d in dec_maturity_by_id.values() if d.get("non_empirical_refs") and not d.get("empirical_refs")
     )
 
-    ledger_counts = _collect_ledger_assurance_counts(root, cfg)
+    ledger_counts, _ledger_errs = _collect_ledger_assurance_counts(root, cfg, ledger_candidates)
 
     crypto_binding: Dict[str, Any] = {"spec_tree_sha256": spec_tree_sha}
     if spec_version is not None:
@@ -500,10 +677,11 @@ def build_requirements_assurance_brief(
     if redaction_level in ("partner", "auditor") and commit_sha is not None:
         crypto_binding["git_commit_sha"] = commit_sha
 
+    certified = bool(is_git_repo and git_clean_verified and not dirty and commit_sha is not None)
     brief: Dict[str, Any] = {
         "schema_version": ASSURANCE_SCHEMA_VERSION,
         "redaction_level": redaction_level,
-        "certified": bool(is_git_repo and not dirty),
+        "certified": certified,
         "dirty": dirty,
         "sdid_version": SDID_VERSION,
         "cryptographic_binding": crypto_binding,
@@ -645,14 +823,17 @@ def build_requirements_assurance_brief(
         }
 
     # Post-render fail-closed leak verification over BOTH JSON and Markdown representations
-    rendered_json = json.dumps(brief, indent=2, sort_keys=True, ensure_ascii=False)
+    rendered_json = json.dumps(brief, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
     rendered_md = render_assurance_brief_markdown(brief)
-    corpus = _collect_sensitive_leak_corpus(
-        root,
-        validated,
-        redaction_level=redaction_level,
-        forbid_terms=forbid_terms,
-    )
+    try:
+        corpus = _collect_sensitive_leak_corpus(
+            root,
+            validated,
+            redaction_level=redaction_level,
+            forbid_terms=forbid_terms,
+        )
+    except SpecGuardError as exc:
+        return {"ok": False, "errors": [str(exc)]}
     leak_errors = audit_assurance_brief_for_leaks([rendered_json, rendered_md], sensitive_corpus=corpus)
     if leak_errors:
         return {"ok": False, "errors": leak_errors}
@@ -709,6 +890,7 @@ def render_assurance_brief_markdown(brief: Mapping[str, Any]) -> str:
             f"| Probe Apparatus Isolation | `{'PASS' if gate.get('probe_isolation_clean') else 'FAIL'}` |",
             f"| Module Ownership Coverage | `{'PASS' if gate.get('module_coverage_clean') else 'FAIL'}` |",
             f"| Zero Release-Blocking Decisions | `{'PASS' if gate.get('zero_blocking_release_decisions') else 'FAIL'}` |",
+            f"| Numeric Bounds & SI Unit Audit | `{'PASS' if gate.get('numeric_audit_clean', True) else 'FAIL'}` |",
             "",
             "## 1. Architecture & Boundary Rigor",
             "",

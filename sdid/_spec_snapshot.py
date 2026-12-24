@@ -128,6 +128,14 @@ def _check_working_tree_dirty(root: Path) -> List[str]:
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
+def check_working_tree_dirty(root: Path) -> List[str]:
+    return _check_working_tree_dirty(root)
+
+
+def resolve_commit_sha(root: Path, ref: str) -> str:
+    return _resolve_commit_sha(root, ref)
+
+
 def _tags_at_commit(root: Path, commit_sha: str) -> List[str]:
     try:
         proc = _run_git(root, ["tag", "--points-at", commit_sha])
@@ -1388,7 +1396,7 @@ def add_snapshot_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-dirty",
         action="store_true",
-        help="Allow --export-snapshot from a dirty working tree (marks certified=false, dirty=true)",
+        help="Allow --export-snapshot or --export-assurance-brief from a dirty working tree (marks certified=false, dirty=true)",
     )
     parser.add_argument(
         "--snapshot-archive",
