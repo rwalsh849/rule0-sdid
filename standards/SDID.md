@@ -281,3 +281,16 @@ Repositories that combine straightforward engineering components with empirical 
      sdid spec --repo-root . --check --check-index-fresh --check-graph-imports --base-ref main
      ```
 
+---
+
+## 12. Opt-In Cross-Layer Numeric `[min, max]` Bounds Ratchet & SI Unit Enforcement
+
+For robotics, embedded, hardware-control, medical, industrial, and simulation repositories, enable strict numeric bounds and SI unit verification under `spec` in `.agents/sdid.json` or `plugins.sdid` in `.agents/rule0.json` (all default `false`, zero impact on standard web/CRUD repos):
+
+- **`spec.enforce_numeric_bounds`** *(default `false`, or CLI `--check-numeric-bounds`)*: Fails closed (`[SpecNumericBounds]`) unless every configurable `type: "number"` / `"integer"` property across `spec/schemas/*.schema.json` defines finite lower (`minimum` / `exclusiveMinimum`) and upper (`maximum` / `exclusiveMaximum`) bounds with `lower <= upper` (strict `<` for exclusive bounds; rejects one-sided bounds, booleans, `NaN`, and `Inf`).
+- **`spec.enforce_si_units`** *(default `false`, or CLI `--check-si-units`)*:
+  - Fails closed (`[SpecSIUnit]`) unless every numeric JSON Schema property carries `"x-si-unit"` or `"unit"` from the curated SI/dimensionless allowlist (`m`, `s`, `kg`, `m/s`, `m/s^2`, `rad`, `rad/s`, `K`, `degC`, `Hz`, `V`, `A`, `W`, `J`, `Pa`, `m^2`, `m^3`, `px`, `B`, `count`, `ratio`, `%`, etc.), or a legacy non-SI wire unit (`deg`, `ms`, `Wh`, `mm`, etc.) paired with an explicit `"x-si-equivalent"` SI unit.
+  - Audits `spec/` Markdown threshold declarations (`param_name = <number> <unit>`) in `CAP-*`, `DEC-*`, and `CONTRACT-*` docs (`[SpecLiteralSIUnit]`; mark intentional unitless exceptions inline with `sdid-unit-ok`).
+- **`spec.numeric_audit_ratchet`** *(optional repo-relative JSON baseline path, default `null`)*: Lists grandfathered `bounds_allowlist` and `units_allowlist` keys (`<schema_rel>#<pointer>`) for brownfield adoption so existing gaps can only shrink monotonically while every new or modified property must comply immediately.
+- **Cross-layer `--check-api-drift --base-ref <ref>` integration (`[SpecBoundsDrift]`):** When either toggle is enabled, modifying any schema property's numeric bounds or unit in a diff fails closed unless tests under `test_audit.test_dirs` are updated in lockstep with fail-closed negative boundary assertions (rejecting `< min`, `> max`, `NaN`/`Inf`, or `bool` rather than silently clamping), and strips brownfield ratchet exemptions from modified properties.
+

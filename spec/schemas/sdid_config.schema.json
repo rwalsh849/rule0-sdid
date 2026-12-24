@@ -14,7 +14,10 @@
         "hazards_dir": { "type": ["string", "null"] },
         "evals_dir": { "type": ["string", "null"] },
         "probe_dirs": { "type": "array", "items": { "type": "string" } },
-        "workflow_mode": { "type": "string", "enum": ["iterative", "spec_first"] }
+        "workflow_mode": { "type": "string", "enum": ["iterative", "spec_first"] },
+        "enforce_numeric_bounds": { "type": "boolean" },
+        "enforce_si_units": { "type": "boolean" },
+        "numeric_audit_ratchet": { "type": ["string", "null"] }
       }
     },
     "ledger": {

@@ -29,6 +29,7 @@ from sdid._spec_evals import (
     audit_probe_to_production_distillation,
     audit_research_to_engineering_graduation,
 )
+from sdid._spec_numeric import audit_schema_bounds_api_drift
 from sdid._spec_parity import validate_verification_test_refs
 from sdid._spec_pending import (
     SDID_ACK_FILENAME,
@@ -584,6 +585,17 @@ def audit_spec_api_drift_impl(
         for lineno, kind, sym in sorted(changed_symbols):
             for nid in owning_nodes:
                 drift_items.append((new_p, lineno, kind, sym, nid))
+
+    bounds_drift_viols = audit_schema_bounds_api_drift(
+        root,
+        cfg,
+        spec_rel=spec_rel,
+        diff_entries=diff_entries,
+        git_show_fn=_git_show_text,
+        merge_base=merge_base,
+        has_valid_ack=ack_obj is not None,
+    )
+    violations.extend(bounds_drift_viols)
 
     if not drift_items:
         return violations
