@@ -2,6 +2,22 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.5.1 (2026-12-24)
+
+Hygiene, self-dogfooding, and CI test-audit release covering CLI capability parity, timing budgets, `pytest` helper collection, `compute_watch_paths_sha256` cache exclusions, and `[SilentSwallower]` cleanup.
+
+### Fixed
+- **Pytest Collection of Imported AST Helper (`sdid/_spec_parity.py` — PR #28, closes #25):** Marked `test_node_has_negative_assertion.__test__ = False` so plain `python3 -m pytest` passes cleanly without `-k` exclusions.
+- **Guard `[SilentSwallower]` Cleanup & Dogfood Config (`sdid/_spec_evals.py`, `sdid/_spec_numeric.py`, `sdid/config.py`, `sdid/rule0_plugin.py`, `.agents/rule0.json` — PR #22, closes #20):** Resolved 4 `[SilentSwallower]` hits and wired `.agents/rule0.json` with CI `rule0 guard --check --no-cache`.
+- **Eval Watch-Path Hashing (`sdid/_spec_evals.py` — PR #21, closes #19):** Skipped `__pycache__` / `.pytest_cache` / bytecode files in `compute_watch_paths_sha256` so repeated runs do not churn hashes.
+
+### Added
+- **`cli_entrypoint` Capability Spec (`spec/capabilities/CAP-006.md`, `spec/architecture/system_graph.json`, `tests/test_cli.py` — PR #26, closes #23):** Brought `rule0-sdid` to 100% node-to-capability coverage (`0` `sdid_unspecd_graph_nodes` advisories).
+- **CI Test Timing Budgets & Static Audit (`.agents/rule0.json`, `.github/workflows/ci.yml` — PR #27, closes #24):** Configured `test_audit` budgets (`max_total_seconds: 90.0`, `max_test_seconds: 6.0`, `check_sleep_calls: true`) and enforced `rule0 test-audit --run-unittest --check-static --fail-on-budget --fail-on-static` in CI (`0` `--advise` recommendations).
+
+### Upgrade Notes
+- **Drop-in patch release (`0.5.0` → `0.5.1`):** Zero breaking changes. Upgrade via `pip install -U "rule0-sdid==0.5.1"` (or `pip install -U "rule0[sdid]==1.2.1"` / `git -C .sdid fetch --tags && git -C .sdid checkout v0.5.1`).
+
 ## 0.5.0 (2026-12-24)
 
 Governed cross-component & cross-team contracts (`CAP-005`, `DEC-004`, `rwalsh849/rule0-sdid#13`) and contract-driven external boundary JSON-Schema validation & bounds parity (`rwalsh849/rule0-sdid#7`).
