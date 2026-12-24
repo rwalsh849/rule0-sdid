@@ -783,7 +783,7 @@ def record_friction_event(
     if config is not None and not bool(getattr(getattr(config, "rule0", None), "friction_telemetry", False)):
         return False
     try:
-        from rule0.config import record_friction_event as _r0_record
+        from rule0.config import record_friction_event as _r0_record  # rule0-ok: intentional optional rule0 plugin-seam telemetry forwarding
     except ImportError:
         return False
     return bool(_r0_record(repo_root, *args, config=config, **kwargs))

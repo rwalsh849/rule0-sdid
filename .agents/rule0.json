@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "repo_name": "sdid",
+  "github_repo": "rwalsh849/rule0-sdid",
+  "rule0": {
+    "scan_dirs": ["sdid"],
+    "strict_src_dirs": ["sdid"],
+    "watch_paths": ["sdid", "spec", "standards", "skills", "AGENTS.md", ".agents"],
+    "skip_dirs": [".git", "__pycache__", ".venv", ".pytest_cache"],
+    "agents_md_max_bytes": 24000,
+    "check_broad_except": true,
+    "check_data_swallowers": true,
+    "check_auto_defaults": true,
+    "check_private_imports": true,
+    "check_hardcoded_paths_in_src": true,
+    "check_runtime_airgap": true,
+    "check_subprocess_timeout": true,
+    "max_module_lines": 2200
+  },
+  "spec": {
+    "spec_dir": "spec",
+    "enforce_graph_imports": true,
+    "enforce_declared_depends_on": true,
+    "enforce_module_coverage": true,
+    "enforce_unique_module_ownership": true,
+    "source_extensions": [".py"]
+  },
+  "test_audit": {
+    "test_dirs": ["tests"]
+  }
+}

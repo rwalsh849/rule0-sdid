@@ -39,7 +39,7 @@ from sdid.config import (
 )
 
 try:
-    from rule0.plugins import Rule0Plugin as _Rule0PluginBase
+    from rule0.plugins import Rule0Plugin as _Rule0PluginBase  # rule0-ok: intentional Rule0Plugin adapter seam
 except ImportError:  # Standalone mode without `rule0` installed
 
     class _Rule0PluginBase:  # type: ignore[no-redef]
