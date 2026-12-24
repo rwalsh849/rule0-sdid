@@ -68,20 +68,26 @@
       ],
       "id": "CAP-002",
       "negative_verification_tests": [
-        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed"
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed",
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs"
       ],
       "owner_node": "spec_engine",
       "path": "spec/capabilities/CAP-002.md",
       "schemas": [
         "spec/schemas/sdid_config.schema.json"
       ],
-      "source_issues": [],
+      "source_issues": [
+        "rwalsh849/rule0-sdid#1"
+      ],
       "source_prs": [],
       "status": "implemented",
       "tier": "domain",
       "title": "Twin-Loop SDID Validation, Design Development Primitives & Rule0Plugin Adapter",
       "verification_tests": [
-        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_eval_contract_goal_gap_staleness_and_design_maturity_end_to_end"
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_eval_contract_goal_gap_staleness_and_design_maturity_end_to_end",
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_dir_import_leak_guard_dual_profile",
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_to_production_distillation_goal_gap_gate",
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready"
       ]
     },
     {
@@ -109,19 +115,26 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 1,
+    "issue_count": 2,
     "issues": {
       "rwalsh849/rule0#224": {
         "capabilities": [],
         "decisions": [
           "DEC-002"
         ]
+      },
+      "rwalsh849/rule0-sdid#1": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
       }
     },
     "pr_count": 0,
     "prs": {},
     "source_issues": [
-      "rwalsh849/rule0#224"
+      "rwalsh849/rule0#224",
+      "rwalsh849/rule0-sdid#1"
     ],
     "source_prs": []
   },

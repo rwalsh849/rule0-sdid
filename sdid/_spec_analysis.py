@@ -183,6 +183,124 @@ def _resolve_relative_import_module(file_rel_posix: str, level: int, module: Opt
     return ".".join(pkg_parts)
 
 
+def _matching_probe_dir(rel_posix: str, probe_prefixes: Sequence[str]) -> Optional[str]:
+    norm = rel_posix.replace("\\", "/").lstrip("./")
+    for pfx in probe_prefixes:
+        if norm == pfx or norm.startswith(pfx + "/"):
+            return pfx
+    return None
+
+
+def audit_probe_dir_imports_impl(
+    repo_root: Path,
+    *,
+    config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed with `[SpecProbeImportLeak]` if any Python file under `strict_src_dirs` imports from `spec.probe_dirs`."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    probe_prefixes = [
+        str(p).replace("\\", "/").strip("/")
+        for p in getattr(cfg.spec, "probe_dirs", ())
+        if str(p).strip()
+    ]
+    strict_prefixes = [
+        str(d).replace("\\", "/").strip("/")
+        for d in cfg.rule0.strict_src_dirs
+        if str(d).strip()
+    ]
+    if not probe_prefixes or not strict_prefixes:
+        return []
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    seen: Set[Path] = set()
+    py_files: List[Path] = []
+    for raw_dir in cfg.rule0.strict_src_dirs:
+        base = (root / raw_dir).resolve()
+        if base.is_file() and base.suffix == ".py" and base not in seen:
+            seen.add(base)
+            py_files.append(base)
+        elif base.is_dir():
+            for fp in _walk_spec_source_files(base, skip_dirs, (".py",)):
+                if fp not in seen:
+                    seen.add(fp)
+                    py_files.append(fp)
+
+    source_roots: List[str] = []
+    for raw_src_root in (*cfg.rule0.strict_src_dirs, *cfg.rule0.scan_dirs):
+        norm_root = str(raw_src_root or "").replace("\\", "/").strip("/")
+        if (
+            norm_root
+            and norm_root != "."
+            and norm_root not in source_roots
+            and _is_non_package_source_root(root, norm_root)
+        ):
+            source_roots.append(norm_root)
+
+    violations: List[str] = []
+    for fp in sorted(py_files):
+        rel = fp.relative_to(root).as_posix()
+        text = fp.read_text(encoding="utf-8-sig", errors="replace")
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError as exc:
+            violations.append(f"[SpecProbeImportLeak] SyntaxError in {rel}:{exc.lineno}: {exc.msg}")
+            continue
+
+        file_findings: Dict[Tuple[str, int, str], Tuple[int, bool, str]] = {}
+        for node in ast.walk(tree):
+            imported_mods: List[Tuple[int, str, bool, bool]] = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_mods.append((node.lineno, alias.name, False, False))
+            elif isinstance(node, ast.ImportFrom):
+                lvl = int(getattr(node, "level", 0) or 0)
+                is_rel = lvl > 0
+                base_mod = (
+                    _resolve_relative_import_module(rel, lvl, node.module)
+                    if is_rel
+                    else (node.module or "")
+                )
+                if base_mod:
+                    imported_mods.append((node.lineno, base_mod, is_rel, False))
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_mods.append((node.lineno, f"{base_mod}.{alias.name}", is_rel, True))
+
+            for lineno, mod, is_rel, is_alias in imported_mods:
+                line_txt = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                if _RULE0_OK_RE.search(line_txt):
+                    continue
+                hit_probes: Set[str] = set()
+                for cand_rel in _module_to_candidate_relpaths(
+                    mod,
+                    source_roots=source_roots,
+                    repo_root=root,
+                    is_relative=is_rel,
+                ):
+                    matched_pfx = _matching_probe_dir(cand_rel, probe_prefixes)
+                    if matched_pfx is not None:
+                        hit_probes.add(matched_pfx)
+                if not hit_probes:
+                    continue
+                specificity = mod.count(".")
+                for pfx in sorted(hit_probes):
+                    key = (rel, lineno, pfx)
+                    prev = file_findings.get(key)
+                    if prev is None or (specificity, is_alias) > (prev[0], prev[1]):
+                        file_findings[key] = (specificity, is_alias, mod)
+
+        for (f_rel, lineno, pfx), (_spec, _alias, mod) in sorted(
+            file_findings.items(), key=lambda item: (item[0][1], item[0][2])
+        ):
+            violations.append(
+                f"[SpecProbeImportLeak] {f_rel}:{lineno} under strict_src_dirs imports `{mod}` "
+                f"inside spec.probe_dirs ('{pfx}'); production code must not import exploratory probe apparatus"
+            )
+    return violations
+
+
 def audit_spec_graph_imports_impl(
     repo_root: Path,
     *,
@@ -223,8 +341,9 @@ def audit_spec_graph_imports_impl(
         for nid, node in nodes_by_id.items()
         if node.get("module_globs")
     }
+    probe_violations = audit_probe_dir_imports_impl(root, config=cfg)
     if not node_globs:
-        return []
+        return probe_violations
 
     def _matching_nodes(rel_posix: str) -> Set[str]:
         matched: Set[str] = set()
@@ -348,6 +467,7 @@ def audit_spec_graph_imports_impl(
                     f"(node '{dn}'), which is not declared in '{sn}'.depends_on in {spec_rel}/architecture/system_graph.json"
                 )
 
+    violations.extend(probe_violations)
     return violations
 
 

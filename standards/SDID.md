@@ -262,5 +262,22 @@ Repositories that combine straightforward engineering components with empirical 
 4. **4-Mode Decision Resolution & Goal-Gap Tracking on `DEC-*`:** Optional `resolution_mode` (`human_choice` | `needs_data` | `metric_then_human` | `auto_by_metric`), `eval_ref`, structured `project_goals` (`<metric> >=|<=|>|< <num>`), `objective`, `tie_breaker`, `min_margin`, `best_so_far`, and `regime_graduation`. Fails closed if `auto_by_metric` tries to accept a `below_goal` candidate without per-regime graduation or attempts to close release-blocking decisions on `synthetic`/`uncalibrated_sim` grounding.
 5. **Mechanical Cascade Staleness & Epistemic Maturity:**
    - `sdid spec --stale-decisions [--node <id>] [--json]` classifies decisions into `below_goal`, `stale` (`watch_paths` hash drift or superseded `EVAL-*`/`DEC-*`), `blocked_upstream`, `ready_to_eval`, `provisional`, and `resolved`.
-   - `sdid spec --design-maturity [--node <id>] [--fail-on-unverified-assumptions] [--json]` summarizes assumption-only decisions, grounding tiers, hard-case slices, and node tracks.
+   - `sdid spec --design-maturity [--node <id>] [--fail-on-unverified-assumptions] [--json]` summarizes assumption-only (`assumption:`) and non-empirical-only (`assumption:`, `estimate:`, `datasheet:` without `run:`/`test:`) decisions, grounding tiers, hard-case slices, and node tracks — reporting `assumption_only_count` and `non_empirical_only_count` per node and failing closed under `--fail-on-unverified-assumptions` when any `accepted` decision relies solely on non-empirical refs or weak evaluator grounding.
+6. **Research → Engineering Graduation & Probe Isolation Gates:**
+   - **Probe Apparatus Isolation (`[SpecProbeImportLeak]`):** Enforced mechanically by `sdid spec --check-graph-imports` (and `SdidPlugin.on_check` whenever `spec.probe_dirs` is configured). Any Python AST import from `rule0.strict_src_dirs` into `spec.probe_dirs` fails closed unless annotated with `# rule0-ok:`.
+   - **Node Track Graduation Gate (`[SpecResearchGraduation]`):** Enforced across `--base-ref <ref>` in both `sdid spec --check --base-ref <ref>` and `sdid spec --check-accepted-amendments --base-ref <ref>`. Whenever a `system_graph.json` node transitions from `development_track: "research"` to `"engineering"` (explicit or implicit default), `sdid spec` fails closed unless:
+     1. Every owned active `DEC-*` is `status: accepted`, has zero `preprod`/`release` blocking open questions, has cascade state `resolved` (no `below_goal`, `stale`, `blocked_upstream`, `ready_to_eval`, or `provisional` items), has empirical verification (`run:`/`test:` whenever non-empirical `assumption:`/`estimate:`/`datasheet:` refs exist), and does not depend on weak `EVAL-*` grounding (`synthetic` or `uncalibrated_sim`).
+     2. Every owned `CAP-*` and active `DEC-*` declares non-empty existing `verification_tests` (plus non-empty `negative_verification_tests` with negative assertions wherever `## Fail-Closed Invariants` or `anti_specs` exist).
+   - **Probe-to-Production Distillation Gate (`[SpecDistillationGoalGap]`):** Enforced across `--base-ref <ref>` in `sdid spec --check --base-ref <ref>`, `sdid spec --check-accepted-amendments --base-ref <ref>`, and `sdid spec --check-spec-first --base-ref <ref>`. When a new module lands in `strict_src_dirs` (renamed/copied from `probe_dirs`, co-occurring with `probe_dirs` edits, or added to an `engineering` node with Design Development `DEC-*`), `sdid spec` fails closed if any linked Design Development `DEC-*` remains `below_goal` (without an accepted graduated regime), `stale`, `blocked_upstream`, `unverified`, or backed by weak evaluator grounding (`synthetic` / `uncalibrated_sim`).
+   - **Recommended Graduation Workflow:**
+     ```bash
+     # 1. Confirm probe isolation and epistemic maturity before flipping track:
+     sdid spec --repo-root . --check-graph-imports
+     sdid spec --repo-root . --stale-decisions --node <research_node>
+     sdid spec --repo-root . --design-maturity --node <research_node> --fail-on-unverified-assumptions
+
+     # 2. Distill into strict_src_dirs, flip development_track -> "engineering", recompile index, and run transition gate:
+     sdid spec --repo-root . --compile-index
+     sdid spec --repo-root . --check --check-index-fresh --check-graph-imports --base-ref main
+     ```
 

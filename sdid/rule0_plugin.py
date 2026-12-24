@@ -47,6 +47,7 @@ except ImportError:  # Standalone mode without `rule0` installed
 
 from sdid.spec import (
     audit_accepted_spec_amendments,
+    audit_probe_dir_imports,
     audit_spec_first_diff,
     audit_spec_graph_imports,
     audit_spec_module_coverage,
@@ -1096,6 +1097,8 @@ class SdidPlugin(_Rule0PluginBase):
         violations: List[str] = []
         if config.spec.enforce_graph_imports:
             violations.extend(audit_spec_graph_imports(root, config=config))
+        elif getattr(config.spec, "probe_dirs", ()):
+            violations.extend(audit_probe_dir_imports(root, config=config))
         if config.spec.enforce_module_coverage:
             violations.extend(audit_spec_module_coverage(root, config=config))
         if config.spec.enforce_polyglot_roots:

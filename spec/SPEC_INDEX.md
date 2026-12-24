@@ -61,3 +61,4 @@
 | Source Type | Ref | Capabilities | Decisions |
 | :--- | :--- | :--- | :--- |
 | `issue` | `rwalsh849/rule0#224` | - | DEC-002 |
+| `issue` | `rwalsh849/rule0-sdid#1` | CAP-002 | - |

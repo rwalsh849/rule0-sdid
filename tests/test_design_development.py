@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -16,12 +17,44 @@ from sdid._spec_evals import (
     parse_goal_constraint,
 )
 from sdid.config import load_config
+from sdid.rule0_plugin import SdidPlugin
 from sdid.spec import (
+    audit_accepted_spec_amendments,
+    audit_probe_dir_imports,
+    audit_spec_first_diff,
+    audit_spec_graph_imports,
     audit_spec_module_coverage,
     compile_index,
     main as spec_main,
     validate_spec,
 )
+
+
+def _git_init_and_commit(root: Path, msg: str = "chore: init") -> None:
+    subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-m", msg], check=True, capture_output=True)
+
+
+def _git_commit_all(root: Path, msg: str) -> None:
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-m", msg], check=True, capture_output=True)
+
+
+def _write_real_verification_tests(root: Path) -> None:
+    (root / "tests").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "test_ranker.py").write_text(
+        "import unittest\n\n"
+        "class TestRanker(unittest.TestCase):\n"
+        "    def test_ranker_scores_valid_input(self) -> None:\n"
+        "        self.assertEqual(1 + 1, 2)\n\n"
+        "    def test_ranker_rejects_invalid_input(self) -> None:\n"
+        "        with self.assertRaises(ValueError):\n"
+        "            raise ValueError('bad input')\n",
+        encoding="utf-8",
+    )
 
 
 def _write_mixed_mode_repo(root: Path, *, include_design_dev: bool = True) -> None:
@@ -336,6 +369,360 @@ class TestTwinLoopDesignDevelopment(unittest.TestCase):
             res_overlap = validate_spec(root, config=cfg)
             self.assertFalse(res_overlap["ok"])
             self.assertTrue(any("valid_for and invalid_for must be disjoint" in e for e in res_overlap["errors"]))
+
+    def test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=True)
+            cfg = load_config(root)
+
+            # 1. estimate:-only accepted decision (plus doc: ref so validate_spec passes DEC-019) fails --fail-on-unverified-assumptions
+            dec1_path = root / "spec" / "decisions" / "DEC-001.md"
+            orig_dec1 = dec1_path.read_text(encoding="utf-8")
+            dec1_path.write_text(
+                orig_dec1.replace(
+                    "evidence_refs: [doc:docs/API.md]",
+                    "evidence_refs: [doc:docs/API.md, estimate:latency_budget_v1]",
+                ),
+                encoding="utf-8",
+            )
+            res_est = validate_spec(root, config=cfg)
+            self.assertTrue(res_est["ok"], res_est["errors"])
+            dm_est = analyze_design_maturity(root, res_est, cfg, fail_on_unverified_assumptions=True)
+            self.assertFalse(dm_est["ok"])
+            self.assertTrue(
+                any(u["id"] == "DEC-001" and u["kind"] == "non_empirical_only" for u in dm_est["unverified_accepted"]),
+                dm_est["unverified_accepted"],
+            )
+            api_node = next(n for n in dm_est["nodes"] if n["id"] == "api_service")
+            self.assertEqual(api_node["assumption_only_count"], 0)
+            self.assertEqual(api_node["non_empirical_only_count"], 1)
+
+            # 2. datasheet:-only accepted decision (zero run:/test:) also fails closed
+            dec1_path.write_text(
+                orig_dec1.replace(
+                    "evidence_refs: [doc:docs/API.md]",
+                    "evidence_refs: [doc:docs/API.md, datasheet:sensor_spec_rev2]",
+                ),
+                encoding="utf-8",
+            )
+            res_ds = validate_spec(root, config=cfg)
+            self.assertTrue(res_ds["ok"], res_ds["errors"])
+            dm_ds = analyze_design_maturity(root, res_ds, cfg, fail_on_unverified_assumptions=True)
+            self.assertFalse(dm_ds["ok"])
+            self.assertTrue(
+                any(u["id"] == "DEC-001" and u["kind"] == "non_empirical_only" for u in dm_ds["unverified_accepted"]),
+                dm_ds["unverified_accepted"],
+            )
+            dec1_rep = next(d for d in dm_ds["decisions"] if d["id"] == "DEC-001")
+            self.assertEqual(dec1_rep["datasheet_refs"], ["datasheet:sensor_spec_rev2"])
+            self.assertEqual(dec1_rep["non_empirical_refs"], ["datasheet:sensor_spec_rev2"])
+
+            # 3. Adding an empirical run:/test: ref clears the unverified flag cleanly
+            dec1_path.write_text(
+                orig_dec1.replace(
+                    "evidence_refs: [doc:docs/API.md]",
+                    "evidence_refs: [doc:docs/API.md, datasheet:sensor_spec_rev2, run:run_001]",
+                ),
+                encoding="utf-8",
+            )
+            res_ok = validate_spec(root, config=cfg)
+            self.assertTrue(res_ok["ok"], res_ok["errors"])
+            dm_ok = analyze_design_maturity(root, res_ok, cfg, fail_on_unverified_assumptions=True)
+            self.assertTrue(dm_ok["ok"], dm_ok["unverified_accepted"])
+
+    def test_probe_dir_import_leak_guard_dual_profile(self) -> None:
+        for monorepo in (False, True):
+            with self.subTest(monorepo=monorepo), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if not monorepo:
+                    _write_mixed_mode_repo(root, include_design_dev=True)
+                    src_file = root / "src" / "ml" / "ranker.py"
+                    probe_file = root / "probes" / "sweep_thresholds.py"
+                    probe_file.write_text("THRESHOLD = 0.5\n", encoding="utf-8")
+                    (root / "probes" / "helper.py").write_text("from probes import sweep_thresholds\n", encoding="utf-8")
+                    # Clean initially
+                    cfg = load_config(root)
+                    self.assertEqual(audit_probe_dir_imports(root, config=cfg), [])
+                    self.assertEqual(audit_spec_graph_imports(root, config=cfg), [])
+
+                    # Production module importing from probe_dirs fails closed
+                    src_file.write_text(
+                        "from probes.sweep_thresholds import THRESHOLD\n\ndef score(x: float) -> float:\n    return x * THRESHOLD\n",
+                        encoding="utf-8",
+                    )
+                    viols = audit_spec_graph_imports(root, config=cfg)
+                    self.assertTrue(any("[SpecProbeImportLeak]" in v and "probes" in v for v in viols), viols)
+
+                    # SdidPlugin.on_check also catches it even when enforce_graph_imports=False
+                    plugin_viols = SdidPlugin().on_check(root, cfg)
+                    self.assertTrue(any("[SpecProbeImportLeak]" in v for v in plugin_viols), plugin_viols)
+
+                    # Inline # rule0-ok: escape hatch allows explicit audited exception
+                    src_file.write_text(
+                        "from probes.sweep_thresholds import THRESHOLD  # rule0-ok: audited offline export\n\n"
+                        "def score(x: float) -> float:\n    return x * THRESHOLD\n",
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(audit_probe_dir_imports(root, config=cfg), [])
+                else:
+                    # Monorepo profile: backend/src -> backend/probes
+                    (root / ".agents").mkdir(parents=True, exist_ok=True)
+                    (root / ".agents" / "sdid.json").write_text(
+                        json.dumps(
+                            {
+                                "schema_version": "1.0",
+                                "repo_name": "mono-probe",
+                                "rule0": {
+                                    "scan_dirs": ["backend"],
+                                    "strict_src_dirs": ["backend/src"],
+                                },
+                                "spec": {
+                                    "spec_dir": "spec",
+                                    "probe_dirs": ["backend/probes"],
+                                },
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    (root / "backend" / "src").mkdir(parents=True, exist_ok=True)
+                    (root / "backend" / "probes").mkdir(parents=True, exist_ok=True)
+                    (root / "backend" / "probes" / "exp.py").write_text("VAL = 1\n", encoding="utf-8")
+                    (root / "backend" / "src" / "app.py").write_text("from probes import exp\n", encoding="utf-8")
+                    (root / "spec" / "architecture").mkdir(parents=True, exist_ok=True)
+                    (root / "spec" / "architecture" / "system_graph.json").write_text(
+                        json.dumps(
+                            {
+                                "schema_version": "1.0",
+                                "nodes": [
+                                    {
+                                        "id": "backend_app",
+                                        "name": "Backend App",
+                                        "tier": "service",
+                                        "purpose": "Service",
+                                        "depends_on": [],
+                                        "forbidden_deps": [],
+                                        "capabilities": [],
+                                        "module_globs": ["backend/src/*.py"],
+                                    }
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cfg = load_config(root)
+                    viols = audit_spec_graph_imports(root, config=cfg)
+                    self.assertTrue(
+                        any("[SpecProbeImportLeak]" in v and "backend/probes" in v for v in viols),
+                        viols,
+                    )
+
+    def test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=True)
+            _write_real_verification_tests(root)
+            self.assertTrue(compile_index(root)["ok"])
+            _git_init_and_commit(root, "chore: baseline mixed-mode research repo")
+
+            subprocess.run(["git", "-C", str(root), "checkout", "-b", "feat/graduate-ranker"], check=True, capture_output=True)
+
+            # 1. Flip ml_ranker research -> engineering while DEC-002/DEC-003 are provisional/below_goal/untested -> FAIL CLOSED
+            graph_path = root / "spec" / "architecture" / "system_graph.json"
+            graph_doc = json.loads(graph_path.read_text(encoding="utf-8"))
+            for node in graph_doc["nodes"]:
+                if node["id"] == "ml_ranker":
+                    node["development_track"] = "engineering"
+            graph_path.write_text(json.dumps(graph_doc, indent=2), encoding="utf-8")
+            self.assertTrue(compile_index(root)["ok"])
+            _git_commit_all(root, "feat: premature graduation of ml_ranker")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_fail = spec_main(["--repo-root", str(root), "--check", "--base-ref", "main", "--json"])
+            self.assertEqual(rc_fail, 1, buf.getvalue())
+            errs = json.loads(buf.getvalue())["check"]["errors"]
+            self.assertTrue(any("[SpecResearchGraduation]" in e and "DEC-002" in e and "status='provisional'" in e for e in errs), errs)
+            self.assertTrue(any("[SpecResearchGraduation]" in e and "below_goal" in e for e in errs), errs)
+            self.assertTrue(any("[SpecResearchGraduation]" in e and "CAP-002" in e and "verification_tests" in e for e in errs), errs)
+            self.assertTrue(any("[SpecResearchGraduation]" in e and "CAP-002" in e and "negative_verification_tests" in e for e in errs), errs)
+
+            # 2. Satisfy goals, accept DEC-002/DEC-003 with empirical run: refs + positive/negative verification tests,
+            #    but set EVAL-001 grounding to weak 'uncalibrated_sim' (on metric_then_human DEC-003) -> STILL FAILS CLOSED
+            watch_sha = compute_watch_paths_sha256(root, ["sim_env/world.json"])
+            (root / "experiments" / "ledger.jsonl").write_text(
+                json.dumps(
+                    {
+                        "run_id": "run_002",
+                        "eval_suite": "ranker_v1",
+                        "status": "completed",
+                        "metrics": {"recall_at_10": 0.91, "latency_ms": 22.0},
+                        "env_provenance": {"env_world_sha256": watch_sha},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "capabilities" / "CAP-002.md").write_text(
+                "---\nid: CAP-002\ntitle: ML Ranking\nstatus: implemented\nowner_node: ml_ranker\ntier: domain\n"
+                "schemas: [spec/schemas/score.schema.json]\ndecisions: [DEC-002, DEC-003]\ncontracts: []\n"
+                "source_issues: []\nsource_prs: []\n"
+                "verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_scores_valid_input]\n"
+                "negative_verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_rejects_invalid_input]\n"
+                "---\n\n"
+                "## Purpose & Behavior\nRanks candidates.\n\n"
+                "## Fail-Closed Invariants\nFalls back on uncalibrated slices.\n\n"
+                "## Abstract Operator Affordances\nBatch rank.\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "decisions" / "DEC-002.md").write_text(
+                "---\nid: DEC-002\ntitle: Reranker Model Selection\nstatus: accepted\n"
+                "resolution_mode: metric_then_human\neval_ref: EVAL-001\n"
+                "project_goals: ['recall_at_10 >= 0.85', 'latency_ms <= 40']\n"
+                "objective: maximize:recall_at_10\ntie_breaker: minimize:latency_ms\nmin_margin: 0.01\n"
+                "best_so_far:\n  run_id: run_002\n  status: meets_goal\n"
+                "evidence_refs: [run:run_002]\n"
+                "reopen_triggers: ['New hard-case slice drops recall below 0.85']\n"
+                "anti_specs: ['Never lower recall floor without human ratification']\n"
+                "capabilities: [CAP-002]\nsource_issues: []\nsource_prs: []\n"
+                "verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_scores_valid_input]\n"
+                "negative_verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_rejects_invalid_input]\n"
+                "---\n\n"
+                "## Context & Evidence\nVerified run_002 meets all goals.\n\n"
+                "## Decision\nPromote run_002.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\n- Never relax floor silently.\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "decisions" / "DEC-003.md").write_text(
+                "---\nid: DEC-003\ntitle: Production Cutoff Threshold\nstatus: accepted\n"
+                "extends: [DEC-002]\nresolution_mode: metric_then_human\neval_ref: EVAL-001\n"
+                "evidence_refs: [run:run_002]\n"
+                "reopen_triggers: ['Reranker backbone changes']\n"
+                "anti_specs: ['Never ship threshold tuned on stale backbone']\n"
+                "capabilities: [CAP-002]\nsource_issues: []\nsource_prs: []\n"
+                "verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_scores_valid_input]\n"
+                "negative_verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_rejects_invalid_input]\n"
+                "---\n\n"
+                "## Context & Evidence\nVerified on run_002.\n\n"
+                "## Decision\nSet threshold 0.62.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\n- Never ship stale threshold.\n",
+                encoding="utf-8",
+            )
+            ev_path = root / "spec" / "evals" / "EVAL-001.md"
+            ev_orig = ev_path.read_text(encoding="utf-8")
+            ev_path.write_text(ev_orig.replace("grounding: offline_real_data", "grounding: uncalibrated_sim"), encoding="utf-8")
+            self.assertTrue(compile_index(root)["ok"])
+            _git_commit_all(root, "chore: weak grounding graduation check")
+
+            weak_res = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertFalse(weak_res["ok"])
+            self.assertTrue(
+                any("[SpecResearchGraduation]" in e and "weak evaluator grounding 'uncalibrated_sim'" in e for e in weak_res["errors"]),
+                weak_res["errors"],
+            )
+
+            # 3. Restore strong offline_real_data grounding -> graduation passes cleanly!
+            ev_path.write_text(ev_orig, encoding="utf-8")
+            self.assertTrue(compile_index(root)["ok"])
+            _git_commit_all(root, "feat: full verified graduation to engineering")
+
+            ok_res = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertTrue(ok_res["ok"], ok_res["errors"])
+            self.assertEqual(len(ok_res["track_graduations"]), 1)
+            self.assertEqual(ok_res["track_graduations"][0]["node_id"], "ml_ranker")
+            self.assertTrue(ok_res["track_graduations"][0]["ok"])
+
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = spec_main(["--repo-root", str(root), "--check", "--base-ref", "main", "--json"])
+            self.assertEqual(rc_ok, 0, buf_ok.getvalue())
+
+    def test_probe_to_production_distillation_goal_gap_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=True)
+            # Enable spec_first mode to verify both --check --base-ref AND --check-spec-first --base-ref
+            cfg_path = root / ".agents" / "sdid.json"
+            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_doc["spec"]["workflow_mode"] = "spec_first"
+            cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+            self.assertTrue(compile_index(root)["ok"])
+            _git_init_and_commit(root, "chore: baseline with below_goal ml_ranker and probe")
+
+            subprocess.run(["git", "-C", str(root), "checkout", "-b", "feat/distill-probe"], check=True, capture_output=True)
+
+            # Distill probes/sweep_thresholds.py into src/ml/distilled_ranker.py while DEC-002 is still below_goal
+            (root / "probes" / "sweep_thresholds.py").unlink()
+            (root / "src" / "ml" / "distilled_ranker.py").write_text(
+                "def distilled_score(x: float) -> float:\n    return x * 0.5\n",
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "feat: distill probe into strict_src_dirs prematurely")
+
+            # Both --check --base-ref main AND --check-spec-first --base-ref main fail closed with [SpecDistillationGoalGap]
+            amend_fail = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertFalse(amend_fail["ok"])
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-002" in e and "below_goal" in e for e in amend_fail["errors"]),
+                amend_fail["errors"],
+            )
+            sf_fail = audit_spec_first_diff(root, base_ref="main")
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-002" in e for e in sf_fail),
+                sf_fail,
+            )
+
+            # Satisfy DEC-002 + DEC-003 goals on verified ledger run -> distillation gate passes!
+            watch_sha = compute_watch_paths_sha256(root, ["sim_env/world.json"])
+            (root / "experiments" / "ledger.jsonl").write_text(
+                json.dumps(
+                    {
+                        "run_id": "run_002",
+                        "eval_suite": "ranker_v1",
+                        "status": "completed",
+                        "metrics": {"recall_at_10": 0.90, "latency_ms": 20.0},
+                        "env_provenance": {"env_world_sha256": watch_sha},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            dec2_p = root / "spec" / "decisions" / "DEC-002.md"
+            dec2_p.write_text(
+                dec2_p.read_text(encoding="utf-8")
+                .replace("status: provisional", "status: accepted", 1)
+                .replace("status: below_goal", "status: meets_goal", 1)
+                .replace("run_id: run_001", "run_id: run_002", 1)
+                .replace("evidence_refs: [assumption:initial_reranker_hypothesis]", "evidence_refs: [run:run_002]"),
+                encoding="utf-8",
+            )
+            dec3_p = root / "spec" / "decisions" / "DEC-003.md"
+            dec3_p.write_text(
+                dec3_p.read_text(encoding="utf-8")
+                .replace("status: provisional", "status: accepted", 1)
+                .replace("evidence_refs: [assumption:depends_on_reranker]", "evidence_refs: [run:run_002]"),
+                encoding="utf-8",
+            )
+            _write_real_verification_tests(root)
+            for dp in (dec2_p, dec3_p):
+                txt = dp.read_text(encoding="utf-8")
+                dp.write_text(
+                    txt.replace(
+                        "source_prs: []\n---",
+                        "source_prs: []\n"
+                        "verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_scores_valid_input]\n"
+                        "negative_verification_tests: [tests/test_ranker.py::TestRanker::test_ranker_rejects_invalid_input]\n---",
+                    ),
+                    encoding="utf-8",
+                )
+            self.assertTrue(compile_index(root)["ok"])
+            _git_commit_all(root, "feat: satisfy DEC-002/DEC-003 goals for distilled ranker")
+
+            amend_ok = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertTrue(amend_ok["ok"], amend_ok["errors"])
+            sf_ok = audit_spec_first_diff(root, base_ref="main")
+            self.assertEqual(sf_ok, [])
 
 
 if __name__ == "__main__":

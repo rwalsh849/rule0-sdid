@@ -25,6 +25,10 @@ from sdid._spec_brownfield import (
     match_module_glob,
     read_worktree_or_git_text,
 )
+from sdid._spec_evals import (
+    audit_probe_to_production_distillation,
+    audit_research_to_engineering_graduation,
+)
 from sdid._spec_parity import validate_verification_test_refs
 from sdid._spec_pending import (
     SDID_ACK_FILENAME,
@@ -726,6 +730,23 @@ def audit_spec_first_diff_impl(
     if not precomputed_segments:
         return violations
 
+    # Also enforce probe-to-production goal-gap distillation gate on newly added strict_src_dirs modules
+    all_segment_entries: List[Tuple[str, Optional[str], str]] = []
+    for prev_rev, curr_rev, _step_label, _strict_added in precomputed_segments:
+        seg_entries, seg_err = (
+            collect_worktree_diff_entries(root, prev_rev, cfg.rule0.skip_dirs)
+            if curr_rev == "HEAD"
+            else _collect_merge_base_name_status(root, prev_rev, curr_rev)
+        )
+        if seg_err is None:
+            all_segment_entries.extend(seg_entries)
+    if all_segment_entries:
+        violations.extend(
+            audit_probe_to_production_distillation(
+                root, validated, cfg, diff_entries=all_segment_entries
+            )
+        )
+
     nodes_by_id, caps_by_id, decs_by_id = validated["nodes"], validated["capabilities"], validated["decisions"]
     enforced_tiers = set(cfg.spec.spec_first_tiers)
     node_globs = {nid: tuple(n.get("module_globs") or ()) for nid, n in sorted(nodes_by_id.items()) if n.get("module_globs")}
@@ -880,7 +901,15 @@ def audit_accepted_spec_amendments_impl(
     eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
 
     def _fail(errs: Sequence[str], mb: Optional[str] = None) -> Dict[str, Any]:
-        return {"ok": False, "errors": list(errs), "base_ref": base_ref, "merge_base": mb, "conformance_promotions": [], "amended_accepted_specs": []}
+        return {
+            "ok": False,
+            "errors": list(errs),
+            "base_ref": base_ref,
+            "merge_base": mb,
+            "conformance_promotions": [],
+            "amended_accepted_specs": [],
+            "track_graduations": [],
+        }
 
     try:
         spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="SpecAmendments")
@@ -1026,6 +1055,28 @@ def audit_accepted_spec_amendments_impl(
             if fail_on_unacked:
                 errors.append(f"[SpecAcceptedAmendment] {old_p} ({doc_id}): already-accepted spec deleted since {base_ref} without evidence-backed rationale")
 
+    # Enforce Research -> Engineering node graduation gate and probe-to-production distillation goal gate
+    graph_rel = f"{spec_rel}/architecture/system_graph.json"
+    base_graph_text = _git_show_text(root, merge_base, graph_rel)
+    grad_res = audit_research_to_engineering_graduation(
+        root,
+        validated,
+        cfg,
+        base_graph_text=base_graph_text,
+        base_ref=base_ref,
+    )
+    if not grad_res["ok"]:
+        errors.extend(grad_res["errors"])
+
+    distill_errors = audit_probe_to_production_distillation(
+        root,
+        validated,
+        cfg,
+        diff_entries=diff_entries,
+    )
+    if distill_errors:
+        errors.extend(distill_errors)
+
     return {
         "ok": not errors,
         "errors": errors,
@@ -1033,6 +1084,7 @@ def audit_accepted_spec_amendments_impl(
         "merge_base": merge_base,
         "conformance_promotions": conformance_promotions,
         "amended_accepted_specs": amended_accepted_specs,
+        "track_graduations": grad_res["track_graduations"],
     }
 
 
