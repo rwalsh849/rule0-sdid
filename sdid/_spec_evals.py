@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -154,6 +155,34 @@ def parse_objective_spec(raw: str) -> Optional[Tuple[str, str]]:
     return m.group(1), m.group(2)
 
 
+_WATCH_PATH_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".git",
+        "node_modules",
+    }
+)
+_WATCH_PATH_SKIP_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
+
+
+def _iter_watch_dir_files(target: Path) -> List[Path]:
+    """Return sorted non-cache files beneath a watched directory, pruning cache/bytecode dirs."""
+    matched: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(target):
+        dirnames[:] = sorted(d for d in dirnames if d not in _WATCH_PATH_SKIP_DIRS)
+        cur_dir = Path(dirpath)
+        for fname in sorted(filenames):
+            child = cur_dir / fname
+            if child.suffix.lower() in _WATCH_PATH_SKIP_SUFFIXES:
+                continue
+            if child.is_file():
+                matched.append(child)
+    return sorted(matched)
+
+
 def compute_watch_paths_sha256(root: Path, watch_paths: Sequence[str]) -> Optional[str]:
     """Compute a deterministic SHA-256 digest over existing files/directories listed in `watch_paths`."""
     resolved_root = Path(root).resolve()
@@ -170,7 +199,7 @@ def compute_watch_paths_sha256(root: Path, watch_paths: Sequence[str]) -> Option
             hasher.update(target.read_bytes() + b"\x00")
             file_count += 1
         elif target.is_dir():
-            for child in sorted(p for p in target.rglob("*") if p.is_file()):
+            for child in _iter_watch_dir_files(target):
                 rel_posix = child.relative_to(resolved_root).as_posix()
                 hasher.update(rel_posix.encode("utf-8") + b"\x00")
                 hasher.update(child.read_bytes() + b"\x00")

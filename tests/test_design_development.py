@@ -777,6 +777,51 @@ class TestTwinLoopDesignDevelopment(unittest.TestCase):
                 res_bad["errors"],
             )
 
+    def test_compute_watch_paths_sha256_skips_cache_dirs_and_bytecode_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            watched = root / "backend" / "eval"
+            (watched / "sub").mkdir(parents=True)
+            (watched / "runner.py").write_text("SCORE = 1\n", encoding="utf-8")
+            (watched / "sub" / "helper.py").write_text("FACTOR = 2\n", encoding="utf-8")
+
+            baseline = compute_watch_paths_sha256(root, ["backend/eval"])
+            self.assertIsNotNone(baseline)
+
+            # Populate cache/bytecode directories and stray .pyc/.pyo files inside the watched directory.
+            for cache_rel, content in (
+                ("__pycache__/runner.cpython-312.pyc", b"\x00\x01bytecode"),
+                ("sub/__pycache__/helper.cpython-312.pyc", b"\x02\x03nested"),
+                ("stale.pyc", b"\x04\x05pyc"),
+                ("stale.pyo", b"\x06\x07pyo"),
+                (".pytest_cache/v/cache/lastfailed", b"{}"),
+                (".mypy_cache/3.12/runner.meta.json", b"{}"),
+                (".ruff_cache/0.1.0/cache", b"x"),
+                (".git/HEAD", b"ref: refs/heads/main\n"),
+                ("node_modules/pkg/index.js", b"module.exports = 1;\n"),
+            ):
+                p = watched / cache_rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+
+            after_caches = compute_watch_paths_sha256(root, ["backend/eval"])
+            self.assertEqual(after_caches, baseline)
+
+            # Mutating bytecode contents must not alter the digest.
+            (watched / "__pycache__" / "runner.cpython-312.pyc").write_bytes(b"\xff\xfemutated")
+            self.assertEqual(compute_watch_paths_sha256(root, ["backend/eval"]), baseline)
+
+            # Mutating a real watched source file MUST alter the digest.
+            (watched / "runner.py").write_text("SCORE = 2\n", encoding="utf-8")
+            self.assertNotEqual(compute_watch_paths_sha256(root, ["backend/eval"]), baseline)
+
+            # Negative case: directory containing only cache/bytecode artifacts hashes 0 real files -> None.
+            only_cache = root / "only_cache"
+            (only_cache / "__pycache__").mkdir(parents=True)
+            (only_cache / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"\x00\x01")
+            (only_cache / "orphan.pyo").write_bytes(b"\x02\x03")
+            self.assertIsNone(compute_watch_paths_sha256(root, ["only_cache"]))
+
 
 if __name__ == "__main__":
     unittest.main()
