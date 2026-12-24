@@ -319,3 +319,29 @@ sdid spec --repo-root . --export-assurance-brief \
 - **Fail-Closed Leak Guard (`[AssuranceLeakGuard]`):** Audits the rendered Markdown and JSON before returning or writing to disk, failing closed if any repo path, `module_globs`, `watch_paths`, spec body prose, `anti_specs`, internal title/property (at `public`), or caller `--forbid-terms-file` term appears in the output.
 - **Unified `rule0` Composition:** When paired with `rule0`, `rule0 assurance-brief` invokes `SdidPlugin.on_assurance_brief()` automatically to merge code/test/air-gap posture with SDID requirements/safety/eval assurance in one IP-safe report.
 
+---
+
+## 14. Governed Cross-Component & Cross-Team Contracts (`CAP-005`, `DEC-004`)
+
+Multi-component and multi-team projects coordinate schema and behavioral changes across subsystem and repository boundaries via `spec/contracts/CONTRACT-*.md`:
+
+- **Zero-Migration Baseline:** Plain-Markdown `CONTRACT-*.md` files without YAML frontmatter remain 100% valid and automatically gain implicit cross-node blast-radius surfacing in `sdid spec --context-for` whenever multiple `CAP-*.md` nodes share a contract.
+- **Opt-In Governed Contract Frontmatter:** Adding YAML frontmatter (`id`, `title`, `version` SemVer, `status`, `producer_node`, `consumer_nodes`, `schemas`, `compatibility`, plus optional `producer_team`, `consumer_teams`, `producer_verification_tests`, `consumer_verification_tests`, `deprecations`, `consumer_acks`, `forbidden_consumers`, and `anti_specs`) unlocks mechanical contract governance.
+- **Contract-Level Anti-Contracts:**
+  - `forbidden_consumers` (`[SpecContractForbiddenConsumer]`): blocks forbidden nodes, teams, or external consumers from appearing in `consumer_nodes`/`consumer_teams`, referencing the contract from a `CAP-*`, declaring `depends_on` producer in `system_graph.json`, or verifying a pinned cross-repo lockfile.
+  - `anti_specs`: explicit non-guarantees / forbidden consumer assumptions surfaced automatically in `--context-for` and `PreToolUse` to both producer and consumer agents.
+- **Mechanical Breaking-Change Gate (Option A):**
+  ```bash
+  sdid spec --repo-root . --check-contracts --base-ref origin/main
+  ```
+  Classifies JSON Schema diffs (`additive` vs. `breaking`) and behavioral section edits (`## Behavioral Invariants`, `## Ordering & Idempotency`, `## Error Semantics`). Breaking changes fail closed with `[SpecContractBreakingChange]` unless (1) major SemVer is bumped, (2) both `producer_verification_tests` and `consumer_verification_tests` are updated, and (3) declared consumers record explicit `consumer_acks` for the new version. `SdidPlugin.on_review_pack()` surfaces contract impact and auto-escalates breaking contract diffs to Tier 2.
+- **Cross-Repo Contract Lockfiles (Phase 2):**
+  ```bash
+  # Producer repo exports IP-safe, SHA-256 content-addressed lockfile
+  sdid spec --repo-root . --export-contract-lock --output contracts.lock.json
+
+  # Consumer repo verifies pinned lockfile in CI
+  sdid spec --repo-root . --verify-contract-lock contracts.lock.json --consumer-id <consumer_team_or_node>
+  ```
+
+

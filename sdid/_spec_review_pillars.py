@@ -1365,6 +1365,30 @@ def compute_sdid_review_pack_pillars(
         ledger_path_override=context.get("ledger_path"),
         require_eval=bool(context.get("require_eval", False)),
     )
+    # Surface cross-component contract blast radius & escalate breaking contract diffs to Tier 2 (CAP-005)
+    from sdid.spec import check_contracts as check_contracts_fn
+
+    eff_spec = str(context.get("spec_dir") or config.spec.spec_dir)
+    if (root / eff_spec).is_dir():
+        cc_res = check_contracts_fn(root, base_ref=str(context["eff_base_ref"]), spec_dir=eff_spec, config=config)
+        impacted_c = list(cc_res.get("impacted_contracts") or ())
+        if impacted_c:
+            pillar_design["contract_impact"] = impacted_c
+        for item in impacted_c:
+            if item.get("classification") == "breaking":
+                tamper = pillar_design.setdefault("tamper_alerts", {})
+                amended = list(tamper.get("amended_accepted_specs") or ())
+                tag = f"{item['path']} (breaking contract change: {item['id']})"
+                if tag not in amended:
+                    amended.append(tag)
+                tamper["amended_accepted_specs"] = amended
+                design_hotspots.append(
+                    {
+                        "file": item["path"],
+                        "reason": f"Breaking governed contract change ({item['id']} -> consumers={item.get('consumer_nodes') or []})",
+                        "severity": "high",
+                    }
+                )
     return {
         "pillar_design": pillar_design,
         "design_hotspots": design_hotspots,

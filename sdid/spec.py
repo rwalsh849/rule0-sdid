@@ -37,6 +37,12 @@ from sdid._spec_assurance import (
     load_forbid_terms_file,
     write_assurance_brief_atomic,
 )
+from sdid._spec_contracts import (
+    audit_contracts_diff,
+    export_contract_lock as export_contract_lock_impl,
+    validate_governed_contracts,
+    verify_contract_lock as verify_contract_lock_impl,
+)
 from sdid._spec_diff_audits import (
     audit_accepted_spec_amendments_impl,
     audit_spec_api_drift_impl,
@@ -221,6 +227,9 @@ def validate_spec(
 
     validate_cross_links(nodes_by_id, caps, decs, errors)
     validate_eval_decision_cross_links(decs, evals, errors)
+    governed_contracts, contract_blast_radius = validate_governed_contracts(
+        spec_path, root, spec_rel, nodes_by_id, schemas_by_path, caps, errors
+    )
     validate_brownfield_spec_ratchet(nodes_by_id, caps, decs, cfg, errors)
     if getattr(cfg.spec, "enforce_numeric_bounds", False) or getattr(cfg.spec, "enforce_si_units", False):
         audit_schema_numeric_bounds_and_units(spec_path, root, spec_rel, cfg, errors)
@@ -247,6 +256,10 @@ def validate_spec(
     }
     if evals:
         result["evals"] = {k: evals[k] for k in sorted(evals)}
+    if governed_contracts:
+        result["governed_contracts"] = {k: governed_contracts[k] for k in sorted(governed_contracts)}
+    if contract_blast_radius:
+        result["contract_blast_radius"] = {k: contract_blast_radius[k] for k in sorted(contract_blast_radius)}
     return result
 
 
@@ -394,6 +407,74 @@ def export_assurance_brief(
         forbid_terms=forbid_terms,
         config=config,
         use_cache=use_cache,
+    )
+
+
+def check_contracts(
+    repo_root: Path,
+    *,
+    base_ref: str,
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Validate governed `CONTRACT-*.md` diffs & breaking-change Option A gates against `base_ref`."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    validated = validate_spec(root, spec_dir=eff_spec_dir, config=cfg)
+    if not validated["ok"]:
+        return {"ok": False, "errors": list(validated["errors"]), "impacted_contracts": []}
+    return audit_contracts_diff(
+        root,
+        base_ref=base_ref,
+        governed_contracts=validated.get("governed_contracts") or {},
+        blast_radius=validated.get("contract_blast_radius") or {},
+    )
+
+
+def export_contract_lock(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    contract_ids: Sequence[str] = (),
+    output_path: Optional[str | Path] = None,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Export an IP-safe, SHA-256 content-addressed `contracts.lock.json` for cross-repo consumers."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    validated = validate_spec(root, spec_dir=eff_spec_dir, config=cfg)
+    if not validated["ok"]:
+        return {"ok": False, "errors": list(validated["errors"])}
+    return export_contract_lock_impl(
+        root,
+        governed_contracts=validated.get("governed_contracts") or {},
+        contract_ids=contract_ids,
+        output_path=output_path,
+    )
+
+
+def verify_contract_lock(
+    repo_root: Path,
+    lock_path: str | Path,
+    *,
+    spec_dir: Optional[str] = None,
+    consumer_id: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Verify a pinned `contracts.lock.json` fail-closed against local contracts, schemas, and consumer identity."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    validated = validate_spec(root, spec_dir=eff_spec_dir, config=cfg)
+    gov = validated.get("governed_contracts") or {}
+    return verify_contract_lock_impl(
+        root,
+        lock_path,
+        governed_contracts=gov,
+        consumer_id=consumer_id,
+        spec_dir=eff_spec_dir,
     )
 
 
@@ -760,6 +841,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="With --export-assurance-brief, fail closed if any confidential term from PATH appears in the brief",
     )
+    parser.add_argument(
+        "--check-contracts",
+        action="store_true",
+        help="Audit governed CONTRACT-*.md & linked schema diffs against --base-ref (Option A breaking-change gate)",
+    )
+    parser.add_argument(
+        "--export-contract-lock",
+        action="store_true",
+        help="Export IP-safe, SHA-256 content-addressed contracts.lock.json for cross-repo consumer pinning",
+    )
+    parser.add_argument(
+        "--contract",
+        action="append",
+        default=[],
+        help="With --export-contract-lock, restrict export to specific CONTRACT-* ID(s) (repeatable)",
+    )
+    parser.add_argument(
+        "--verify-contract-lock",
+        default=None,
+        metavar="PATH",
+        help="Verify a pinned contracts.lock.json fail-closed against local contracts, schemas, and consumer identity",
+    )
+    parser.add_argument(
+        "--consumer-id",
+        default=None,
+        help="With --verify-contract-lock, consumer node/team/repo ID to screen against forbidden_consumers",
+    )
     add_snapshot_args(parser)
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
@@ -782,17 +890,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--check-accepted-amendments requires --base-ref")
     if args.fail_on_unacked_accepted_amendment and not args.check_accepted_amendments:
         parser.error("--fail-on-unacked-accepted-amendment requires --check-accepted-amendments")
+    if args.check_contracts and not args.base_ref:
+        parser.error("--check-contracts requires --base-ref")
     if args.base_ref and not (
         args.check
         or args.check_api_drift
         or args.check_spec_first
         or args.check_accepted_amendments
         or args.check_pending_fragments
+        or args.check_contracts
         or args.defrag
     ):
         parser.error(
             "--base-ref requires --check, --check-api-drift, --check-spec-first, "
-            "--check-accepted-amendments, --check-pending-fragments, or --defrag"
+            "--check-accepted-amendments, --check-pending-fragments, --check-contracts, or --defrag"
         )
     if args.no_spec_change_manifest and not args.check_api_drift:
         parser.error("--no-spec-change-manifest requires --check-api-drift")
@@ -806,8 +917,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--fail-on-unverified-assumptions requires --design-maturity")
     if args.node is not None and not (args.stale_decisions or args.design_maturity):
         parser.error("--node requires --stale-decisions or --design-maturity")
-    if (args.assurance_output is not None or args.forbid_terms_file is not None) and not args.export_assurance_brief:
-        parser.error("--output and --forbid-terms-file require --export-assurance-brief")
+    if args.forbid_terms_file is not None and not args.export_assurance_brief:
+        parser.error("--forbid-terms-file requires --export-assurance-brief")
+    if args.assurance_output is not None and not (args.export_assurance_brief or args.export_contract_lock):
+        parser.error("--output requires --export-assurance-brief or --export-contract-lock")
+    if args.contract and not args.export_contract_lock:
+        parser.error("--contract requires --export-contract-lock")
+    if args.consumer_id is not None and not args.verify_contract_lock:
+        parser.error("--consumer-id requires --verify-contract-lock")
     validate_snapshot_args(parser, args)
 
     if not any(
@@ -841,6 +958,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.check_si_units,
             args.check_boundary_schemas,
             args.export_assurance_brief,
+            args.check_contracts,
+            args.export_contract_lock,
+            args.verify_contract_lock is not None,
         ]
     ):
         parser.error(
@@ -1314,6 +1434,63 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(ab_res["json_text"].rstrip() if args.assurance_format == "json" else ab_res["markdown"].rstrip())
         else:
             print(f"OK: Wrote IP-safe assurance brief ({args.redaction_level}) to {args.assurance_output}")
+
+    if args.check_contracts:
+        cc_res = check_contracts(root, base_ref=args.base_ref, spec_dir=eff_spec_dir, config=cfg)
+        if not cc_res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(cc_res["errors"])
+        if args.json:
+            json_payload["check_contracts"] = cc_res
+        elif not cc_res["ok"]:
+            for err in cc_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+        else:
+            print(f"OK: {len(cc_res['impacted_contracts'])} impacted contract(s) verified against {args.base_ref}")
+
+    if args.export_contract_lock:
+        lock_res = export_contract_lock(
+            root,
+            spec_dir=eff_spec_dir,
+            contract_ids=args.contract,
+            output_path=args.assurance_output,
+            config=cfg,
+        )
+        if not lock_res["ok"]:
+            exit_code = 1
+        if args.json:
+            json_payload["contract_lock"] = {
+                "ok": lock_res["ok"],
+                "errors": lock_res.get("errors", []),
+                **({"lock": lock_res["lock"]} if lock_res["ok"] else {}),
+                **({"output": str(args.assurance_output)} if lock_res["ok"] and args.assurance_output else {}),
+            }
+        elif not lock_res["ok"]:
+            for err in lock_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+        elif args.assurance_output is None:
+            print(lock_res["json_text"].rstrip())
+        else:
+            print(f"OK: Wrote IP-safe contract lockfile to {args.assurance_output}")
+
+    if args.verify_contract_lock is not None:
+        vl_res = verify_contract_lock(
+            root,
+            args.verify_contract_lock,
+            spec_dir=eff_spec_dir,
+            consumer_id=args.consumer_id,
+            config=cfg,
+        )
+        if not vl_res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(vl_res["errors"])
+        if args.json:
+            json_payload["verify_contract_lock"] = vl_res
+        elif not vl_res["ok"]:
+            for err in vl_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+        else:
+            print(f"OK: Verified {vl_res['verified_contracts']} pinned contract(s) in {args.verify_contract_lock}")
 
     if args.verify_spec_version or args.export_snapshot or args.verify_snapshot_ledger is not None:
         snap_rc = handle_snapshot_cli(

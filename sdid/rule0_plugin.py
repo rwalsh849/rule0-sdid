@@ -1192,6 +1192,24 @@ class SdidPlugin(_Rule0PluginBase):
                 if sv not in seen:
                     seen.add(sv)
                     violations.append(sv)
+        if not staged and (resolved_base or base_ref):
+            from sdid.spec import check_contracts as check_contracts_fn, validate_spec as validate_spec_fn
+
+            spec_path = (root / config.spec.spec_dir).resolve()
+            if spec_path.is_dir():
+                val_c = validate_spec_fn(root, spec_dir=config.spec.spec_dir, config=config)
+                if val_c.get("governed_contracts"):
+                    cc_res = check_contracts_fn(
+                        root,
+                        base_ref=str(resolved_base or base_ref),
+                        spec_dir=config.spec.spec_dir,
+                        config=config,
+                    )
+                    seen_c = set(violations)
+                    for err in cc_res.get("errors") or ():
+                        if err not in seen_c:
+                            seen_c.add(err)
+                            violations.append(err)
         return violations
 
     def on_pre_tool_use(
