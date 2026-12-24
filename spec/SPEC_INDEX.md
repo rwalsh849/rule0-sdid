@@ -4,12 +4,12 @@
 
 ## System Nodes
 
-| ID | Name | Tier | Depends On | Forbidden Deps | Capabilities | Purpose |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `cli_entrypoint` | Standalone SDID CLI | `adapter` | spec_engine, ledger_engine | - | - | Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`. |
-| `config_core` | SDID Configuration Loader | `core` | - | spec_engine, ledger_engine, cli_entrypoint | CAP-001 | Pure-stdlib configuration loader supporting standalone .agents/sdid.json and rule0 interoperability via .agents/rule0.json and plugins.sdid overlays. |
-| `ledger_engine` | Empirical Experiment Ledger & Split Audit Engine | `domain` | - | spec_engine, cli_entrypoint | CAP-003 | Append-only JSONL experiment ledger, checkpoint vault integrity, environment provenance hashing, and train/eval split-disjointness auditing. |
-| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | config_core, ledger_engine | cli_entrypoint | CAP-002 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
+| ID | Name | Tier | Track | Depends On | Forbidden Deps | Capabilities | Purpose |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `cli_entrypoint` | Standalone SDID CLI | `adapter` | `engineering` | spec_engine, ledger_engine | - | - | Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`. |
+| `config_core` | SDID Configuration Loader | `core` | `engineering` | - | spec_engine, ledger_engine, cli_entrypoint | CAP-001 | Pure-stdlib configuration loader supporting standalone .agents/sdid.json and rule0 interoperability via .agents/rule0.json and plugins.sdid overlays. |
+| `ledger_engine` | Empirical Experiment Ledger & Split Audit Engine | `domain` | `engineering` | - | spec_engine, cli_entrypoint | CAP-003 | Append-only JSONL experiment ledger, checkpoint vault integrity, environment provenance hashing, and train/eval split-disjointness auditing. |
+| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | `engineering` | config_core, ledger_engine | cli_entrypoint | CAP-002 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
 
 ## Schemas
 
@@ -30,7 +30,7 @@
 | ID | Title | Status | Capabilities | Evidence Refs | Reopen Triggers |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `DEC-001` | Standalone Twin-Loop SDID Architecture with Orthogonal Opt-In Design Development and Rule0Plugin Interoperability | `accepted` | CAP-001, CAP-002, CAP-003 | doc:standards/EVAL_AND_OUTPUT_AUDIT.md, doc:standards/EXPERIMENT_LEDGER.md, doc:standards/ML_HILL_CLIMBING.md, doc:standards/SDID.md | Empirical adoption shows structured flat goal constraints need multi-dimensional Pareto dominance or statistical confidence interval schemas; Cross-node operating_envelope budget rollups require non-additive aggregation operators beyond linear sum and min/max bounds |
-| `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `pending_decision` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#4 | Human decision resolves rwalsh849/rule0-sdid#4 in a post-`v0.1.0` release; Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
+| `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `accepted` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#4, test:tests/test_design_development.py | Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
 
 ### Decision Lineage & Operating Envelopes
 
@@ -38,11 +38,18 @@
 | :--- | :--- | :--- | :--- |
 | `DEC-002` | DEC-001 | - | - |
 
+### Decision Alternatives & Tradeoffs
+
+| Decision ID | Option | Status | Tradeoffs | Rejected Reason |
+| :--- | :--- | :--- | :--- | :--- |
+| `DEC-002` | Option A: Optional `development_track` (`engineering` \| `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes | `selected` | Gives agents explicit upfront node-level track signals in `--context-for`, `SPEC_INDEX.md`, `--design-maturity`, and `[SpecResearchGraduation]` while staying byte-identical for classic SDID repos when omitted. | - |
+| `DEC-002` | Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` and `spec.probe_dirs` | `rejected` | Zero schema addition, but agents lack an upfront node-level track signal before the first `EVAL-*` exists and cannot enforce `research -> engineering` node graduation gates. | Explicit node-level `development_track` is required to drive `--context-for` scoping, `--design-maturity` rollups, and `[SpecResearchGraduation]`. |
+| `DEC-002` | Option C: 3-value `development_track` (`engineering` \| `research` \| `hybrid`) for mixed nodes | `deferred` | Models mixed nodes without a node split, but blurs binary engineering vs. research graduation semantics; reopen only if real mixed-repo usage proves splitting across `CONTRACT-*` is impractical. | - |
+
 ## Pending Decisions & Open Questions
 
 | Decision ID | Kind | Item | Blocking For | Default In Code | Options | Tracking Issue |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `DEC-002` | `pending_decision` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `none` | Optional `development_track` in `{"engineering", "research"}` on `system_graph.json` nodes (defaults implicitly to `"engineering"` and omitted from compiled `spec_graph.json` when undeclared) | Option A (Recommended): Keep optional `development_track` (`engineering` \| `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes; Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` (`eval_ref`/`resolution_mode`) and `spec.probe_dirs`; Option C: Support a 3-value `development_track` (`engineering` \| `research` \| `hybrid`) for single nodes mixing strict embodiment code and active empirical research | rwalsh849/rule0-sdid#4 |
 
 ## Anti-Spec Registry
 
@@ -53,8 +60,8 @@
 | `DEC-001` | `accepted` | Never implement Design Development as a mutually exclusive workflow_mode that disables or relaxes spec_first, module_globs, import-boundary enforcement, or 3-Way Parity on shipped strict_src_dirs code |
 | `DEC-001` | `accepted` | Never introduce a hard runtime dependency on rule0 or third-party packages inside sdid |
 | `DEC-001` | `accepted` | Never use eval() or exec() to parse project_goals or objective expressions inside pure-stdlib sdid |
-| `DEC-002` | `pending_decision` | Never make `development_track` a required key on `system_graph.json` nodes or alter compiled `spec_graph.json` / `SPEC_INDEX.md` bytes for classic SDID repositories that omit it |
-| `DEC-002` | `pending_decision` | Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code |
+| `DEC-002` | `accepted` | Never make `development_track` a required key on `system_graph.json` nodes or alter compiled `spec_graph.json` / `SPEC_INDEX.md` bytes for classic SDID repositories that omit it |
+| `DEC-002` | `accepted` | Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code |
 
 ## Historical PR / Issue Reconstruction Traceability
 

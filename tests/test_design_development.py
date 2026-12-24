@@ -724,6 +724,59 @@ class TestTwinLoopDesignDevelopment(unittest.TestCase):
             sf_ok = audit_spec_first_diff(root, base_ref="main")
             self.assertEqual(sf_ok, [])
 
+    def test_dec002_development_track_context_and_index_scoping_and_invalid_track_fails_closed(self) -> None:
+        # 1. Classic SDID repo without development_track omits Track column and track= badges completely
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=False)
+            self.assertTrue(compile_index(root)["ok"])
+            index_md = (root / "spec" / "SPEC_INDEX.md").read_text(encoding="utf-8")
+            self.assertNotIn("| Track |", index_md)
+
+            buf_classic = io.StringIO()
+            with redirect_stdout(buf_classic):
+                rc_classic = spec_main(["--repo-root", str(root), "--context-for", "api_service"])
+            self.assertEqual(rc_classic, 0, buf_classic.getvalue())
+            self.assertNotIn("track=", buf_classic.getvalue())
+            self.assertNotIn("Governed Evaluation Contracts", buf_classic.getvalue())
+
+        # 2. Mixed-mode repo surfaces Track column in SPEC_INDEX.md and track= + EVAL-* in --context-for
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=True)
+            self.assertTrue(compile_index(root)["ok"])
+            index_md = (root / "spec" / "SPEC_INDEX.md").read_text(encoding="utf-8")
+            self.assertIn("| Track |", index_md)
+            self.assertIn("`engineering`", index_md)
+            self.assertIn("`research`", index_md)
+
+            buf_ml = io.StringIO()
+            with redirect_stdout(buf_ml):
+                rc_ml = spec_main(["--repo-root", str(root), "--context-for", "ml_ranker"])
+            self.assertEqual(rc_ml, 0, buf_ml.getvalue())
+            self.assertIn("`track=research`", buf_ml.getvalue())
+            self.assertIn("Governed Evaluation Contracts (EVAL-*)", buf_ml.getvalue())
+            self.assertIn("EVAL-001", buf_ml.getvalue())
+
+            buf_api = io.StringIO()
+            with redirect_stdout(buf_api):
+                rc_api = spec_main(["--repo-root", str(root), "--context-for", "api_service"])
+            self.assertEqual(rc_api, 0, buf_api.getvalue())
+            self.assertIn("`track=engineering`", buf_api.getvalue())
+            self.assertNotIn("EVAL-001", buf_api.getvalue())
+
+            # 3. Invalid development_track value fails closed with negative assertion
+            graph_path = root / "spec" / "architecture" / "system_graph.json"
+            doc = json.loads(graph_path.read_text(encoding="utf-8"))
+            doc["nodes"][0]["development_track"] = "invalid_track"
+            graph_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+            res_bad = validate_spec(root)
+            self.assertFalse(res_bad["ok"])
+            self.assertTrue(
+                any("development_track 'invalid_track' must be one of" in e for e in res_bad["errors"]),
+                res_bad["errors"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

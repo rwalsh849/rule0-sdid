@@ -28,12 +28,12 @@
     {
       "anti_spec": "Never make `development_track` a required key on `system_graph.json` nodes or alter compiled `spec_graph.json` / `SPEC_INDEX.md` bytes for classic SDID repositories that omit it",
       "decision_id": "DEC-002",
-      "status": "pending_decision"
+      "status": "accepted"
     },
     {
       "anti_spec": "Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code",
       "decision_id": "DEC-002",
-      "status": "pending_decision"
+      "status": "accepted"
     }
   ],
   "capabilities": [
@@ -181,40 +181,56 @@
       "title": "Standalone Twin-Loop SDID Architecture with Orthogonal Opt-In Design Development and Rule0Plugin Interoperability"
     },
     {
+      "alternatives_considered": [
+        {
+          "option": "Option A: Optional `development_track` (`engineering` | `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes",
+          "status": "selected",
+          "tradeoffs": "Gives agents explicit upfront node-level track signals in `--context-for`, `SPEC_INDEX.md`, `--design-maturity`, and `[SpecResearchGraduation]` while staying byte-identical for classic SDID repos when omitted."
+        },
+        {
+          "option": "Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` and `spec.probe_dirs`",
+          "rejected_reason": "Explicit node-level `development_track` is required to drive `--context-for` scoping, `--design-maturity` rollups, and `[SpecResearchGraduation]`.",
+          "status": "rejected",
+          "tradeoffs": "Zero schema addition, but agents lack an upfront node-level track signal before the first `EVAL-*` exists and cannot enforce `research -> engineering` node graduation gates."
+        },
+        {
+          "option": "Option C: 3-value `development_track` (`engineering` | `research` | `hybrid`) for mixed nodes",
+          "status": "deferred",
+          "tradeoffs": "Models mixed nodes without a node split, but blurs binary engineering vs. research graduation semantics; reopen only if real mixed-repo usage proves splitting across `CONTRACT-*` is impractical."
+        }
+      ],
       "anti_specs": [
         "Never make `development_track` a required key on `system_graph.json` nodes or alter compiled `spec_graph.json` / `SPEC_INDEX.md` bytes for classic SDID repositories that omit it",
         "Never use `development_track: research` to disable Rule 0 honesty checks, `env_provenance`, or 3-Way Parity on shipped `strict_src_dirs` code"
       ],
-      "blocking_for": "none",
       "capabilities": [
         "CAP-002"
       ],
-      "default_in_code": "Optional `development_track` in `{\"engineering\", \"research\"}` on `system_graph.json` nodes (defaults implicitly to `\"engineering\"` and omitted from compiled `spec_graph.json` when undeclared)",
       "evidence_refs": [
         "doc:standards/SDID.md",
-        "issue:rwalsh849/rule0-sdid#4"
+        "issue:rwalsh849/rule0-sdid#4",
+        "test:tests/test_design_development.py"
       ],
       "extends": [
         "DEC-001"
       ],
       "id": "DEC-002",
-      "options": [
-        "Option A (Recommended): Keep optional `development_track` (`engineering` | `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes",
-        "Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` (`eval_ref`/`resolution_mode`) and `spec.probe_dirs`",
-        "Option C: Support a 3-value `development_track` (`engineering` | `research` | `hybrid`) for single nodes mixing strict embodiment code and active empirical research"
+      "negative_verification_tests": [
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_dec002_development_track_context_and_index_scoping_and_invalid_track_fails_closed"
       ],
       "path": "spec/decisions/DEC-002.md",
       "reopen_triggers": [
-        "Human decision resolves rwalsh849/rule0-sdid#4 in a post-`v0.1.0` release",
         "Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary"
       ],
       "source_issues": [
         "rwalsh849/rule0-sdid#4"
       ],
       "source_prs": [],
-      "status": "pending_decision",
+      "status": "accepted",
       "title": "Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos",
-      "tracking_issue": "rwalsh849/rule0-sdid#4"
+      "verification_tests": [
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_dec002_development_track_context_and_index_scoping_and_invalid_track_fails_closed"
+      ]
     }
   ],
   "nodes": [
@@ -295,23 +311,7 @@
       "tier": "domain"
     }
   ],
-  "pending_decisions": [
-    {
-      "blocking_for": "none",
-      "decision_id": "DEC-002",
-      "default_in_code": "Optional `development_track` in `{\"engineering\", \"research\"}` on `system_graph.json` nodes (defaults implicitly to `\"engineering\"` and omitted from compiled `spec_graph.json` when undeclared)",
-      "item_id": "DEC-002",
-      "kind": "pending_decision",
-      "options": [
-        "Option A (Recommended): Keep optional `development_track` (`engineering` | `research`, defaulting implicitly to `engineering`) on `system_graph.json` nodes",
-        "Option B: Omit any node-level field from `system_graph.json` and infer research vs. engineering solely from `DEC-*` (`eval_ref`/`resolution_mode`) and `spec.probe_dirs`",
-        "Option C: Support a 3-value `development_track` (`engineering` | `research` | `hybrid`) for single nodes mixing strict embodiment code and active empirical research"
-      ],
-      "path": "spec/decisions/DEC-002.md",
-      "summary": "Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos",
-      "tracking_issue": "rwalsh849/rule0-sdid#4"
-    }
-  ],
+  "pending_decisions": [],
   "schema_version": "1.0",
   "schemas": [
     {

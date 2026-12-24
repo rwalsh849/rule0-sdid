@@ -821,7 +821,18 @@ def build_spec_context_from_validated(
         if hid in hazards
     ]
 
-    return {
+    evals_map = validated.get("evals") or {}
+    matched_eval_ids: Set[str] = set()
+    for d_item in dec_list:
+        eref = d_item.get("eval_ref")
+        if isinstance(eref, str) and eref in evals_map:
+            matched_eval_ids.add(eref)
+    for eid, ev in evals_map.items():
+        if set(ev.get("decisions") or ()) & matched_dec_ids:
+            matched_eval_ids.add(eid)
+    eval_list = [_attach_body(dict(evals_map[eid]), "eval_path") for eid in sorted(matched_eval_ids)]
+
+    ctx_payload: Dict[str, Any] = {
         "ok": True, "errors": [], "spec_dir": validated["spec_dir"], "targets": resolved_targets,
         "nodes": [dict(nodes[nid]) for nid in sorted(matched_node_ids)],
         "neighbors": {
@@ -834,6 +845,9 @@ def build_spec_context_from_validated(
         "schemas": [dict(schemas[sp]) for sp in sorted(matched_schema_paths) if sp in schemas],
         "contracts": sorted(matched_contract_paths), "anti_specs": anti_specs, "pending_decisions": pending_slice,
     }
+    if eval_list:
+        ctx_payload["evals"] = eval_list
+    return ctx_payload
 
 
 def render_context_markdown(ctx: Mapping[str, Any]) -> str:
@@ -848,7 +862,8 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
         lines.append("- None")
     for node in nodes:
         globs = ", ".join(node.get("module_globs") or ()) or "-"
-        lines.append(f"- `{node['id']}` (`{node['tier']}`) — {node['purpose']} (globs: `{globs}`)")
+        track_suffix = f", `track={node['development_track']}`" if node.get("development_track") else ""
+        lines.append(f"- `{node['id']}` (`{node['tier']}`{track_suffix}) — {node['purpose']} (globs: `{globs}`)")
 
     for label, key in (
         ("Depends On", "depends_on"),
@@ -932,6 +947,23 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
                 lines.append(f"  - tracking_issues: {', '.join(haz['tracking_issues'])}")
             if haz.get("body"):
                 lines.extend(["", haz["body"], ""])
+
+    evals = list(ctx.get("evals") or ())
+    if evals:
+        lines.extend(["", "## Governed Evaluation Contracts (EVAL-*)"])
+        for ev in evals:
+            lines.append(
+                f"- `{ev['id']}` (`suite={ev['eval_suite']}`, `kind={ev['eval_kind']}`, `grounding={ev['grounding']}`) "
+                f"— {ev['title']} (`{ev['path']}`)"
+            )
+            if ev.get("valid_for"):
+                lines.append(f"  - valid_for: {', '.join(ev['valid_for'])}")
+            if ev.get("invalid_for"):
+                lines.append(f"  - invalid_for: {', '.join(ev['invalid_for'])}")
+            if ev.get("hard_case_slices"):
+                lines.append(f"  - hard_case_slices: {', '.join(ev['hard_case_slices'])}")
+            if ev.get("anti_specs"):
+                lines.append(f"  - anti_specs: {'; '.join(ev['anti_specs'])}")
 
     schemas = list(ctx.get("schemas") or ())
     contracts = list(ctx.get("contracts") or ())
@@ -1127,6 +1159,7 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
         graph_payload["evals"] = evals_list
     graph_json = json.dumps(graph_payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
 
+    has_any_track = any("development_track" in node for node in nodes)
     lines: List[str] = [
         "# Clean-Room Specification Index",
         "",
@@ -1134,16 +1167,36 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
         "",
         "## System Nodes",
         "",
-        "| ID | Name | Tier | Depends On | Forbidden Deps | Capabilities | Purpose |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
-    for node in nodes:
-        lines.append(
-            f"| `{md_cell(node['id'])}` | {md_cell(node['name'])} | `{md_cell(node['tier'])}` | "
-            f"{md_cell(', '.join(node['depends_on']) or '-')} | "
-            f"{md_cell(', '.join(node['forbidden_deps']) or '-')} | "
-            f"{md_cell(', '.join(node['capabilities']) or '-')} | {md_cell(node['purpose'])} |"
+    if has_any_track:
+        lines.extend(
+            [
+                "| ID | Name | Tier | Track | Depends On | Forbidden Deps | Capabilities | Purpose |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
         )
+        for node in nodes:
+            track = str(node.get("development_track") or "engineering")
+            lines.append(
+                f"| `{md_cell(node['id'])}` | {md_cell(node['name'])} | `{md_cell(node['tier'])}` | `{md_cell(track)}` | "
+                f"{md_cell(', '.join(node['depends_on']) or '-')} | "
+                f"{md_cell(', '.join(node['forbidden_deps']) or '-')} | "
+                f"{md_cell(', '.join(node['capabilities']) or '-')} | {md_cell(node['purpose'])} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| ID | Name | Tier | Depends On | Forbidden Deps | Capabilities | Purpose |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for node in nodes:
+            lines.append(
+                f"| `{md_cell(node['id'])}` | {md_cell(node['name'])} | `{md_cell(node['tier'])}` | "
+                f"{md_cell(', '.join(node['depends_on']) or '-')} | "
+                f"{md_cell(', '.join(node['forbidden_deps']) or '-')} | "
+                f"{md_cell(', '.join(node['capabilities']) or '-')} | {md_cell(node['purpose'])} |"
+            )
 
     lines.extend(
         [
