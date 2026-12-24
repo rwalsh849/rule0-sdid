@@ -23,7 +23,12 @@ from sdid._spec_snapshot import (
     compute_spec_tree_sha256,
     resolve_commit_sha,
 )
-from sdid._spec_yaml import SpecGuardError, parse_yaml_subset_frontmatter, resolve_inside_root
+from sdid._spec_yaml import (
+    DEC_FLAT_MAPPING_KEYS,
+    SpecGuardError,
+    parse_yaml_subset_frontmatter,
+    resolve_inside_root,
+)
 from sdid.config import ProjectConfig, load_config
 
 ASSURANCE_SCHEMA_VERSION = "1.0"
@@ -459,10 +464,51 @@ def _collect_sensitive_leak_corpus(
         for goal in doc.get("project_goals") or ():
             if len(str(goal).strip()) >= 12:
                 _add(f"{kind}_project_goal", str(goal))
+        if kind == "dec":
+            op_env = doc.get("operating_envelope")
+            if isinstance(op_env, Mapping):
+                for ek, ev_val in sorted(op_env.items()):
+                    ek_s = str(ek).strip()
+                    if len(ek_s) >= 8 and ek_s.lower() not in template_tokens:
+                        _add("dec_operating_envelope_key", ek_s)
+                    if isinstance(ev_val, str):
+                        ev_s = ev_val.strip()
+                        if len(ev_s) >= 8 and ev_s.lower() not in template_tokens:
+                            _add("dec_operating_envelope_val", ev_s)
+            bsf = doc.get("best_so_far")
+            if isinstance(bsf, Mapping):
+                for bk, bv in sorted(bsf.items()):
+                    bk_s = str(bk).strip().lower()
+                    if bk_s == "status":
+                        continue
+                    bv_s = str(bv).strip()
+                    min_len = 6 if bk_s == "run_id" else 10
+                    if len(bv_s) >= min_len and bv_s.lower() not in template_tokens:
+                        _add(f"dec_best_so_far_{bk_s}", bv_s)
+            reg_grad = doc.get("regime_graduation")
+            if isinstance(reg_grad, Sequence) and not isinstance(reg_grad, (str, bytes, bytearray)):
+                for item in reg_grad:
+                    if not isinstance(item, Mapping):
+                        continue
+                    sl_s = str(item.get("slice") or "").strip()
+                    if len(sl_s) >= 6 and sl_s.lower() not in template_tokens:
+                        _add("dec_regime_slice", sl_s)
+                    for rk, rv in sorted(item.items()):
+                        rk_s = str(rk).strip().lower()
+                        if rk_s in ("slice", "status"):
+                            continue
+                        rv_s = str(rv).strip()
+                        if len(rv_s) >= 12 and rv_s.lower() not in template_tokens:
+                            _add(f"dec_regime_{rk_s}", rv_s)
         if rel:
             fp = resolve_inside_root(rel, root, field="doc_path", source="AssuranceLeakGuard")
+            flat_keys = DEC_FLAT_MAPPING_KEYS if kind == "dec" else ()
             try:
-                parsed = parse_yaml_subset_frontmatter(fp.read_text(encoding="utf-8"), source=rel)
+                parsed = parse_yaml_subset_frontmatter(
+                    fp.read_text(encoding="utf-8"),
+                    source=rel,
+                    flat_mapping_keys=flat_keys,
+                )
             except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
                 raise SpecGuardError(f"[AssuranceLeakGuard] Cannot read spec document for leak screening: {rel}") from exc
             for ln in parsed.body.splitlines():
