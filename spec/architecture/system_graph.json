@@ -42,7 +42,7 @@
       "purpose": "Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`.",
       "depends_on": ["spec_engine", "ledger_engine"],
       "forbidden_deps": [],
-      "capabilities": [],
+      "capabilities": ["CAP-006"],
       "module_globs": ["sdid/cli.py"]
     }
   ]
