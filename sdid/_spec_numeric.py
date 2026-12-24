@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import re
+import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_yaml import SpecGuardError, ensure_path_inside_root, resolve_inside_root
@@ -544,3 +545,254 @@ def audit_schema_bounds_api_drift(
         )
 
     return violations
+
+
+def _extract_numeric_bounds(node: Mapping[str, Any]) -> Tuple[Optional[float], bool, Optional[float], bool]:
+    lower_val: Optional[float] = None
+    lower_excl = False
+    if "minimum" in node and _is_finite_number(node["minimum"]):
+        lower_val = float(node["minimum"])
+    elif "exclusiveMinimum" in node and _is_finite_number(node["exclusiveMinimum"]):
+        lower_val = float(node["exclusiveMinimum"])
+        lower_excl = True
+
+    upper_val: Optional[float] = None
+    upper_excl = False
+    if "maximum" in node and _is_finite_number(node["maximum"]):
+        upper_val = float(node["maximum"])
+    elif "exclusiveMaximum" in node and _is_finite_number(node["exclusiveMaximum"]):
+        upper_val = float(node["exclusiveMaximum"])
+        upper_excl = True
+    return lower_val, lower_excl, upper_val, upper_excl
+
+
+def _load_runtime_boundary_schemas(
+    repo_root: Path,
+    command: Sequence[str],
+    errors: List[str],
+) -> List[Tuple[str, Optional[str], Dict[str, Any]]]:
+    """Execute `spec.runtime_schema_command` and parse exported JSON Schema object(s) fail-closed."""
+    cmd = [str(tok) for tok in command if str(tok).strip()]
+    if not cmd:
+        return []
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(f"[SpecBoundaryNumericBounds] runtime_schema_command failed: {exc}")
+        return []
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        errors.append(
+            f"[SpecBoundaryNumericBounds] runtime_schema_command exited with code {proc.returncode}: {detail}"
+        )
+        return []
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        errors.append(f"[SpecBoundaryNumericBounds] runtime_schema_command emitted invalid JSON: {exc}")
+        return []
+
+    out: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
+    if isinstance(payload, list):
+        for idx, item in enumerate(payload):
+            if isinstance(item, dict):
+                label = str(item.get("title") or f"runtime_schema[{idx}]")
+                spec_ref = str(item["x-spec-schema"]).strip() if isinstance(item.get("x-spec-schema"), str) else None
+                out.append((label, spec_ref, item))
+        return out
+    if not isinstance(payload, dict):
+        errors.append("[SpecBoundaryNumericBounds] runtime_schema_command must emit a JSON object or list of schemas")
+        return []
+
+    if isinstance(payload.get("schemas"), list):
+        for idx, entry in enumerate(payload["schemas"]):
+            if isinstance(entry, dict) and isinstance(entry.get("schema"), dict):
+                label = str(entry.get("name") or entry["schema"].get("title") or f"runtime_schema[{idx}]")
+                spec_ref = entry.get("spec_schema") or entry["schema"].get("x-spec-schema")
+                out.append((label, str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None, entry["schema"]))
+            elif isinstance(entry, dict):
+                label = str(entry.get("title") or f"runtime_schema[{idx}]")
+                spec_ref = entry.get("x-spec-schema")
+                out.append((label, str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None, entry))
+        return out
+
+    if any(k in payload for k in ("properties", "type", "$schema", "$defs", "definitions")):
+        label = str(payload.get("title") or "runtime_schema")
+        spec_ref = payload.get("x-spec-schema")
+        out.append((label, str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None, payload))
+        return out
+
+    for key, val in sorted(payload.items()):
+        if isinstance(val, dict):
+            spec_ref = val.get("x-spec-schema")
+            if not (isinstance(spec_ref, str) and spec_ref.strip()) and str(key).endswith(".schema.json"):
+                spec_ref = str(key)
+            out.append((str(key), str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None, val))
+    return out
+
+
+def audit_boundary_schemas_and_parity(
+    spec_path: Path,
+    repo_root: Path,
+    spec_rel: str,
+    cfg: ProjectConfig,
+    errors: List[str],
+    *,
+    enforce_bounds: Optional[bool] = None,
+    enforce_units: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Validate exported runtime/boundary JSON Schemas and verify spec-to-boundary bounds parity (`rwalsh849/rule0-sdid#7`)."""
+    raw_boundary_paths = tuple(getattr(cfg.spec, "boundary_schemas", ()) or ())
+    raw_cmd = tuple(getattr(cfg.spec, "runtime_schema_command", ()) or ())
+    if not raw_boundary_paths and not raw_cmd:
+        return {"checked_boundary_schemas": 0, "checked_properties": 0, "parity_checked": 0}
+
+    do_bounds = (
+        bool(enforce_bounds)
+        if enforce_bounds is not None
+        else (bool(getattr(cfg.spec, "enforce_numeric_bounds", False)) or bool(raw_boundary_paths or raw_cmd))
+    )
+    do_units = (
+        bool(enforce_units)
+        if enforce_units is not None
+        else bool(getattr(cfg.spec, "enforce_si_units", False))
+    )
+    ratchet_rel = getattr(cfg.spec, "numeric_audit_ratchet", None)
+    bounds_allow, units_allow = load_numeric_audit_ratchet(repo_root, ratchet_rel, errors)
+
+    spec_schemas_by_rel: Dict[str, Dict[str, Any]] = {}
+    spec_schemas_by_name: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    spec_schemas_by_title: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    schemas_dir = spec_path / "schemas"
+    if schemas_dir.is_dir():
+        for sf in sorted(schemas_dir.glob("*.schema.json")):
+            try:
+                resolved_sf, sf_rel = ensure_path_inside_root(sf, repo_root, source=f"{spec_rel}/schemas/{sf.name}")
+                sf_obj = json.loads(resolved_sf.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, SpecGuardError):  # rule0-ok: invalid spec schema already caught by validate_schemas
+                continue
+            if isinstance(sf_obj, dict):
+                spec_schemas_by_rel[sf_rel] = sf_obj
+                spec_schemas_by_name[sf.name] = (sf_rel, sf_obj)
+                if isinstance(sf_obj.get("title"), str) and sf_obj["title"].strip():
+                    spec_schemas_by_title[sf_obj["title"].strip()] = (sf_rel, sf_obj)
+
+    boundary_entries: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
+    for raw_b in raw_boundary_paths:
+        try:
+            bp = resolve_inside_root(raw_b, repo_root, field="spec.boundary_schemas", source="config")
+        except SpecGuardError as exc:
+            errors.append(f"[SpecBoundaryNumericBounds] {exc}")
+            continue
+        if not bp.is_file():
+            errors.append(f"[SpecBoundaryNumericBounds] Configured boundary schema does not exist: {raw_b!r}")
+            continue
+        try:
+            b_obj = json.loads(bp.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            errors.append(f"[SpecBoundaryNumericBounds] Failed parsing boundary schema {raw_b!r}: {exc}")
+            continue
+        if not isinstance(b_obj, dict):
+            errors.append(f"[SpecBoundaryNumericBounds] Boundary schema {raw_b!r} must contain a JSON object")
+            continue
+        spec_ref = b_obj.get("x-spec-schema")
+        boundary_entries.append(
+            (
+                bp.relative_to(repo_root.resolve()).as_posix(),
+                str(spec_ref).strip() if isinstance(spec_ref, str) and spec_ref.strip() else None,
+                b_obj,
+            )
+        )
+
+    if raw_cmd:
+        boundary_entries.extend(_load_runtime_boundary_schemas(repo_root, raw_cmd, errors))
+
+    checked_props = 0
+    parity_checked = 0
+    for label, explicit_spec_ref, b_obj in boundary_entries:
+        b_nodes = _iter_numeric_schema_nodes(b_obj)
+        b_nodes_map = {ptr: node for ptr, node in b_nodes}
+
+        for ptr, node in b_nodes:
+            checked_props += 1
+            key = f"{label}:{ptr}"
+            if do_bounds and key not in bounds_allow:
+                for b_err in _validate_single_numeric_node_bounds(key, node):
+                    errors.append(b_err.replace("[SpecNumericBounds]", "[SpecBoundaryNumericBounds]", 1))
+            if do_units and key not in units_allow:
+                for u_err in _validate_single_numeric_node_unit(key, node):
+                    errors.append(u_err.replace("[SpecSIUnit]", "[SpecBoundarySIUnit]", 1))
+
+        matched_spec: Optional[Tuple[str, Dict[str, Any]]] = None
+        if explicit_spec_ref:
+            if explicit_spec_ref in spec_schemas_by_rel:
+                matched_spec = (explicit_spec_ref, spec_schemas_by_rel[explicit_spec_ref])
+            elif Path(explicit_spec_ref).name in spec_schemas_by_name:
+                matched_spec = spec_schemas_by_name[Path(explicit_spec_ref).name]
+            else:
+                errors.append(
+                    f"[SpecSchemaCodeBoundsDrift] Boundary schema {label!r} declares x-spec-schema={explicit_spec_ref!r} "
+                    "which does not match any spec/schemas/*.schema.json"
+                )
+        else:
+            b_title = str(b_obj.get("title") or "").strip()
+            if Path(label).name in spec_schemas_by_name:
+                matched_spec = spec_schemas_by_name[Path(label).name]
+            elif b_title and b_title in spec_schemas_by_title:
+                matched_spec = spec_schemas_by_title[b_title]
+
+        if matched_spec is None:
+            continue
+        spec_schema_rel, spec_obj = matched_spec
+        parity_checked += 1
+        for ptr, s_node in _iter_numeric_schema_nodes(spec_obj):
+            if "const" in s_node or "enum" in s_node:
+                continue
+            s_min, s_min_excl, s_max, s_max_excl = _extract_numeric_bounds(s_node)
+            if s_min is None and s_max is None:
+                continue
+            b_node = b_nodes_map.get(ptr)
+            if b_node is None:
+                continue
+            b_min, b_min_excl, b_max, b_max_excl = _extract_numeric_bounds(b_node)
+            if s_min is not None:
+                if b_min is None:
+                    errors.append(
+                        f"[SpecSchemaCodeBoundsDrift] {label}:{ptr} dropped lower bound declared in {spec_schema_rel} (spec lower={s_min})"
+                    )
+                elif b_min < s_min or (b_min == s_min and s_min_excl and not b_min_excl):
+                    errors.append(
+                        f"[SpecSchemaCodeBoundsDrift] {label}:{ptr} widened lower bound ({b_min}, excl={b_min_excl}) "
+                        f"beyond {spec_schema_rel} ({s_min}, excl={s_min_excl})"
+                    )
+            if s_max is not None:
+                if b_max is None:
+                    errors.append(
+                        f"[SpecSchemaCodeBoundsDrift] {label}:{ptr} dropped upper bound declared in {spec_schema_rel} (spec upper={s_max})"
+                    )
+                elif b_max > s_max or (b_max == s_max and s_max_excl and not b_max_excl):
+                    errors.append(
+                        f"[SpecSchemaCodeBoundsDrift] {label}:{ptr} widened upper bound ({b_max}, excl={b_max_excl}) "
+                        f"beyond {spec_schema_rel} ({s_max}, excl={s_max_excl})"
+                    )
+            if do_units:
+                s_unit = s_node.get("x-si-unit") if "x-si-unit" in s_node else s_node.get("unit")
+                b_unit = b_node.get("x-si-unit") if "x-si-unit" in b_node else b_node.get("unit")
+                if isinstance(s_unit, str) and s_unit.strip() and isinstance(b_unit, str) and b_unit.strip():
+                    if s_unit.strip() != b_unit.strip():
+                        errors.append(
+                            f"[SpecSchemaCodeBoundsDrift] {label}:{ptr} unit {b_unit!r} mismatches {spec_schema_rel} unit {s_unit!r}"
+                        )
+
+    return {
+        "checked_boundary_schemas": len(boundary_entries),
+        "checked_properties": checked_props,
+        "parity_checked": parity_checked,
+    }
