@@ -206,11 +206,32 @@
         "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_cross_repo_contract_lock_export_and_verify",
         "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_governed_contract_lifecycle_option_a_gate_and_context_blast_radius"
       ]
+    },
+    {
+      "contracts": [],
+      "decisions": [],
+      "id": "CAP-006",
+      "negative_verification_tests": [
+        "tests/test_cli.py::TestSdidCliAndConfig::test_cli_version_and_standalone_dispatch"
+      ],
+      "owner_node": "cli_entrypoint",
+      "path": "spec/capabilities/CAP-006.md",
+      "schemas": [],
+      "source_issues": [
+        "rwalsh849/rule0-sdid#23"
+      ],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "adapter",
+      "title": "Standalone Unified SDID CLI Entrypoint",
+      "verification_tests": [
+        "tests/test_cli.py::TestSdidCliAndConfig::test_cli_version_and_standalone_dispatch"
+      ]
     }
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 5,
+    "issue_count": 6,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -225,6 +246,12 @@
         "decisions": [
           "DEC-004"
         ]
+      },
+      "rwalsh849/rule0-sdid#23": {
+        "capabilities": [
+          "CAP-006"
+        ],
+        "decisions": []
       },
       "rwalsh849/rule0-sdid#3": {
         "capabilities": [
@@ -252,6 +279,7 @@
     "source_issues": [
       "rwalsh849/rule0-sdid#1",
       "rwalsh849/rule0-sdid#13",
+      "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",
       "rwalsh849/rule0-sdid#4",
       "rwalsh849/rule0-sdid#8"
@@ -453,7 +481,9 @@
   ],
   "nodes": [
     {
-      "capabilities": [],
+      "capabilities": [
+        "CAP-006"
+      ],
       "depends_on": [
         "spec_engine",
         "ledger_engine"

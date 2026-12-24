@@ -26,7 +26,7 @@ class TestSdidCliAndConfig(unittest.TestCase):
         with redirect_stderr(err_buf):
             rc_bad = cli_main(["unknown-cmd"])
         self.assertEqual(rc_bad, 2)
-        self.assertIn("Unknown sdid subcommand", err_buf.getvalue())
+        self.assertIn("ERROR: Unknown sdid subcommand", err_buf.getvalue())
 
     def test_loads_sdid_json_and_rule0_json_with_plugins_sdid_overlay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
