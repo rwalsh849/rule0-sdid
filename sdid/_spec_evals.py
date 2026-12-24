@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_brownfield import match_module_glob
@@ -599,10 +600,16 @@ def validate_eval_decision_cross_links(
                 )
 
 
-def _load_latest_ledger_runs_by_suite(root: Path, cfg: ProjectConfig) -> Dict[str, Dict[str, Any]]:
-    """Load the latest matching ledger entry per `eval_suite` (best-effort across configured/default ledgers)."""
+def _load_latest_ledger_runs_by_suite(
+    root: Path,
+    cfg: ProjectConfig,
+    *,
+    warnings: Optional[List[str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Load the latest matching ledger entry per `eval_suite`, recording unreadable/corrupt ledger diagnostics."""
     from sdid.ledger import load_ledger_entries
 
+    resolved_root = root.resolve()
     candidates: List[Path] = []
     seen: Set[Path] = set()
     raw_paths = list(cfg.spec.ledger_paths)
@@ -624,7 +631,16 @@ def _load_latest_ledger_runs_by_suite(root: Path, cfg: ProjectConfig) -> Dict[st
     for lp in candidates:
         try:
             rows = load_ledger_entries(lp)
-        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            try:
+                lp_rel = lp.relative_to(resolved_root).as_posix()
+            except ValueError:
+                lp_rel = str(lp)
+            err_msg = f"[SpecLedgerUnreadable] {lp_rel}: unreadable or corrupt ledger ({exc})"
+            if warnings is not None:
+                warnings.append(err_msg)
+            else:
+                print(f"WARNING: {err_msg}", file=sys.stderr)
             continue
         for row in rows:
             suite = str(row.get("eval_suite") or "").strip()
@@ -670,7 +686,8 @@ def analyze_stale_decisions(
         if sup:
             superseded_evals[str(sup)] = eid
 
-    latest_runs_by_suite = _load_latest_ledger_runs_by_suite(root, cfg)
+    ledger_warnings: List[str] = []
+    latest_runs_by_suite = _load_latest_ledger_runs_by_suite(root, cfg, warnings=ledger_warnings)
 
     # First pass: compute intrinsic per-decision state (below_goal, stale, provisional/needs_data)
     intrinsic: Dict[str, Dict[str, Any]] = {}
@@ -803,6 +820,7 @@ def analyze_stale_decisions(
         "counts": {k: len(v) for k, v in buckets.items()},
         "decisions": [intrinsic[did] for did in sorted(intrinsic)],
         "buckets": buckets,
+        "warnings": ledger_warnings,
     }
 
 
@@ -1053,8 +1071,12 @@ def audit_research_to_engineering_graduation(
         return {"ok": True, "errors": [], "track_graduations": []}
     try:
         base_graph = json.loads(base_graph_text)
-    except (ValueError, json.JSONDecodeError):
-        return {"ok": True, "errors": [], "track_graduations": []}
+    except (ValueError, json.JSONDecodeError) as exc:
+        errors = [
+            f"[SpecResearchGraduation] Base system_graph.json at {base_ref} is malformed JSON ({exc}); "
+            "cannot verify research -> engineering graduation"
+        ]
+        return {"ok": False, "errors": errors, "track_graduations": []}
     if not isinstance(base_graph, dict) or not isinstance(base_graph.get("nodes"), list):
         return {"ok": True, "errors": [], "track_graduations": []}
 
@@ -1304,9 +1326,10 @@ def audit_probe_to_production_distillation(
     }
     staleness = analyze_stale_decisions(root, validated, cfg)
     stale_by_id = {d["id"]: d for d in staleness["decisions"]}
-    latest_runs_by_suite = _load_latest_ledger_runs_by_suite(root, cfg)
+    ledger_errors: List[str] = []
+    latest_runs_by_suite = _load_latest_ledger_runs_by_suite(root, cfg, warnings=ledger_errors)
 
-    violations: List[str] = []
+    violations: List[str] = list(ledger_errors)
     checked_pairs: Set[Tuple[str, str]] = set()
     for rel_p, probe_related in candidate_new_modules:
         owning_nodes = sorted(

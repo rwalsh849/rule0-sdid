@@ -31,3 +31,7 @@ jobs:
         run: |
           python3 -m sdid.cli version
           python3 -m sdid.cli spec --repo-root . --check --check-index-fresh
+      - name: Run Rule 0 structural guard
+        run: |
+          python3 -m pip install --no-cache-dir --no-deps --quiet "rule0>=1.0.0"
+          rule0 guard --repo-root . --check --no-cache

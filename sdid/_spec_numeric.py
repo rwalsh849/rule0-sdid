@@ -356,7 +356,10 @@ def audit_schema_numeric_bounds_and_units(
                 schema_file, repo_root, source=f"{spec_rel}/schemas/{schema_file.name}"
             )
             obj = json.loads(resolved_schema.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SpecGuardError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SpecGuardError) as exc:
+            errors.append(
+                f"[SpecSchemaNumeric] {spec_rel}/schemas/{schema_file.name}: unreadable or invalid JSON ({exc})"
+            )
             continue
         if not isinstance(obj, dict):
             continue
@@ -457,13 +460,21 @@ def audit_spec_markdown_numeric_units(
     return checked_docs
 
 
-def _extract_schema_numeric_signature(schema_text: Optional[str]) -> Dict[str, Dict[str, Any]]:
+def _extract_schema_numeric_signature(
+    schema_text: Optional[str],
+    *,
+    errors: Optional[List[str]] = None,
+    source: str = "schema",
+) -> Dict[str, Dict[str, Any]]:
     if not schema_text:
         return {}
     try:
         obj = json.loads(schema_text)
-    except (ValueError, json.JSONDecodeError):
-        return {}
+    except (ValueError, json.JSONDecodeError) as exc:
+        if errors is not None:
+            errors.append(f"[SpecBoundsDrift] {source}: malformed JSON ({exc})")
+            return {}
+        raise SpecGuardError(f"[SpecBoundsDrift] {source}: malformed JSON ({exc})") from exc
     if not isinstance(obj, dict):
         return {}
     sig: Dict[str, Dict[str, Any]] = {}
@@ -491,14 +502,15 @@ def audit_schema_bounds_api_drift(
     schema_prefix = f"{spec_rel}/schemas/"
     changed_bound_keys: List[Tuple[str, str]] = []
     modified_strict_keys: Set[str] = set()
+    violations: List[str] = []
 
     for status, old_p, new_p in diff_entries:
         if status == "D" or not new_p.startswith(schema_prefix) or not new_p.endswith(".schema.json"):
             continue
         new_text = git_show_fn(root, "HEAD", new_p)
         old_text = git_show_fn(root, merge_base, old_p) if old_p is not None else None
-        new_sig = _extract_schema_numeric_signature(new_text)
-        old_sig = _extract_schema_numeric_signature(old_text)
+        new_sig = _extract_schema_numeric_signature(new_text, errors=violations, source=f"HEAD:{new_p}")
+        old_sig = _extract_schema_numeric_signature(old_text, errors=violations, source=f"{merge_base}:{old_p}")
         for ptr, new_meta in sorted(new_sig.items()):
             old_meta = old_sig.get(ptr)
             if old_meta != new_meta:
@@ -507,7 +519,6 @@ def audit_schema_bounds_api_drift(
                 if old_meta is not None:
                     changed_bound_keys.append((new_p, ptr))
 
-    violations: List[str] = []
     # Modified or newly added properties cannot hide behind brownfield numeric_audit_ratchet!
     if modified_strict_keys:
         spec_path = (root / spec_rel).resolve()

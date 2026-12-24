@@ -13,6 +13,8 @@ import unittest
 from sdid._spec_evals import (
     analyze_design_maturity,
     analyze_stale_decisions,
+    audit_probe_to_production_distillation,
+    audit_research_to_engineering_graduation,
     compute_watch_paths_sha256,
     parse_goal_constraint,
 )
@@ -821,6 +823,48 @@ class TestTwinLoopDesignDevelopment(unittest.TestCase):
             (only_cache / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"\x00\x01")
             (only_cache / "orphan.pyo").write_bytes(b"\x02\x03")
             self.assertIsNone(compute_watch_paths_sha256(root, ["only_cache"]))
+
+    def test_corrupt_ledger_surfaces_diagnostics_and_malformed_base_graph_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=True)
+            cfg = load_config(root)
+            validated = validate_spec(root)
+            self.assertTrue(validated["ok"], validated["errors"])
+
+            # 1. Corrupt ledger JSONL records an explicit [SpecLedgerUnreadable] warning instead of silent skip.
+            (root / "experiments" / "ledger.jsonl").write_text("{corrupt-json\n", encoding="utf-8")
+            stale = analyze_stale_decisions(root, validated, cfg)
+            self.assertTrue(
+                any("[SpecLedgerUnreadable]" in w and "ledger.jsonl" in w for w in stale.get("warnings", [])),
+                stale,
+            )
+
+            # 2. Probe-to-production distillation fails closed when configured ledger is corrupt.
+            distill_viols = audit_probe_to_production_distillation(
+                root,
+                validated,
+                cfg,
+                diff_entries=[("A", None, "src/ml/new_mod.py")],
+            )
+            self.assertTrue(
+                any("[SpecLedgerUnreadable]" in v for v in distill_viols),
+                distill_viols,
+            )
+
+            # 3. Malformed base_graph_text fails closed in research -> engineering graduation audit.
+            grad = audit_research_to_engineering_graduation(
+                root,
+                validated,
+                cfg,
+                base_graph_text="{not valid json",
+                base_ref="origin/main",
+            )
+            self.assertFalse(grad["ok"])
+            self.assertTrue(
+                any("[SpecResearchGraduation]" in e and "malformed JSON" in e for e in grad["errors"]),
+                grad,
+            )
 
 
 if __name__ == "__main__":

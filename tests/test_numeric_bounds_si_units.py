@@ -10,6 +10,12 @@ import subprocess
 import tempfile
 import unittest
 
+from sdid._spec_numeric import (
+    _extract_schema_numeric_signature,
+    audit_schema_bounds_api_drift,
+    audit_schema_numeric_bounds_and_units,
+)
+from sdid._spec_yaml import SpecGuardError
 from sdid.config import load_config
 from sdid.spec import (
     audit_spec_api_drift,
@@ -320,6 +326,66 @@ class TestNumericBoundsAndSIUnits(unittest.TestCase):
 
             viols_ok = audit_spec_api_drift(root, base_ref="main")
             self.assertEqual(viols_ok, [])
+
+    def test_malformed_and_escaping_schema_files_fail_closed_in_numeric_audits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            _write_robotics_repo(root, enforce_bounds=True, enforce_units=True)
+            cfg = load_config(root)
+
+            # 1. Malformed JSON schema file fails closed with [SpecSchemaNumeric].
+            (root / "spec" / "schemas" / "broken.schema.json").write_text("{not-json", encoding="utf-8")
+            errs_malformed: list[str] = []
+            audit_schema_numeric_bounds_and_units(root / "spec", root, "spec", cfg, errs_malformed)
+            self.assertTrue(
+                any("[SpecSchemaNumeric]" in e and "broken.schema.json" in e for e in errs_malformed),
+                errs_malformed,
+            )
+            (root / "spec" / "schemas" / "broken.schema.json").unlink()
+
+            # 2. Root-escaping symlink schema file fails closed with [SpecSchemaNumeric].
+            outside = base / "outside.schema.json"
+            outside.write_text('{"type": "object", "properties": {}}', encoding="utf-8")
+            escape_link = root / "spec" / "schemas" / "escape.schema.json"
+            escape_link.symlink_to(outside)
+            errs_escape: list[str] = []
+            audit_schema_numeric_bounds_and_units(root / "spec", root, "spec", cfg, errs_escape)
+            self.assertTrue(
+                any("[SpecSchemaNumeric]" in e and "escape.schema.json" in e for e in errs_escape),
+                errs_escape,
+            )
+            escape_link.unlink()
+
+            # 3. Malformed base or HEAD schema JSON fails closed with [SpecBoundsDrift].
+            with self.assertRaises(SpecGuardError):
+                _extract_schema_numeric_signature("{not-json", source="test.schema.json")
+
+            def _fake_git_show(_root: Path, rev: str, rel: str) -> str:
+                if rev == "HEAD":
+                    return json.dumps(
+                        {
+                            "type": "object",
+                            "properties": {
+                                "max_velocity": {"type": "number", "minimum": 0.0, "maximum": 15.0, "x-si-unit": "m/s"}
+                            },
+                        }
+                    )
+                return "{corrupt-base-json"
+
+            drift_viols = audit_schema_bounds_api_drift(
+                root,
+                cfg,
+                spec_rel="spec",
+                diff_entries=[("M", "spec/schemas/controller.schema.json", "spec/schemas/controller.schema.json")],
+                git_show_fn=_fake_git_show,
+                merge_base="abc1234",
+            )
+            self.assertTrue(
+                any("[SpecBoundsDrift]" in v and "malformed JSON" in v for v in drift_viols),
+                drift_viols,
+            )
 
 
 if __name__ == "__main__":
