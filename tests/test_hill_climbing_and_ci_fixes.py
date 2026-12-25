@@ -446,6 +446,52 @@ class TestSdidCiAndHillClimbing(unittest.TestCase):
             assert pack_ok is not None
             self.assertTrue(pack_ok["pillar_design"]["api_drift"]["ok"], pack_ok["pillar_design"]["api_drift"])
 
+            # Citing an already-accepted DEC-001 via Spec-Ref MUST NOT waive [SpecApiDrift]
+            _git(repo, "checkout", "-b", "feat/accepted-ref-bypass", "main")
+            (repo / "src" / "core.py").write_text(
+                "DEFAULT_LIMIT = 99\n\ndef run_core() -> int:\n    return DEFAULT_LIMIT\n",
+                encoding="utf-8",
+            )
+            _commit_all(repo, "feat: bump DEFAULT_LIMIT\n\nSpec-Ref: DEC-001")
+            verify_bypass = plugin.on_verify(repo, cfg, staged=False, base_ref="main", use_cache=False)
+            assert verify_bypass is not None
+            self.assertFalse(verify_bypass["ok"])
+            self.assertTrue(any("[SpecApiDrift]" in v for v in verify_bypass["violations"]), verify_bypass["violations"])
+
+            # Stage-2 spec_first commit citing an active Stage-1 provisional DEC-002 on the touched node passes
+            _git(repo, "checkout", "-b", "spec/stage1-provisional", "main")
+            (repo / "spec" / "capabilities" / "CAP-001.md").write_text(
+                (repo / "spec" / "capabilities" / "CAP-001.md")
+                .read_text(encoding="utf-8")
+                .replace("decisions: [DEC-001]", "decisions: [DEC-001, DEC-002]"),
+                encoding="utf-8",
+            )
+            (repo / "spec" / "decisions" / "DEC-002.md").write_text(
+                "---\n"
+                "id: DEC-002\n"
+                "title: Provisional Stage-1 Spec\n"
+                "status: provisional\n"
+                "evidence_refs: [test:tests/test_core.py]\n"
+                "reopen_triggers: ['Scale shifts']\n"
+                "anti_specs: ['Never skip checks']\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: []\n"
+                "source_prs: []\n"
+                "---\n\n"
+                "## Context & Evidence\nStage 1.\n\n"
+                "## Decision\nAuthorize Stage 2.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNever skip checks.\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(compile_index(repo, config=cfg)["ok"])
+            stage1_sha = _commit_all(repo, "docs(spec): stage-1 provisional DEC-002")
+            _git(repo, "checkout", "-b", "feat/stage2-impl", stage1_sha)
+            (repo / "src" / "helper.py").write_text("def stage2_helper() -> int:\n    return 2\n", encoding="utf-8")
+            _commit_all(repo, "feat: implement DEC-002\n\nSpec-Ref: DEC-002")
+            verify_s2 = plugin.on_verify(repo, cfg, staged=False, base_ref=stage1_sha, use_cache=False)
+            assert verify_s2 is not None
+            self.assertTrue(verify_s2["ok"], verify_s2["violations"])
+
     # ------------------------------------------------------------------
     # Issue #34: brownfield env_provenance ratchet + suite/champion + --hill-climb
     # ------------------------------------------------------------------
