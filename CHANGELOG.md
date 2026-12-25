@@ -2,28 +2,32 @@
 
 All notable changes to `sdid` are documented in this file.
 
-## Unreleased
+## 0.6.0 (2026-12-25)
+
+Review-pack train-aware fix, gitignored `evidence_refs` rejection, local-vs-CI `[SpecApiDrift]` parity, brownfield `env_provenance` / dirty-tree ratchet, champion-aware suite/phase ledger resolution, mechanical `--hill-climb` analyzers, and hard-negative mining holdout-isolation & recall-collapse guards (PR #35, closes #32, #33, #34).
 
 ### Fixed
-- **Missing Review-Pack Helpers in Train-Aware `spec_first` Audit (`sdid/_spec_review_pillars.py` — closes #32):** Defined `collect_diff_name_status` and `is_under_any_dir_prefix` in `sdid/_spec_review_pillars.py`, fixing `NameError` crashes in `_audit_spec_first_train_aware()` on multi-commit / `--no-ff` merge-train PRs.
-- **Ledger Suite/Champion Resolution in Twin-Loop Evaluators (`sdid/_spec_evals.py` — closes #34):** Resolved ledger rows by `best_so_far.run_id`, `eval_suite`/`suite`, and `phase` fallback using `flatten_numeric_metrics()` for nested metrics, and prioritized `promoted` / non-`rejected_dead_end` rows so negative experiments never clobber active champions.
+- **Missing Review-Pack Helpers in Train-Aware `spec_first` Audit (`sdid/_spec_review_pillars.py` — PR #35, closes #32):** Defined `collect_diff_name_status` and `is_under_any_dir_prefix` in `sdid/_spec_review_pillars.py`, fixing `NameError` crashes in `_audit_spec_first_train_aware()` on multi-commit / `--no-ff` merge-train PRs.
+- **Ledger Suite/Champion Resolution in Twin-Loop Evaluators (`sdid/_spec_evals.py` — PR #35, closes #34):** Resolved ledger rows by `best_so_far.run_id`, `eval_suite`/`suite`, and `phase` fallback using `flatten_numeric_metrics()` for nested metrics, and prioritized `promoted` / non-`rejected_dead_end` rows so negative experiments never clobber active champions.
+- **Stage-2 `Spec-Ref` Provisional-Spec Recognition in `audit_spec_api_drift` (`sdid/_spec_diff_audits.py` — PR #35, refs #33):** Honored `spec_first` Stage-2 commits citing an active node-linked `provisional` `DEC-*` or `draft` `CAP-*` via `Spec-Ref:` while keeping `accepted` specs and uncited diffs strictly fail-closed.
 
 ### Added
-- **Gitignored `evidence_refs` Rejection & Local-vs-CI `[SpecApiDrift]` Parity (`sdid/_spec_decision_meta.py`, `sdid/rule0_plugin.py` — closes #33):**
+- **Gitignored `evidence_refs` Rejection & Local-vs-CI `[SpecApiDrift]` Parity (`sdid/_spec_decision_meta.py`, `sdid/rule0_plugin.py` — PR #35, closes #33):**
   - `validate_decision_evidence_refs()` fails closed when a `doc:`/`test:`/`audit:` reference points to a `.gitignore`d untracked file inside a Git repository, catching local-only references before they break clean CI checkouts.
   - `SdidPlugin.on_verify()` now runs `audit_spec_api_drift()` when `base_ref` is available (non-staged), closing the local `rule0 verify` vs CI `PR Review Pack` `[SpecApiDrift]` mismatch.
-- **Brownfield `env_provenance` / Dirty-Tree Ratchet & Mechanical `--hill-climb` Analyzers (`sdid/config.py`, `sdid/ledger.py`, `sdid/_spec_evals.py`, `sdid/_spec_snapshot.py`, `sdid/_spec_validators.py`, `sdid/spec.py`, `sdid/rule0_plugin.py` — closes #34):**
+- **Brownfield `env_provenance` / Dirty-Tree Ratchet & Mechanical `--hill-climb` Analyzers (`sdid/config.py`, `sdid/ledger.py`, `sdid/_ledger_hill_climb.py`, `sdid/_spec_evals.py`, `sdid/_spec_snapshot.py`, `sdid/_spec_validators.py`, `sdid/spec.py`, `sdid/rule0_plugin.py` — PR #35, closes #34):**
   - Added opt-in `LedgerConfig` brownfield grandfathering & scoping fields (`env_provenance_legacy_run_ids`, `env_provenance_required_phases`, `env_provenance_exempt_phases`, `env_provenance_required_run_kinds`, `env_provenance_exempt_run_kinds`, `forbid_dirty_tree_legacy_run_ids`) and matching CLI flags on `sdid ledger --verify`, while always verifying any `env_provenance` block that *is* present fail-closed against tampering.
   - Verified non-`unverified` `best_so_far.run_id` entries against configured ledgers during `validate_spec(..., verify_ledger=True)` and rejected `best_so_far.status == "meets_goal"` citing `rejected_dead_end` runs.
   - Added `sdid spec --hill-climb [--node <id>] [--stagnation-threshold N] [--fail-on-goal-gap] [--json]` and standalone `sdid ledger --ledger <path> --hill-climb [--suite S] [--phase P] [--objective O] [--goal G]` to evaluate promotion candidates (`project_goals`, `objective`, `tie_breaker`, `min_margin`, `split_audit`, `hard_negative_audit`, `ENV_DRIFT`) and flag capacity-wall stagnation streaks (`ML_HILL_CLIMBING.md` §4), plus `SdidPlugin.on_advise()` hill-climbing advisories.
-  - **Hard-Negative Mining Provenance & Recall-Collapse Guards (`sdid/split_audit.py`, `sdid/ledger.py`, `sdid/_spec_evals.py`, `standards/ML_HILL_CLIMBING.md` §6 — closes #34):**
+  - **Hard-Negative Mining Provenance & Recall-Collapse Guards (`sdid/split_audit.py`, `sdid/ledger.py`, `sdid/_spec_evals.py`, `standards/ML_HILL_CLIMBING.md` §6 — PR #35, closes #34):**
     - Added canonical SHA-256 `audit_hard_negative_mining()` / `verify_hard_negative_audit_block()` and `sdid split-audit --mined-manifest ... --eval-manifest ...` verifying train-only mining provenance (`source_split` not eval/holdout, `mined_from_groups ∩ eval_groups == ∅`, zero content/perceptual hash overlaps, `mining_round`, and `negative_ratio`); verified fail-closed whenever `hard_negative_audit` is present on ledger rows.
     - Added opt-in `EVAL-*.md` fields `hard_negative_metrics`, `positive_anchor_metrics`, `max_anchor_regression`, and `requires_hard_negative_audit` so `sdid spec --hill-climb` mechanically blocks candidates exhibiting `recall_collapse_on_hn_mining`, `positive_anchor_regression`, or missing/invalid `hard_negative_audit`.
 
 ### Upgrade Notes
-- **Backwards-compatible for classic & Twin-Loop SDID repositories:** All new `LedgerConfig` scoping keys default to `()`, and classic SDID repositories produce byte-identical compiled `spec_graph.json` and `SPEC_INDEX.md`.
+- **Backwards-compatible minor release (`0.5.1` → `0.6.0`):** All new `LedgerConfig` scoping keys default to `()`, all new `EVAL-*` hard-negative fields are strictly opt-in, and classic SDID repositories produce byte-identical compiled `spec_graph.json` and `SPEC_INDEX.md`.
 - Repositories with `.gitignore`d untracked files referenced by `DEC-*.md` `doc:`/`test:`/`audit:` `evidence_refs` will now fail closed locally before CI breaks; replace those refs with tracked files or `run:`/`issue:`/`pr:` references.
 - `rule0 verify` (non-staged with a `base_ref`) now surfaces `[SpecApiDrift]` violations locally matching CI `PR Review Pack`.
+- Upgrade via `pip install -U "rule0-sdid==0.6.0"` (or `pip install -U "rule0[sdid]==1.4.1" "rule0-sdid>=0.6.0"` / `git -C .sdid fetch --tags && git -C .sdid checkout v0.6.0`).
 
 ## 0.5.1 (2026-12-24)
 
