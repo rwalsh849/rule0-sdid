@@ -56,6 +56,7 @@ from sdid._spec_evals import (
     render_hill_climbing_markdown,
     render_stale_decisions_markdown,
     validate_eval_decision_cross_links,
+    validate_eval_warmstart_exports,
     validate_evals,
 )
 from sdid._spec_numeric import (
@@ -229,6 +230,14 @@ def validate_spec(
 
     validate_cross_links(nodes_by_id, caps, decs, errors)
     validate_eval_decision_cross_links(decs, evals, errors)
+    validate_eval_warmstart_exports(
+        root,
+        decs,
+        evals,
+        cfg,
+        errors,
+        explicit_ledger_files=ledger_files,
+    )
     governed_contracts, contract_blast_radius = validate_governed_contracts(
         spec_path, root, spec_rel, nodes_by_id, schemas_by_path, caps, errors
     )
