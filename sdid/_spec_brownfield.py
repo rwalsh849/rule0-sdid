@@ -157,7 +157,7 @@ def validate_brownfield_spec_ratchet(
         errors.append(
             f"[SpecUnspecdNodeCap] system_graph.json has {len(unspecd_governed)} unspec'd governed "
             f"node(s) {unspecd_governed} exceeding spec.unspecd_node_cap={cap_limit} "
-            "(distill CAP-* specs via `rule0 spec --scaffold-missing-caps`, never raise the cap)"
+            "(distill CAP-* specs via `sdid spec --scaffold-missing-caps`, never raise the cap)"
         )
 
 
@@ -419,7 +419,7 @@ def build_spec_first_unspecd_advice(
     if cap_limit is not None and count < cap_limit:
         suggestion = (
             f"Lower `spec.unspecd_node_cap` from {cap_limit} to {count}"
-            + (" (all governed nodes now own CAP-* specs!)." if count == 0 else f" and scaffold remaining nodes with `rule0 spec --scaffold-missing-caps` ({unspecd_nodes}).")
+            + (" (all governed nodes now own CAP-* specs!)." if count == 0 else f" and scaffold remaining nodes with `sdid spec --scaffold-missing-caps` ({unspecd_nodes}).")
         )
         reason = (
             f"system_graph.json has {count} unspec'd governed node(s) ({unspecd_nodes}) "
@@ -427,7 +427,7 @@ def build_spec_first_unspecd_advice(
         )
     elif count > 0:
         suggestion = (
-            f"Run `rule0 spec --scaffold-missing-caps --dry-run` to preview provisional CAP-* stubs "
+            f"Run `sdid spec --scaffold-missing-caps --dry-run` to preview provisional CAP-* stubs "
             f"(or set `spec.unspecd_node_cap: {count}` for incremental `spec_first` burn-down)."
         )
         reason = (

@@ -744,7 +744,7 @@ def check_no_pending_fragments_impl(
         rels = ", ".join(rel for _fp, rel in entries)
         violations.append(
             f"[SpecPendingFragments] {len(entries)} unmerged pending fragment(s) remain in {pending_rel}/ "
-            f"({rels}); run `python3 rule0/spec.py --repo-root . --defrag` before promoting"
+            f"({rels}); run `sdid spec --repo-root . --defrag` before promoting"
         )
     return violations
 

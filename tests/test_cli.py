@@ -116,6 +116,61 @@ class TestSdidCliAndConfig(unittest.TestCase):
             self.assertEqual(coerced.spec.probe_dirs, ("probes",))
             self.assertEqual(coerced.spec.evals_dir, "spec/evals")
 
+    def test_plugin_and_diagnostic_suggestions_use_sdid_cli_not_removed_rule0_commands(self) -> None:
+        from sdid._spec_brownfield import build_spec_first_unspecd_advice
+        from sdid._spec_pending import check_no_pending_fragments_impl
+        from sdid.rule0_plugin import SdidPlugin
+
+        stale_markers = ("rule0/spec.py", "rule0/ledger.py", "rule0-ledger", "rule0-split-audit", "rule0 spec ")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".agents").mkdir()
+            (root / ".agents" / "sdid.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "repo_name": "cli-diag-demo",
+                        "spec": {"spec_dir": "spec", "workflow_mode": "spec_first"},
+                        "ledger": {"default_ledger_relpath": "experiments/ledger.jsonl"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "spec" / "architecture").mkdir(parents=True)
+            (root / "spec" / "architecture" / "system_graph.json").write_text("{corrupt", encoding="utf-8")
+            (root / "experiments").mkdir()
+            (root / "experiments" / "ledger.jsonl").write_text("{bad json\n", encoding="utf-8")
+            (root / "spec" / "pending").mkdir(parents=True)
+            (root / "spec" / "pending" / "frag.md").write_text("# pending\n", encoding="utf-8")
+
+            cfg = load_config(root, require_config=True)
+            recs = SdidPlugin().on_advise(root, cfg)
+            by_id = {r["id"]: r["suggestion"] for r in recs}
+            self.assertIn("sdid spec --check", by_id["sdid_system_graph_corrupt"])
+            self.assertIn("sdid spec --verify-ledger", by_id["sdid_ledger_verify"])
+            self.assertIn("sdid ledger --ledger", by_id["ledger_corrupt"])
+            self.assertIn("sdid ledger --ledger", by_id["ledger_markdown_summary"])
+
+            (root / "spec" / "architecture" / "system_graph.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "nodes": [{"id": "core", "tier": "core", "capabilities": [], "module_globs": ["src/**"]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            unspecd = build_spec_first_unspecd_advice(root, cfg)
+            assert unspecd is not None
+            self.assertIn("sdid spec --scaffold-missing-caps", unspecd["suggestion"])
+
+            pending_msgs = check_no_pending_fragments_impl(root, config=cfg)
+            self.assertTrue(any("sdid spec --repo-root . --defrag" in m for m in pending_msgs), pending_msgs)
+
+            combined = "\n".join([*by_id.values(), unspecd["suggestion"], *pending_msgs])
+            for stale in stale_markers:
+                self.assertNotIn(stale, combined)
+
 
 if __name__ == "__main__":
     unittest.main()
