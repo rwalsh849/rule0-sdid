@@ -135,6 +135,7 @@
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_dir_import_leak_guard_dual_profile",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_to_production_distillation_goal_gap_gate",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_hard_negative_mining_audit_and_recall_collapse_gates",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_on_verify_and_on_review_pack_agree_on_spec_api_drift",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_spec_hill_climb_ready_to_promote_env_drift_split_audit_and_capacity_wall",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_passes_when_merge1_lands_spec_and_merge2_lands_code",
@@ -150,6 +151,7 @@
       "id": "CAP-003",
       "negative_verification_tests": [
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_env_provenance_and_dirty_tree_brownfield_ratchet_and_tamper_rejection",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_hard_negative_mining_audit_and_recall_collapse_gates",
         "tests/test_ledger_env_provenance.py::TestEnvProvenanceConfigAndIsolation::test_ledger_config_defaults_and_strict_validation"
       ],
       "owner_node": "ledger_engine",

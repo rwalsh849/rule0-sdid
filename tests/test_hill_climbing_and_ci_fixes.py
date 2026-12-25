@@ -23,7 +23,12 @@ from sdid.ledger import (
 )
 from sdid.rule0_plugin import SdidPlugin
 from sdid.spec import compile_index, main as spec_main, validate_spec
-from sdid.split_audit import audit_splits
+from sdid.split_audit import (
+    audit_hard_negative_mining,
+    audit_splits,
+    main as split_audit_main,
+    verify_hard_negative_audit_block,
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -906,6 +911,208 @@ class TestSdidCiAndHillClimbing(unittest.TestCase):
             with redirect_stderr(buf_err):
                 rc_bad = ledger_main(["--ledger", str(lp), "--hill-climb", "--goal", "not a goal"])
             self.assertEqual(rc_bad, 1)
+
+    def test_hard_negative_mining_audit_and_recall_collapse_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _write_minimal_spec_repo(repo, workflow_mode="iterative", ledger_paths=["experiments/ledger.jsonl"])
+
+            # 1) audit_hard_negative_mining: clean train-only vs holdout leakage vs forbidden source_split
+            mined_clean = [
+                {"group": "train_g1", "content_hash": "1" * 64},
+                {"group": "train_g2", "content_hash": "2" * 64},
+            ]
+            eval_recs = [
+                {"group": "eval_g1", "content_hash": "3" * 64},
+                {"group": "eval_g2", "content_hash": "4" * 64},
+            ]
+            hna_ok = audit_hard_negative_mining(
+                mined_clean,
+                eval_recs,
+                mining_round=2,
+                mined_from_run_id="run_champ_r1",
+                source_split="train",
+                positive_count=8,
+            )
+            self.assertTrue(hna_ok["zero_holdout_leakage_verified"], hna_ok)
+            self.assertAlmostEqual(hna_ok["negative_ratio"], 0.2, places=6)
+            self.assertEqual(verify_hard_negative_audit_block(hna_ok, require_verified=True), [])
+
+            # Leaking eval group or forbidden source_split='holdout' fails closed
+            hna_leak = audit_hard_negative_mining(
+                [{"group": "eval_g1", "content_hash": "9" * 64}],
+                eval_recs,
+                mining_round=1,
+                source_split="holdout",
+            )
+            self.assertFalse(hna_leak["zero_holdout_leakage_verified"])
+            leak_errs = verify_hard_negative_audit_block(hna_leak, require_verified=True)
+            self.assertTrue(any("forbidden evaluation/holdout split" in e for e in leak_errs), leak_errs)
+            self.assertTrue(any("mined_from_groups and eval_groups overlap" in e for e in leak_errs), leak_errs)
+
+            # Tampered audit_sha256 fails closed
+            hna_tampered = dict(hna_ok)
+            hna_tampered["audit_sha256"] = "0" * 64
+            self.assertTrue(
+                any("audit_sha256 mismatch" in e for e in verify_hard_negative_audit_block(hna_tampered, require_verified=True))
+            )
+
+            # CLI --mined-manifest positive (exit 0) and negative (exit 1)
+            mined_p = repo / "mined.json"
+            eval_p = repo / "eval.json"
+            mined_p.write_text(json.dumps(mined_clean), encoding="utf-8")
+            eval_p.write_text(json.dumps(eval_recs), encoding="utf-8")
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_cli_ok = split_audit_main([
+                    "--mined-manifest", str(mined_p), "--eval-manifest", str(eval_p),
+                    "--mining-round", "2", "--source-split", "train", "--positive-count", "8",
+                ])
+            self.assertEqual(rc_cli_ok, 0)
+            self.assertTrue(json.loads(buf_ok.getvalue())["zero_holdout_leakage_verified"])
+
+            buf_fail = io.StringIO()
+            with redirect_stdout(buf_fail):
+                rc_cli_fail = split_audit_main([
+                    "--mined-manifest", str(mined_p), "--eval-manifest", str(eval_p),
+                    "--source-split", "eval",
+                ])
+            self.assertEqual(rc_cli_fail, 1)
+
+            # 2) EVAL-* validation rejects overlapping hard_negative_metrics & positive_anchor_metrics
+            (repo / "spec" / "evals").mkdir(parents=True, exist_ok=True)
+            eval_doc_p = repo / "spec" / "evals" / "EVAL-HN-01.md"
+            eval_doc_p.write_text(
+                "---\n"
+                "id: EVAL-HN-01\n"
+                "title: Hard Negative Mining Evaluator\n"
+                "eval_suite: hn_suite\n"
+                "eval_kind: ml_dataset\n"
+                "grounding: offline_real_data\n"
+                "requires_split_audit: true\n"
+                "requires_hard_negative_audit: true\n"
+                "valid_for: ['hard-negative FPR gating']\n"
+                "invalid_for: ['similarity-sorted candidate cohorts']\n"
+                "measures_metrics: [hn_fpr, recall, slice_recall]\n"
+                "hard_negative_metrics: [hn_fpr, recall]\n"
+                "positive_anchor_metrics: [recall]\n"
+                "watch_paths: [src/core.py]\n"
+                "anti_specs: ['Never mine from holdout splits']\n"
+                "decisions: [DEC-001]\n"
+                "---\n\n"
+                "## Protocol & Grounding\nReal holdout.\n\n"
+                "## Anti-Specs (How Not to Measure)\nNo similarity-sorted cohorts.\n",
+                encoding="utf-8",
+            )
+            bad_eval_val = validate_spec(repo, config=load_config(repo))
+            self.assertFalse(bad_eval_val["ok"])
+            self.assertTrue(
+                any("hard_negative_metrics and positive_anchor_metrics must be disjoint" in e for e in bad_eval_val["errors"]),
+                bad_eval_val["errors"],
+            )
+
+            # Fix EVAL-HN-01 cleanly with max_anchor_regression=0.01
+            eval_doc_p.write_text(
+                eval_doc_p.read_text(encoding="utf-8").replace(
+                    "hard_negative_metrics: [hn_fpr, recall]\npositive_anchor_metrics: [recall]\n",
+                    "hard_negative_metrics: [hn_fpr]\npositive_anchor_metrics: [recall, slice_recall]\nmax_anchor_regression: 0.01\n",
+                ),
+                encoding="utf-8",
+            )
+            (repo / "spec" / "decisions" / "DEC-001.md").write_text(
+                "---\n"
+                "id: DEC-001\n"
+                "title: Cut Hard-Negative FPR Without Recall Collapse\n"
+                "status: provisional\n"
+                "evidence_refs: [run:run_champ_r1, test:tests/test_core.py]\n"
+                "reopen_triggers: ['HN FPR exceeds 0.05']\n"
+                "anti_specs: ['Never accept HN FPR drops via recall collapse']\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: []\n"
+                "source_prs: []\n"
+                "resolution_mode: metric_then_human\n"
+                "eval_ref: EVAL-HN-01\n"
+                "objective: minimize:hn_fpr\n"
+                "project_goals:\n"
+                "  - hn_fpr <= 0.05\n"
+                "  - recall >= 0.75\n"
+                "best_so_far:\n"
+                "  run_id: run_champ_r1\n"
+                "  status: below_goal\n"
+                "---\n\n"
+                "## Context & Evidence\nBaseline before HN round 2.\n\n"
+                "## Decision\nMine train-only hard negatives while holding recall anchors.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNever collapse positive recall.\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(compile_index(repo, config=load_config(repo))["ok"])
+
+            good_sa = audit_splits(mined_clean, eval_recs)
+            (repo / "experiments").mkdir(parents=True, exist_ok=True)
+            lp = repo / "experiments" / "ledger.jsonl"
+            rows = [
+                {
+                    "run_id": "run_champ_r1",
+                    "suite": "hn_suite",
+                    "status": "baseline",
+                    "split_audit": good_sa,
+                    "metrics": {"hn_fpr": 0.12, "recall": 0.85, "slice_recall": 0.82},
+                },
+                # Blocked: cuts hn_fpr to 0.02 (passes project_goals), but collapses recall 0.85 -> 0.78 (drop 0.07 > 0.01)
+                {
+                    "run_id": "cand_recall_collapse",
+                    "suite": "hn_suite",
+                    "status": "ablation",
+                    "split_audit": good_sa,
+                    "hard_negative_audit": hna_ok,
+                    "metrics": {"hn_fpr": 0.02, "recall": 0.78, "slice_recall": 0.81},
+                },
+                # Blocked: mined candidate (params.train_negative_fraction > 0) missing hard_negative_audit
+                {
+                    "run_id": "cand_missing_hna",
+                    "suite": "hn_suite",
+                    "status": "ablation",
+                    "params": {"train_negative_fraction": 0.15},
+                    "split_audit": good_sa,
+                    "metrics": {"hn_fpr": 0.03, "recall": 0.85, "slice_recall": 0.82},
+                },
+                # Ready to promote: cuts hn_fpr to 0.03, holds recall & slice_recall within 0.01, verified split + HN audit
+                {
+                    "run_id": "cand_hn_clean_win",
+                    "suite": "hn_suite",
+                    "status": "pareto_tradeoff",
+                    "split_audit": good_sa,
+                    "hard_negative_audit": hna_ok,
+                    "metrics": {"hn_fpr": 0.03, "recall": 0.845, "slice_recall": 0.82},
+                },
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            cfg = load_config(repo)
+            val = validate_spec(repo, verify_ledger=True, config=cfg)
+            self.assertTrue(val["ok"], val["errors"])
+            hc = analyze_hill_climbing(repo, val, cfg)
+            self.assertEqual(hc["counts"]["ready_to_promote"], 1)
+            self.assertEqual(hc["counts"]["recall_collapse_candidates"], 1)
+            self.assertEqual(hc["counts"]["hard_negative_audit_failures"], 1)
+            tr = hc["tracks"][0]
+            self.assertEqual(tr["max_mining_round"], 2)
+            self.assertEqual([c["run_id"] for c in tr["ready_to_promote_candidates"]], ["cand_hn_clean_win"])
+            blocked_map = {b["run_id"]: b["block_reasons"] for b in tr["blocked_candidates"]}
+            self.assertIn("recall_collapse_on_hn_mining", blocked_map["cand_recall_collapse"])
+            self.assertIn("missing_hard_negative_audit", blocked_map["cand_missing_hna"])
+
+            # Standalone ledger --hill-climb reports hard_negative_audit_verified_count & max_mining_round
+            lhc = analyze_ledger_hill_climbing(lp, suite_filter="hn_suite", objective="minimize:hn_fpr")
+            self.assertEqual(lhc["tracks"][0]["hard_negative_audit_verified_count"], 2)
+            self.assertEqual(lhc["tracks"][0]["max_mining_round"], 2)
+
+            # Tampered hard_negative_audit in ledger fails verify_ledger_file() & SdidPlugin.on_check()
+            rows[-1]["hard_negative_audit"] = hna_tampered
+            lp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            self.assertFalse(verify_ledger_file(lp)["ok"])
+            plugin_viols = SdidPlugin().on_check(repo, cfg, use_cache=False)
+            self.assertTrue(any("[HardNegativeAuditInvalid]" in v for v in plugin_viols), plugin_viols)
 
 
 if __name__ == "__main__":

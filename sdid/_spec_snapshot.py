@@ -813,7 +813,7 @@ def load_ledger_outcomes(
         load_ledger_entries,
         validate_ledger_row_status,
     )
-    from sdid.split_audit import verify_split_audit_block
+    from sdid.split_audit import verify_hard_negative_audit_block, verify_split_audit_block
 
     lcfg = cfg.ledger
     outcomes: Dict[str, Set[str]] = {}
@@ -849,6 +849,13 @@ def load_ledger_outcomes(
                 if not require_sa_verified and isinstance(sa, dict) and sa.get("audit_sha256") is None:
                     errors.append(f"[SplitAuditInvalid] {sa_ctx}: missing required 'audit_sha256'")
                 errors.extend(verify_split_audit_block(sa, require_verified=require_sa_verified, context=sa_ctx))
+            if "hard_negative_audit" in row and row["hard_negative_audit"] is not None:
+                hna = row["hard_negative_audit"]
+                hna_ctx = f"{row_label} hard_negative_audit"
+                require_hna_verified = status_val == "promoted"
+                if not require_hna_verified and isinstance(hna, dict) and hna.get("audit_sha256") is None:
+                    errors.append(f"[HardNegativeAuditInvalid] {hna_ctx}: missing required 'audit_sha256'")
+                errors.extend(verify_hard_negative_audit_block(hna, require_verified=require_hna_verified, context=hna_ctx))
             errors.extend(
                 check_row_env_provenance(
                     row,

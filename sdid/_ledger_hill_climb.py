@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from sdid.split_audit import verify_split_audit_block
+from sdid.split_audit import verify_hard_negative_audit_block, verify_split_audit_block
 
 _LEDGER_GOAL_RE = re.compile(
     r"^\s*([A-Za-z][A-Za-z0-9_.-]*)\s*(>=|<=|>|<)\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$"
@@ -123,6 +123,8 @@ def analyze_ledger_hill_climbing_impl(
         t_rows = grouped[track_key]
         status_counts: Dict[str, int] = {st: 0 for st in sorted(valid_statuses)}
         split_verified = 0
+        hn_verified = 0
+        max_mining_round = 0
         env_prov_count = 0
         latest_promoted: Optional[Dict[str, Any]] = None
         latest_promoted_idx: int = -1
@@ -141,6 +143,13 @@ def analyze_ledger_hill_climbing_impl(
             sa = rec.get("split_audit")
             if isinstance(sa, dict) and not verify_split_audit_block(sa, require_verified=True):
                 split_verified += 1
+            hna = rec.get("hard_negative_audit")
+            if isinstance(hna, dict):
+                if not verify_hard_negative_audit_block(hna, require_verified=True):
+                    hn_verified += 1
+                mr = hna.get("mining_round")
+                if isinstance(mr, int) and not isinstance(mr, bool) and mr > max_mining_round:
+                    max_mining_round = mr
             ep = rec.get("env_provenance")
             if isinstance(ep, dict) and not verify_env_prov_fn(ep):
                 env_prov_count += 1
@@ -201,6 +210,8 @@ def analyze_ledger_hill_climbing_impl(
                 "run_count": len(t_rows),
                 "status_counts": status_counts,
                 "split_audit_verified_count": split_verified,
+                "hard_negative_audit_verified_count": hn_verified,
+                "max_mining_round": max_mining_round,
                 "env_provenance_count": env_prov_count,
                 "latest_promoted_run_id": str(latest_promoted["run_id"]).strip() if latest_promoted else None,
                 "latest_non_rejected_run_id": str(latest_non_rejected["run_id"]).strip() if latest_non_rejected else None,

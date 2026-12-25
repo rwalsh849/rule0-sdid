@@ -324,6 +324,56 @@ def validate_evals(
                 fm["hard_case_slices"], "hard_case_slices", rel, errors, "[Evals]", allow_empty=True
             )
 
+        hard_negative_metrics: Optional[List[str]] = None
+        if "hard_negative_metrics" in fm and fm["hard_negative_metrics"] is not None:
+            hard_negative_metrics = _req_list(
+                fm["hard_negative_metrics"], "hard_negative_metrics", rel, errors, "[Evals]", allow_empty=False
+            )
+            for m_name in hard_negative_metrics:
+                if m_name not in measures_metrics:
+                    errors.append(
+                        f"[Evals] {rel}: hard_negative_metrics entry {m_name!r} is not in measures_metrics ({sorted(measures_metrics)})"
+                    )
+
+        positive_anchor_metrics: Optional[List[str]] = None
+        if "positive_anchor_metrics" in fm and fm["positive_anchor_metrics"] is not None:
+            positive_anchor_metrics = _req_list(
+                fm["positive_anchor_metrics"], "positive_anchor_metrics", rel, errors, "[Evals]", allow_empty=False
+            )
+            for m_name in positive_anchor_metrics:
+                if m_name not in measures_metrics:
+                    errors.append(
+                        f"[Evals] {rel}: positive_anchor_metrics entry {m_name!r} is not in measures_metrics ({sorted(measures_metrics)})"
+                    )
+
+        if hard_negative_metrics and positive_anchor_metrics:
+            hn_overlap = sorted(set(hard_negative_metrics) & set(positive_anchor_metrics))
+            if hn_overlap:
+                errors.append(
+                    f"[Evals] {rel}: hard_negative_metrics and positive_anchor_metrics must be disjoint; overlapping: {hn_overlap}"
+                )
+
+        max_anchor_regression: Optional[float] = None
+        if "max_anchor_regression" in fm and fm["max_anchor_regression"] is not None:
+            raw_mar = fm["max_anchor_regression"]
+            try:
+                mar_val = float(raw_mar) if not isinstance(raw_mar, bool) else float("nan")
+            except (TypeError, ValueError):
+                mar_val = float("nan")
+            if not math.isfinite(mar_val) or mar_val < 0.0:
+                errors.append(
+                    f"[Evals] {rel}: max_anchor_regression must be a finite number >= 0, got {raw_mar!r}"
+                )
+            else:
+                max_anchor_regression = mar_val
+
+        requires_hard_negative_audit: Optional[bool] = None
+        if "requires_hard_negative_audit" in fm and fm["requires_hard_negative_audit"] is not None:
+            if isinstance(fm["requires_hard_negative_audit"], bool):
+                requires_hard_negative_audit = fm["requires_hard_negative_audit"]
+            else:
+                errors.append(f"[Evals] {rel}: requires_hard_negative_audit must be boolean when provided")
+
         supersedes = ""
         if "supersedes" in fm and fm["supersedes"] is not None:
             supersedes = _req_str(fm["supersedes"], "supersedes", rel, errors, "[Evals]")
@@ -368,7 +418,7 @@ def validate_evals(
             if heading not in parsed.body:
                 errors.append(f"[Evals] {rel}: missing required Markdown section {heading!r}")
 
-        evals_by_id[eid] = {
+        ev_entry: Dict[str, Any] = {
             "id": eid,
             "title": title,
             "path": rel,
@@ -389,6 +439,15 @@ def validate_evals(
             "verification_tests": verification_tests,
             "negative_verification_tests": negative_verification_tests,
         }
+        if hard_negative_metrics is not None:
+            ev_entry["hard_negative_metrics"] = hard_negative_metrics
+        if positive_anchor_metrics is not None:
+            ev_entry["positive_anchor_metrics"] = positive_anchor_metrics
+        if max_anchor_regression is not None:
+            ev_entry["max_anchor_regression"] = max_anchor_regression
+        if requires_hard_negative_audit is not None:
+            ev_entry["requires_hard_negative_audit"] = requires_hard_negative_audit
+        evals_by_id[eid] = ev_entry
 
     # Validate supersedes targets within evals_by_id
     for eid, ev in sorted(evals_by_id.items()):
@@ -1186,7 +1245,7 @@ def analyze_hill_climbing(
     fail_on_goal_gap: bool = False,
 ) -> Dict[str, Any]:
     """Mechanically evaluate Design Development hill-climbing tracks against configured ledgers."""
-    from sdid.split_audit import verify_split_audit_block
+    from sdid.split_audit import verify_hard_negative_audit_block, verify_split_audit_block
 
     if isinstance(stagnation_threshold, bool) or not isinstance(stagnation_threshold, int) or stagnation_threshold < 1:
         raise SpecGuardError(f"stagnation_threshold must be an integer >= 1, got {stagnation_threshold!r}")
@@ -1212,6 +1271,8 @@ def analyze_hill_climbing(
         "capacity_wall_warnings": 0,
         "status_contradictions": 0,
         "env_drift_candidates": 0,
+        "recall_collapse_candidates": 0,
+        "hard_negative_audit_failures": 0,
     }
 
     for did, dec in sorted(decs_by_id.items()):
@@ -1233,6 +1294,10 @@ def analyze_hill_climbing(
         min_margin = float(dec.get("min_margin") or 0.0)
         goals = list(dec.get("project_goals") or ())
         requires_split_audit = bool(ev.get("requires_split_audit")) if ev else False
+        requires_hn_audit = bool(ev.get("requires_hard_negative_audit")) if ev else False
+        hn_metrics = list(ev.get("hard_negative_metrics") or ()) if ev else []
+        anchor_metrics = list(ev.get("positive_anchor_metrics") or ()) if ev else []
+        max_anchor_reg = float(ev.get("max_anchor_regression") or 0.0) if ev else 0.0
         grounding = str(ev.get("grounding") or "") if ev else None
         res_mode = str(dec.get("resolution_mode") or "human_choice")
 
@@ -1298,6 +1363,15 @@ def analyze_hill_climbing(
         ready_to_promote: List[Dict[str, Any]] = []
         blocked_candidates: List[Dict[str, Any]] = []
         env_drift_candidates: List[str] = []
+        recall_collapse_candidates: List[str] = []
+        hn_audit_failures: List[str] = []
+        max_mining_round = 0
+        for row in track_rows:
+            hna_r = row.get("hard_negative_audit")
+            if isinstance(hna_r, dict):
+                mr = hna_r.get("mining_round")
+                if isinstance(mr, int) and not isinstance(mr, bool) and mr > max_mining_round:
+                    max_mining_round = mr
         last_improving_offset = -1
 
         for offset, cand in enumerate(candidate_slice):
@@ -1341,6 +1415,48 @@ def analyze_hill_climbing(
                 sa = cand.get("split_audit")
                 if not isinstance(sa, dict) or verify_split_audit_block(sa, require_verified=True):
                     block_reasons.append("missing_or_invalid_split_audit")
+
+            cand_hna = cand.get("hard_negative_audit")
+            cand_params = cand.get("params") if isinstance(cand.get("params"), dict) else {}
+            is_mined_cand = bool(
+                cand_hna is not None
+                or cand_params.get("hard_negative_mining") is True
+                or (
+                    isinstance(cand_params.get("train_negative_fraction"), (int, float))
+                    and not isinstance(cand_params.get("train_negative_fraction"), bool)
+                    and float(cand_params["train_negative_fraction"]) > 0.0
+                )
+            )
+            if cand_hna is not None:
+                if not isinstance(cand_hna, dict) or verify_hard_negative_audit_block(cand_hna, require_verified=True):
+                    block_reasons.append("invalid_hard_negative_audit")
+                    hn_audit_failures.append(cand_rid)
+            elif requires_hn_audit and is_mined_cand:
+                block_reasons.append("missing_hard_negative_audit")
+                hn_audit_failures.append(cand_rid)
+
+            if anchor_metrics and champion_run is not None:
+                regressed_anchors: List[str] = []
+                for am in anchor_metrics:
+                    champ_a = _extract_metric_value(champ_metrics, am)
+                    cand_a = _extract_metric_value(cand_metrics, am)
+                    if champ_a is not None and cand_a is not None and (champ_a - cand_a) > max_anchor_reg + 1e-12:
+                        regressed_anchors.append(am)
+                if regressed_anchors:
+                    hn_improved = any(
+                        (
+                            (champ_h := _extract_metric_value(champ_metrics, hm)) is not None
+                            and (cand_h := _extract_metric_value(cand_metrics, hm)) is not None
+                            and cand_h < champ_h
+                        )
+                        for hm in hn_metrics
+                    )
+                    if hn_improved or is_mined_cand:
+                        block_reasons.append("recall_collapse_on_hn_mining")
+                        recall_collapse_candidates.append(cand_rid)
+                    else:
+                        block_reasons.append("positive_anchor_regression")
+
             if res_mode == "auto_by_metric" and grounding in WEAK_RELEASE_GROUNDING:
                 block_reasons.append("weak_evaluator_grounding")
 
@@ -1394,6 +1510,8 @@ def analyze_hill_climbing(
         if status_contradictions:
             counts["status_contradictions"] += len(status_contradictions)
         counts["env_drift_candidates"] += len(env_drift_candidates)
+        counts["recall_collapse_candidates"] += len(recall_collapse_candidates)
+        counts["hard_negative_audit_failures"] += len(hn_audit_failures)
 
         tracks.append(
             {
@@ -1405,6 +1523,10 @@ def analyze_hill_climbing(
                 "eval_suite": ev.get("eval_suite") if ev else None,
                 "grounding": grounding,
                 "requires_split_audit": requires_split_audit,
+                "requires_hard_negative_audit": requires_hn_audit,
+                "hard_negative_metrics": hn_metrics,
+                "positive_anchor_metrics": anchor_metrics,
+                "max_mining_round": max_mining_round,
                 "owning_nodes": owning_nodes,
                 "objective": objective,
                 "tie_breaker": tie_breaker,
@@ -1422,6 +1544,8 @@ def analyze_hill_climbing(
                 "ready_to_promote_candidates": ready_to_promote,
                 "blocked_candidates": blocked_candidates,
                 "env_drift_candidates": env_drift_candidates,
+                "recall_collapse_candidates": recall_collapse_candidates,
+                "hard_negative_audit_failures": hn_audit_failures,
                 "trailing_non_improving_streak": trailing_non_improving,
                 "trailing_rejected_dead_end_streak": trailing_rejected,
                 "capacity_wall_warning": capacity_wall_warning,
@@ -1449,6 +1573,7 @@ def render_hill_climbing_markdown(report: Mapping[str, Any]) -> str:
         f"below_goal={c.get('below_goal', 0)}, unverified={c.get('unverified', 0)}, "
         f"ready_to_promote={c.get('ready_to_promote', 0)}, "
         f"capacity_wall_warnings={c.get('capacity_wall_warnings', 0)}, "
+        f"recall_collapse_candidates={c.get('recall_collapse_candidates', 0)}, "
         f"status_contradictions={c.get('status_contradictions', 0)}"
     )
     lines.append("")

@@ -33,7 +33,12 @@ from sdid._ledger_hill_climb import (
     analyze_ledger_hill_climbing_impl,
     render_ledger_hill_climbing_markdown as render_ledger_hill_climbing_markdown,
 )
-from sdid.split_audit import atomic_write_text, verify_eval_groups_disjoint, verify_split_audit_block
+from sdid.split_audit import (
+    atomic_write_text,
+    verify_eval_groups_disjoint,
+    verify_hard_negative_audit_block,
+    verify_split_audit_block,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -776,6 +781,13 @@ def audit_ledger_env_provenance(
         if enforce_promoted:
             status, status_issues = validate_ledger_row_status(rec, row_label=ctx)
             issues.extend(status_issues)
+        if "hard_negative_audit" in rec and rec["hard_negative_audit"] is not None:
+            hna = rec["hard_negative_audit"]
+            hna_ctx = f"{ctx} hard_negative_audit"
+            req_hna = (status == "promoted") or (str(rec.get("status") or "").strip() == "promoted")
+            if not req_hna and isinstance(hna, dict) and hna.get("audit_sha256") is None:
+                issues.append(f"[HardNegativeAuditInvalid] {hna_ctx}: missing required 'audit_sha256'")
+            issues.extend(verify_hard_negative_audit_block(hna, require_verified=req_hna, context=hna_ctx))
         issues.extend(
             check_row_env_provenance(
                 rec,
@@ -989,6 +1001,13 @@ def verify_ledger_file(
                 exempt_run_kinds=exempt_run_kinds,
             )
         )
+        if "hard_negative_audit" in rec and rec["hard_negative_audit"] is not None:
+            hna = rec["hard_negative_audit"]
+            hna_ctx = f"{row_label} hard_negative_audit"
+            req_hna = status == "promoted"
+            if not req_hna and isinstance(hna, dict) and hna.get("audit_sha256") is None:
+                issues.append(f"[HardNegativeAuditInvalid] {hna_ctx}: missing required 'audit_sha256'")
+            issues.extend(verify_hard_negative_audit_block(hna, require_verified=req_hna, context=hna_ctx))
         if check_prf1:
             issues.extend(
                 check_metrics_prf1_consistency(
