@@ -344,4 +344,19 @@ Multi-component and multi-team projects coordinate schema and behavioral changes
   sdid spec --repo-root . --verify-contract-lock contracts.lock.json --consumer-id <consumer_team_or_node>
   ```
 
+---
+
+## 15. External Upstream Protocol & Vendor Contract Locks (`sdid/external_contracts.py`, `#38`)
+
+For external wire protocols, binary/XML dialects, agency/vendor schemas, and third-party runtime/CLI contracts that a repository consumes but does not author, pin a canonical `spec/external_contracts.lock.json` (or configure `spec.external_contracts_lock` in `.agents/sdid.json` / `.agents/rule0.json`; auto-activates when present, zero impact when absent):
+
+- **Canonical Lock Entry:** Each contract records `contract_id`, `upstream_source`, immutable `pinned_version`, `source_sha256` (verified against optional vendored `source_artifact_path`), `messages_or_schemas` (fields & wire checksums such as `crc_extra`), `error_and_status_enums` (flat `{code: member}` or `{bitmask: true, members: {...}}`), and an exhaustive `dispositions` map.
+- **100% Enum Exhaustiveness (`--check-external-locks`):** Every single member of every locked enum MUST map explicitly to `"handle"`, `"fail_closed"`, or `"explicit_ignore"` — zero implicit fallthrough. `"explicit_ignore"` requires a non-empty `rationale`; `"handle"`/`"fail_closed"` require a non-empty `handler_ref` (polyglot file + symbol verified for Rust `.rs`, Python `.py`, and generic sources) or `rationale`.
+- **Fail-Closed Upgrade Diff (`--diff-external-lock`):**
+  ```bash
+  sdid spec --repo-root . --check-external-locks [--external-lock PATH] [--json]
+  sdid spec --repo-root . --diff-external-lock <CONTRACT_ID> --candidate <NEW_SPEC_PATH> [--extractor xml_dialect|json_schema|tabular|normalized_json] [--json]
+  ```
+  Compares a candidate newer upstream artifact (via built-in or custom registered extractors in `sdid.external_contracts`) against the pinned lock entry, surfacing every added/removed/renamed enum member, changed numeric code, wire checksum (`crc_extra`) drift, and field mutation, and exiting non-zero until all breaking drift and new enum members carry explicit dispositions. Automatically integrated into `rule0 verify` (`SdidPlugin.on_verify`) and `rule0 review-pack` Pillar 1 when `spec/external_contracts.lock.json` is present.
+
 

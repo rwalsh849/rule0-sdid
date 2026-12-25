@@ -1477,6 +1477,31 @@ def compute_sdid_review_pack_pillars(
                         "detail": f"Breaking governed contract change ({item['id']} -> consumers={item.get('consumer_nodes') or []})",
                     }
                 )
+        from sdid.external_contracts import resolve_external_lock_path, verify_external_locks
+
+        try:
+            ext_lock = resolve_external_lock_path(root, spec_dir=eff_spec, config=config)
+        except SpecGuardError as exc:
+            ext_lock = None
+            existing_v = list(pillar_design.get("violations") or ())
+            existing_v.append(f"[ExternalContractLock] {exc}")
+            pillar_design["violations"] = existing_v
+            pillar_design["ok"] = False
+        if ext_lock is not None or getattr(config.spec, "external_contracts_lock", None):
+            ext_res = verify_external_locks(root, spec_dir=eff_spec, config=config)
+            pillar_design["external_contracts"] = {
+                "ok": ext_res["ok"],
+                "lock_path": ext_res.get("lock_path"),
+                "verified_contracts": ext_res.get("verified_contracts", 0),
+                "violations": list(ext_res.get("errors") or ()),
+            }
+            if not ext_res["ok"]:
+                existing_v = list(pillar_design.get("violations") or ())
+                for err in ext_res.get("errors") or ():
+                    if err not in existing_v:
+                        existing_v.append(err)
+                pillar_design["violations"] = existing_v
+                pillar_design["ok"] = False
     return {
         "pillar_design": pillar_design,
         "design_hotspots": design_hotspots,
