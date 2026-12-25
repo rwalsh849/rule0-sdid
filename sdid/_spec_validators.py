@@ -807,6 +807,11 @@ def validate_decisions(
             "source_issues": sorted(set(source_issues)),
             "source_prs": sorted(set(source_prs)),
         }
+        if "advisory_only" in fm and fm["advisory_only"] is not None:
+            if isinstance(fm["advisory_only"], bool):
+                dec_entry["advisory_only"] = fm["advisory_only"]
+            else:
+                errors.append(f"[Decisions] {rel}: 'advisory_only' must be a boolean when provided")
         if vtests is not None:
             dec_entry["verification_tests"] = vtests
         if neg_vtests is not None:
@@ -1191,4 +1196,118 @@ def validate_hazards(
         hazards[hid] = haz_entry
 
     return hazards, referenced_contracts
+
+
+_HARD_CONSTRAINT_LANGUAGE_RE = re.compile(
+    r"\b("
+    r"exclusion(?:s|ary)?|"
+    r"no[-_ ]fly|"
+    r"ceiling(?:s)?|"
+    r"geofence(?:s|d|ing)?|"
+    r"veto(?:es|ed|ing)?|"
+    r"hard[-_ ]limit(?:s)?|"
+    r"hard[-_ ]stop(?:s)?|"
+    r"hard[-_ ]constraint(?:s)?|"
+    r"safety[-_ ]interlock(?:s)?|"
+    r"safety[-_ ]supervisor|"
+    r"mandatory[-_ ]block(?:ing)?|"
+    r"fail[-_ ]closed[-_ ]enforcement|"
+    r"authoritative[-_ ]state"
+    r")\b",
+    re.IGNORECASE,
+)
+_TIER_RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
+
+
+def _extract_markdown_h2_section(raw_text: str, heading: str) -> str:
+    """Extract prose under a specific `## Heading`, skipping fenced code blocks."""
+    lines: List[str] = []
+    in_section = False
+    in_fence = False
+    for ln in raw_text.splitlines():
+        stripped = ln.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if stripped.startswith("## "):
+            if stripped == heading:
+                in_section = True
+                continue
+            if in_section:
+                break
+        elif in_section:
+            lines.append(ln)
+    return "\n".join(lines).strip()
+
+
+def validate_logic_first_decision_scope(
+    repo_root: Path,
+    caps: Mapping[str, Mapping[str, Any]],
+    decs: Mapping[str, Mapping[str, Any]],
+) -> List[str]:
+    """Flag hard-constraint `DEC-*.md` decisions linked solely to `tier: interface` capabilities (`#39`).
+
+    Pure-stdlib Logic-First / Presentation-as-Projection scope audit. Skips `superseded`/`rejected`
+    decisions and decisions explicitly tagged `advisory_only: true`.
+    """
+    findings: List[str] = []
+    root = Path(repo_root).resolve()
+
+    for did, dec in sorted(decs.items()):
+        if str(dec.get("status") or "").strip() in ("superseded", "rejected"):
+            continue
+        if dec.get("advisory_only") is True:
+            continue
+        cap_ids = [str(c).strip() for c in (dec.get("capabilities") or ()) if str(c).strip() in caps]
+        if not cap_ids:
+            continue
+        tiers = {str(caps[cid].get("tier") or "").strip() for cid in cap_ids}
+        if tiers != {"interface"}:
+            continue
+
+        rel = str(dec.get("path") or did)
+        decision_prose = ""
+        try:
+            dec_path = resolve_inside_root(rel, root, field="decision_path", source="LogicFirst")
+            if dec_path.is_file():
+                decision_prose = _extract_markdown_h2_section(
+                    dec_path.read_text(encoding="utf-8"),
+                    "## Decision",
+                )
+        except (OSError, UnicodeDecodeError, SpecGuardError):
+            decision_prose = ""
+
+        anti_text = "\n".join(str(a) for a in (dec.get("anti_specs") or ()))
+        corpus = f"{decision_prose}\n{anti_text}"
+        matched = sorted({m.group(0).lower() for m in _HARD_CONSTRAINT_LANGUAGE_RE.finditer(corpus)})
+        if not matched:
+            continue
+
+        findings.append(
+            f"[SpecTierInversionDecision] {rel}: decision {did} declares hard-enforcement/safety "
+            f"constraint language ({', '.join(matched[:5])}) but links only to tier='interface' "
+            f"capability/capabilities {cap_ids}; Logic-First requires at least one non-interface "
+            "(core/domain/service/runtime) owning capability (or mark 'advisory_only: true' if purely advisory presentation)."
+        )
+
+    return findings
+
+
+def audit_interface_raw_ingest_imports(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed with `[SpecTierInversionImport]` when `tier: interface` modules import `spec.raw_ingest_modules` (`#39`)."""
+    from sdid._spec_analysis import audit_interface_raw_ingest_imports_impl
+
+    return audit_interface_raw_ingest_imports_impl(
+        repo_root,
+        validate_system_graph_fn=validate_system_graph,
+        spec_dir=spec_dir,
+        config=config,
+    )
 

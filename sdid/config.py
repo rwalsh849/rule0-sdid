@@ -207,6 +207,9 @@ class SpecConfig:
     boundary_schemas: Tuple[str, ...] = ()
     runtime_schema_command: Tuple[str, ...] = ()
     external_contracts_lock: Optional[str] = None
+    enforce_logic_first_decisions: bool = False
+    raw_ingest_modules: Tuple[str, ...] = ()
+    authoritative_domain_layers: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -280,6 +283,9 @@ _KNOWN_SPEC_KEYS = frozenset(
         "boundary_schemas",
         "runtime_schema_command",
         "external_contracts_lock",
+        "enforce_logic_first_decisions",
+        "raw_ingest_modules",
+        "authoritative_domain_layers",
     }
 )
 
@@ -600,6 +606,19 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         external_contracts_lock=_require_str(raw["external_contracts_lock"], "spec.external_contracts_lock")
         if raw.get("external_contracts_lock") is not None
         else defaults.external_contracts_lock,
+        enforce_logic_first_decisions=_require_bool(
+            raw["enforce_logic_first_decisions"], "spec.enforce_logic_first_decisions"
+        )
+        if "enforce_logic_first_decisions" in raw
+        else defaults.enforce_logic_first_decisions,
+        raw_ingest_modules=_require_str_tuple(raw["raw_ingest_modules"], "spec.raw_ingest_modules")
+        if "raw_ingest_modules" in raw
+        else defaults.raw_ingest_modules,
+        authoritative_domain_layers=_require_str_tuple(
+            raw["authoritative_domain_layers"], "spec.authoritative_domain_layers"
+        )
+        if "authoritative_domain_layers" in raw
+        else defaults.authoritative_domain_layers,
     )
 
 

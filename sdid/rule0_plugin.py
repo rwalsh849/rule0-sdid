@@ -1098,8 +1098,13 @@ class SdidPlugin(_Rule0PluginBase):
         violations: List[str] = []
         if config.spec.enforce_graph_imports:
             violations.extend(audit_spec_graph_imports(root, config=config))
-        elif getattr(config.spec, "probe_dirs", ()):
-            violations.extend(audit_probe_dir_imports(root, config=config))
+        else:
+            if getattr(config.spec, "probe_dirs", ()):
+                violations.extend(audit_probe_dir_imports(root, config=config))
+            if getattr(config.spec, "raw_ingest_modules", ()):
+                from sdid._spec_validators import audit_interface_raw_ingest_imports
+
+                violations.extend(audit_interface_raw_ingest_imports(root, config=config))
         if config.spec.enforce_module_coverage:
             violations.extend(audit_spec_module_coverage(root, config=config))
         if config.spec.enforce_polyglot_roots:
@@ -1476,6 +1481,17 @@ class SdidPlugin(_Rule0PluginBase):
                         spec_dir=config.spec.spec_dir,
                         config=config,
                         strict_undeclared_deps=config.spec.enforce_declared_depends_on,
+                    )
+                )
+            elif getattr(config.spec, "raw_ingest_modules", ()):
+                from sdid._spec_validators import audit_interface_raw_ingest_imports
+
+                spec_checks_run.append("check_tier_inversion")
+                spec_violations.extend(
+                    audit_interface_raw_ingest_imports(
+                        root,
+                        spec_dir=config.spec.spec_dir,
+                        config=config,
                     )
                 )
             if config.spec.enforce_module_coverage:
