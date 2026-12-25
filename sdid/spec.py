@@ -43,6 +43,11 @@ from sdid._spec_contracts import (
     validate_governed_contracts,
     verify_contract_lock as verify_contract_lock_impl,
 )
+from sdid.external_contracts import (
+    diff_external_lock,
+    render_external_diff_markdown,
+    verify_external_locks,
+)
 from sdid._spec_diff_audits import (
     audit_accepted_spec_amendments_impl,
     audit_spec_api_drift_impl,
@@ -898,6 +903,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="With --verify-contract-lock, consumer node/team/repo ID to screen against forbidden_consumers",
     )
+    parser.add_argument(
+        "--check-external-locks",
+        action="store_true",
+        help="Verify external upstream protocol/vendor contract lockfile (source_sha256, pinned_version, 100%% enum exhaustiveness, and handler refs)",
+    )
+    parser.add_argument(
+        "--external-lock",
+        default=None,
+        metavar="PATH",
+        help="Explicit path to external_contracts.lock.json for --check-external-locks or --diff-external-lock",
+    )
+    parser.add_argument(
+        "--diff-external-lock",
+        default=None,
+        metavar="CONTRACT_ID",
+        help="Run fail-closed upgrade diff comparing --candidate upstream spec against pinned CONTRACT_ID in external_contracts.lock.json",
+    )
+    parser.add_argument(
+        "--candidate",
+        default=None,
+        metavar="PATH",
+        help="With --diff-external-lock, path to candidate newer upstream protocol/vendor spec artifact",
+    )
+    parser.add_argument(
+        "--extractor",
+        default=None,
+        metavar="FORMAT",
+        help="With --diff-external-lock, explicit extractor name (normalized_json, json_schema, xml_dialect, tabular, or custom registered name)",
+    )
     add_snapshot_args(parser)
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
@@ -957,6 +991,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--contract requires --export-contract-lock")
     if args.consumer_id is not None and not args.verify_contract_lock:
         parser.error("--consumer-id requires --verify-contract-lock")
+    if args.diff_external_lock is not None and not args.candidate:
+        parser.error("--diff-external-lock requires --candidate")
+    if args.candidate is not None and args.diff_external_lock is None:
+        parser.error("--candidate requires --diff-external-lock")
+    if args.extractor is not None and args.diff_external_lock is None:
+        parser.error("--extractor requires --diff-external-lock")
+    if args.external_lock is not None and not (args.check_external_locks or args.diff_external_lock is not None):
+        parser.error("--external-lock requires --check-external-locks or --diff-external-lock")
     validate_snapshot_args(parser, args)
 
     if not any(
@@ -994,6 +1036,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.check_contracts,
             args.export_contract_lock,
             args.verify_contract_lock is not None,
+            args.check_external_locks,
+            args.diff_external_lock is not None,
         ]
     ):
         parser.error(
@@ -1560,6 +1604,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"SPEC VIOLATION: {err}")
         else:
             print(f"OK: Verified {vl_res['verified_contracts']} pinned contract(s) in {args.verify_contract_lock}")
+
+    if args.check_external_locks:
+        el_res = verify_external_locks(
+            root,
+            lock_path=args.external_lock,
+            spec_dir=eff_spec_dir,
+            config=cfg,
+        )
+        if not el_res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(el_res["errors"])
+        if args.json:
+            json_payload["check_external_locks"] = el_res
+        elif not el_res["ok"]:
+            for err in el_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+        else:
+            print(f"OK: Verified {el_res['verified_contracts']} external contract(s) in {el_res['lock_path']}")
+
+    if args.diff_external_lock is not None:
+        ed_res = diff_external_lock(
+            root,
+            args.diff_external_lock,
+            args.candidate,
+            lock_path=args.external_lock,
+            spec_dir=eff_spec_dir,
+            extractor=args.extractor,
+            config=cfg,
+        )
+        if not ed_res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(ed_res.get("errors") or ())
+        if args.json:
+            json_payload["diff_external_lock"] = ed_res
+        else:
+            print(render_external_diff_markdown(ed_res).rstrip())
 
     if args.verify_spec_version or args.export_snapshot or args.verify_snapshot_ledger is not None:
         snap_rc = handle_snapshot_cli(

@@ -19,7 +19,8 @@
         "enforce_si_units": { "type": "boolean" },
         "numeric_audit_ratchet": { "type": ["string", "null"] },
         "boundary_schemas": { "type": "array", "items": { "type": "string" } },
-        "runtime_schema_command": { "type": "array", "items": { "type": "string" } }
+        "runtime_schema_command": { "type": "array", "items": { "type": "string" } },
+        "external_contracts_lock": { "type": ["string", "null"] }
       }
     },
     "ledger": {

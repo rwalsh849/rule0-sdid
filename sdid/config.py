@@ -206,6 +206,7 @@ class SpecConfig:
     numeric_audit_ratchet: Optional[str] = None
     boundary_schemas: Tuple[str, ...] = ()
     runtime_schema_command: Tuple[str, ...] = ()
+    external_contracts_lock: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -278,6 +279,7 @@ _KNOWN_SPEC_KEYS = frozenset(
         "numeric_audit_ratchet",
         "boundary_schemas",
         "runtime_schema_command",
+        "external_contracts_lock",
     }
 )
 
@@ -595,6 +597,9 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         runtime_schema_command=_require_str_tuple(raw["runtime_schema_command"], "spec.runtime_schema_command")
         if "runtime_schema_command" in raw
         else defaults.runtime_schema_command,
+        external_contracts_lock=_require_str(raw["external_contracts_lock"], "spec.external_contracts_lock")
+        if raw.get("external_contracts_lock") is not None
+        else defaults.external_contracts_lock,
     )
 
 

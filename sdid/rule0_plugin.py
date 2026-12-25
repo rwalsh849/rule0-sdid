@@ -1491,6 +1491,19 @@ class SdidPlugin(_Rule0PluginBase):
             if config.spec.enforce_polyglot_roots:
                 spec_checks_run.append("check_polyglot_roots")
                 spec_violations.extend(audit_unmapped_source_roots(root, spec_dir=config.spec.spec_dir, config=config))
+            from sdid.external_contracts import resolve_external_lock_path, verify_external_locks
+
+            try:
+                ext_lock_p = resolve_external_lock_path(root, spec_dir=config.spec.spec_dir, config=config)
+            except SpecGuardError as exc:
+                ext_lock_p = None
+                spec_checks_run.append("check_external_locks")
+                spec_violations.append(f"[ExternalContractLock] {exc}")
+            if ext_lock_p is not None or getattr(config.spec, "external_contracts_lock", None):
+                spec_checks_run.append("check_external_locks")
+                ext_res = verify_external_locks(root, spec_dir=config.spec.spec_dir, config=config)
+                if not ext_res["ok"]:
+                    spec_violations.extend(ext_res["errors"])
             if config.spec.pending_dir and config.spec.pending_dir.strip():
                 try:
                     pend_path = resolve_inside_root(config.spec.pending_dir, root, field="pending_dir", source="verify")

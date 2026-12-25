@@ -207,7 +207,8 @@
       ],
       "id": "CAP-005",
       "negative_verification_tests": [
-        "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_contract_anti_contracts_and_breaking_gate_fail_closed"
+        "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_contract_anti_contracts_and_breaking_gate_fail_closed",
+        "tests/test_external_contracts.py::TestExternalContractLocks::test_external_lock_rejects_unhandled_enum_stale_disp_bad_digest_and_missing_handlers"
       ],
       "owner_node": "spec_engine",
       "path": "spec/capabilities/CAP-005.md",
@@ -215,7 +216,8 @@
         "spec/schemas/sdid_config.schema.json"
       ],
       "source_issues": [
-        "rwalsh849/rule0-sdid#13"
+        "rwalsh849/rule0-sdid#13",
+        "rwalsh849/rule0-sdid#38"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -223,7 +225,9 @@
       "title": "Governed Cross-Component & Cross-Team Contracts, Breaking-Change Classifier, and Cross-Repo Contract Lockfiles",
       "verification_tests": [
         "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_cross_repo_contract_lock_export_and_verify",
-        "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_governed_contract_lifecycle_option_a_gate_and_context_blast_radius"
+        "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_governed_contract_lifecycle_option_a_gate_and_context_blast_radius",
+        "tests/test_external_contracts.py::TestExternalContractLocks::test_diff_external_lock_detects_enum_checksum_and_field_drift",
+        "tests/test_external_contracts.py::TestExternalContractLocks::test_verify_external_locks_xml_json_tabular_and_polyglot_handlers"
       ]
     },
     {
@@ -250,7 +254,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 10,
+    "issue_count": 11,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -304,6 +308,12 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-sdid#38": {
+        "capabilities": [
+          "CAP-005"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-sdid#4": {
         "capabilities": [],
         "decisions": [
@@ -330,6 +340,7 @@
       "rwalsh849/rule0-sdid#33",
       "rwalsh849/rule0-sdid#34",
       "rwalsh849/rule0-sdid#37",
+      "rwalsh849/rule0-sdid#38",
       "rwalsh849/rule0-sdid#4",
       "rwalsh849/rule0-sdid#8"
     ],
@@ -604,6 +615,7 @@
       "module_globs": [
         "sdid/spec.py",
         "sdid/_spec_*.py",
+        "sdid/external_contracts.py",
         "sdid/rule0_plugin.py"
       ],
       "name": "Twin-Loop SDID Validator, Index Compiler & Design Development Engine",

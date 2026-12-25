@@ -32,7 +32,7 @@
       "depends_on": ["config_core", "ledger_engine"],
       "forbidden_deps": ["cli_entrypoint"],
       "capabilities": ["CAP-002", "CAP-004", "CAP-005"],
-      "module_globs": ["sdid/spec.py", "sdid/_spec_*.py", "sdid/rule0_plugin.py"]
+      "module_globs": ["sdid/spec.py", "sdid/_spec_*.py", "sdid/external_contracts.py", "sdid/rule0_plugin.py"]
     },
     {
       "id": "cli_entrypoint",
