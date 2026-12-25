@@ -2,6 +2,28 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.7.0 (2026-12-25)
+
+Warm-start Epoch-0 no-op export & checkpoint selection-metric alignment guards (`#37`), generalizable external upstream protocol/vendor contract locks with 100% enum-exhaustiveness & fail-closed upgrade diffs (`#38`), and Logic-First / Presentation-as-Projection mechanical tier-inversion guards (`#39`).
+
+### Added
+- **Warm-Start Epoch-0 No-Op Export Guard (`WARMSTART_NOOP_EPOCH0`) & Selection-Metric Misalignment Advisory (`SELECTION_METRIC_MISALIGNMENT`) (`sdid/_ledger_hill_climb.py`, `sdid/ledger.py`, `sdid/_spec_evals.py`, `sdid/spec.py`, `standards/ML_HILL_CLIMBING.md` §7 — PR #40, closes #37):**
+  - Standardized optional training-provenance & `checkpoint_selection` fields (`pretrain_weights`, `warmup_epochs`, `exported_epoch`, `epochs_completed`, `selection_metric` / `checkpoint_selection.metric`, `allow_noop_warmstart_export`) with fail-closed type/bounds validation (`[LedgerCheckpointSelectionInvalid]`).
+  - Emits structured `WARMSTART_NOOP_EPOCH0` warnings in `sdid ledger --verify`, `sdid ledger --hill-climb`, and `sdid spec --hill-climb` when a warm-started non-`rejected_dead_end` run exports `exported_epoch <= math.ceil(warmup_epochs)` without `allow_noop_warmstart_export: true`, with opt-in fail-closed rejection via `--reject-noop-warmstart-export` (CLI) and `reject_noop_warmstart_export: true` (`EVAL-*.md`).
+  - Added `check_selection_metric_alignment()`, optional `selection_metric_allowlist` & `primary_metric` on `EVAL-*.md`, and `--selection-metric-allowlist` on `sdid ledger --hill-climb` to flag generic selection metrics conflicting with operational goals (reminding operators to select checkpoints strictly on validation splits, never locked holdouts).
+- **External Upstream Protocol & Vendor Contract Locks (`sdid/external_contracts.py`, `sdid/config.py`, `sdid/spec.py`, `sdid/rule0_plugin.py`, `sdid/_spec_review_pillars.py`, `standards/SDID.md` §15 — PR #41, closes #38):**
+  - Added pure-stdlib `sdid.external_contracts` library API (`load_external_lock`, `verify_external_locks`, `verify_enum_exhaustiveness`, `diff_external_lock`, `extract_external_spec`, `register_external_extractor`, `render_external_diff_markdown`) for canonical `spec/external_contracts.lock.json` pinning `pinned_version`, `source_sha256`, `messages_or_schemas` (fields & `crc_extra`/checksums), `error_and_status_enums` (standard & bitmask), and 100% exhaustive `dispositions` (`handle` | `fail_closed` | `explicit_ignore` with mandatory rationale and polyglot Rust `.rs` + Python `.py` handler symbol verification).
+  - Added built-in (`normalized_json`, `json_schema`, `xml_dialect` rejecting `<!DOCTYPE`/`<!ENTITY`, `tabular`) and pluggable extractors, CLI flags `--check-external-locks` and `--diff-external-lock <CONTRACT_ID> --candidate <PATH>`, plus automatic opt-in verification in `SdidPlugin.on_verify()` and `on_review_pack()` Pillar 1 whenever `spec/external_contracts.lock.json` is present.
+- **Logic-First / Presentation-as-Projection Principle & Mechanical Tier-Inversion Guards (`sdid/_spec_validators.py`, `sdid/_spec_analysis.py`, `sdid/config.py`, `sdid/spec.py`, `sdid/rule0_plugin.py`, `standards/SDID.md` §16 — PR #42, closes #39):**
+  - Codified the Logic-First / Presentation-as-Projection principle and added the "Authoritative Logic Owner vs. Presentation Projection" check to the `DEC-*.md` template in `standards/SDID.md`.
+  - Added `validate_logic_first_decision_scope()` (`[SpecTierInversionDecision]`, advisory by default; fail-closed under `spec.enforce_logic_first_decisions: true` or `--check-tier-inversion`; opt-out via `advisory_only: true` on `DEC-*.md`) and opt-in `audit_interface_raw_ingest_imports()` (`[SpecTierInversionImport]` via `spec.raw_ingest_modules` / `spec.authoritative_domain_layers`, enforced in `--check-tier-inversion`, `--check-graph-imports`, `SdidPlugin.on_check()`, and `SdidPlugin.on_verify()`).
+
+### Upgrade Notes
+- **100% backwards-compatible minor release (`0.6.0` → `0.7.0`):**
+  - All new config fields (`spec.external_contracts_lock`, `spec.enforce_logic_first_decisions`, `spec.raw_ingest_modules`, `spec.authoritative_domain_layers`) and `EVAL-*.md` fields (`reject_noop_warmstart_export`, `selection_metric_allowlist`, `primary_metric`) are strictly opt-in; classic SDID repositories produce byte-identical compiled `spec_graph.json` and `SPEC_INDEX.md`.
+  - External contract lock verification auto-activates only when `spec/external_contracts.lock.json` exists or `spec.external_contracts_lock` is explicitly configured.
+  - Upgrade via `pip install -U "rule0-sdid==0.7.0"` (or `pip install -U "rule0[sdid]==1.4.1" "rule0-sdid>=0.7.0"` / `git -C .sdid fetch --tags && git -C .sdid checkout v0.7.0`).
+
 ## 0.6.0 (2026-12-25)
 
 Review-pack train-aware fix, gitignored `evidence_refs` rejection, local-vs-CI `[SpecApiDrift]` parity, brownfield `env_provenance` / dirty-tree ratchet, champion-aware suite/phase ledger resolution, mechanical `--hill-climb` analyzers, and hard-negative mining holdout-isolation & recall-collapse guards (PR #35, closes #32, #33, #34).
