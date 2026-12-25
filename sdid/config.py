@@ -169,6 +169,12 @@ class LedgerConfig:
     require_env_provenance_for_promoted: bool = False
     forbid_dirty_tree_for_promoted: bool = False
     env_world_watch_paths: Tuple[str, ...] = ()
+    env_provenance_legacy_run_ids: Tuple[str, ...] = ()
+    env_provenance_required_phases: Tuple[str, ...] = ()
+    env_provenance_exempt_phases: Tuple[str, ...] = ()
+    env_provenance_required_run_kinds: Tuple[str, ...] = ()
+    env_provenance_exempt_run_kinds: Tuple[str, ...] = ()
+    forbid_dirty_tree_legacy_run_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -236,6 +242,12 @@ _KNOWN_LEDGER_KEYS = frozenset(
         "require_env_provenance_for_promoted",
         "forbid_dirty_tree_for_promoted",
         "env_world_watch_paths",
+        "env_provenance_legacy_run_ids",
+        "env_provenance_required_phases",
+        "env_provenance_exempt_phases",
+        "env_provenance_required_run_kinds",
+        "env_provenance_exempt_run_kinds",
+        "forbid_dirty_tree_legacy_run_ids",
     }
 )
 
@@ -345,6 +357,38 @@ def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
             "Config fields 'ledger.split_audit_required_run_kinds' and 'ledger.split_audit_exempt_run_kinds' "
             f"must be disjoint; overlapping run_kind(s): {overlap_kinds}"
         )
+    env_req_phases = (
+        _require_str_tuple(raw["env_provenance_required_phases"], "ledger.env_provenance_required_phases")
+        if "env_provenance_required_phases" in raw
+        else defaults.env_provenance_required_phases
+    )
+    env_exempt_phases = (
+        _require_str_tuple(raw["env_provenance_exempt_phases"], "ledger.env_provenance_exempt_phases")
+        if "env_provenance_exempt_phases" in raw
+        else defaults.env_provenance_exempt_phases
+    )
+    env_overlap_phases = sorted(set(env_req_phases) & set(env_exempt_phases))
+    if env_overlap_phases:
+        raise ConfigError(
+            "Config fields 'ledger.env_provenance_required_phases' and 'ledger.env_provenance_exempt_phases' "
+            f"must be disjoint; overlapping phase(s): {env_overlap_phases}"
+        )
+    env_req_run_kinds = (
+        _require_str_tuple(raw["env_provenance_required_run_kinds"], "ledger.env_provenance_required_run_kinds")
+        if "env_provenance_required_run_kinds" in raw
+        else defaults.env_provenance_required_run_kinds
+    )
+    env_exempt_run_kinds = (
+        _require_str_tuple(raw["env_provenance_exempt_run_kinds"], "ledger.env_provenance_exempt_run_kinds")
+        if "env_provenance_exempt_run_kinds" in raw
+        else defaults.env_provenance_exempt_run_kinds
+    )
+    env_overlap_kinds = sorted(set(env_req_run_kinds) & set(env_exempt_run_kinds))
+    if env_overlap_kinds:
+        raise ConfigError(
+            "Config fields 'ledger.env_provenance_required_run_kinds' and 'ledger.env_provenance_exempt_run_kinds' "
+            f"must be disjoint; overlapping run_kind(s): {env_overlap_kinds}"
+        )
     return LedgerConfig(
         default_ledger_relpath=_require_str(raw["default_ledger_relpath"], "ledger.default_ledger_relpath")
         if "default_ledger_relpath" in raw
@@ -396,6 +440,20 @@ def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
         )
         if "env_world_watch_paths" in raw
         else defaults.env_world_watch_paths,
+        env_provenance_legacy_run_ids=_require_str_tuple(
+            raw["env_provenance_legacy_run_ids"], "ledger.env_provenance_legacy_run_ids"
+        )
+        if "env_provenance_legacy_run_ids" in raw
+        else defaults.env_provenance_legacy_run_ids,
+        env_provenance_required_phases=env_req_phases,
+        env_provenance_exempt_phases=env_exempt_phases,
+        env_provenance_required_run_kinds=env_req_run_kinds,
+        env_provenance_exempt_run_kinds=env_exempt_run_kinds,
+        forbid_dirty_tree_legacy_run_ids=_require_str_tuple(
+            raw["forbid_dirty_tree_legacy_run_ids"], "ledger.forbid_dirty_tree_legacy_run_ids"
+        )
+        if "forbid_dirty_tree_legacy_run_ids" in raw
+        else defaults.forbid_dirty_tree_legacy_run_ids,
     )
 
 

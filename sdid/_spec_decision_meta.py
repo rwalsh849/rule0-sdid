@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -53,6 +54,67 @@ _TICKET_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A-Za-z0-9
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
+_GIT_REF_CHECK_TIMEOUT_S = 10.0
+
+
+def _find_gitignored_untracked_relpaths(repo_root: Path, rel_paths: Sequence[str]) -> Set[str]:
+    """Return subset of `rel_paths` that match `.gitignore` and are not tracked in Git.
+
+    No-ops cleanly when `repo_root` is not a Git repository (e.g., non-Git temp directories in tests).
+    """
+    if not rel_paths:
+        return set()
+    root = Path(repo_root).resolve()
+    if not (root / ".git").exists():
+        return set()
+    unique_paths = sorted({p.replace("\\", "/").lstrip("./") for p in rel_paths if p})
+    if not unique_paths:
+        return set()
+    stdin_payload = ("\x00".join(unique_paths) + "\x00").encode("utf-8")
+    try:
+        ign_proc = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
+            input=stdin_payload,
+            capture_output=True,
+            check=False,
+            timeout=_GIT_REF_CHECK_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.stderr.write(f"WARNING: git check-ignore failed for evidence_refs in {root}: {exc}\n")
+        return set()
+    if ign_proc.returncode == 1 or not ign_proc.stdout:
+        return set()
+    if ign_proc.returncode != 0:
+        detail = ign_proc.stderr.decode("utf-8", errors="replace").strip()
+        sys.stderr.write(f"WARNING: git check-ignore exited {ign_proc.returncode} in {root}: {detail}\n")
+        return set()
+    ignored = {
+        tok.decode("utf-8", errors="replace").replace("\\", "/").lstrip("./")
+        for tok in ign_proc.stdout.split(b"\x00")
+        if tok
+    }
+    if not ignored:
+        return set()
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--", *sorted(ignored)],
+            capture_output=True,
+            check=False,
+            timeout=_GIT_REF_CHECK_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.stderr.write(f"WARNING: git ls-files failed for evidence_refs in {root}: {exc}\n")
+        return ignored
+    if ls_proc.returncode != 0:
+        return ignored
+    tracked = {
+        tok.decode("utf-8", errors="replace").replace("\\", "/").lstrip("./")
+        for tok in ls_proc.stdout.split(b"\x00")
+        if tok
+    }
+    return ignored - tracked
+
+
 def validate_decision_evidence_refs(
     *,
     did: str,
@@ -63,9 +125,11 @@ def validate_decision_evidence_refs(
     ledger_outcomes: Optional[Mapping[str, Set[str]]],
     errors: List[str],
 ) -> None:
-    """Validate `DEC-*.md` evidence_refs prefixes, file existence, ledger outcomes, and accepted-status backing."""
+    """Validate `DEC-*.md` evidence_refs prefixes, file existence, gitignore hygiene, ledger outcomes, and accepted-status backing."""
     cited_ledger_runs: List[str] = []
+    existing_file_refs: List[Tuple[str, str, str]] = []
     concrete_ref_count = 0
+    root_path = Path(repo_root).resolve()
     for ref in evidence_refs:
         if ref.startswith("run:"):
             concrete_ref_count += 1
@@ -110,6 +174,12 @@ def validate_decision_evidence_refs(
                 continue
             if not resolved.is_file():
                 errors.append(f"[Decisions] {rel}: {prefix} evidence_ref {ref!r} does not exist on disk")
+            else:
+                try:
+                    canon_rel = resolved.relative_to(root_path).as_posix()
+                except ValueError:
+                    canon_rel = rel_target.replace("\\", "/").lstrip("./")
+                existing_file_refs.append((ref, prefix, canon_rel))
         elif ref.startswith(NON_EMPIRICAL_EVIDENCE_PREFIXES):
             prefix, raw_val = ref.split(":", 1)
             if not raw_val.strip():
@@ -120,6 +190,17 @@ def validate_decision_evidence_refs(
             cited_ledger_runs.append(ref)
             if ledger_outcomes is not None and ref not in ledger_outcomes:
                 errors.append(f"[Decisions] {rel}: evidence_ref {ref!r} not found in ledger run_ids")
+
+    if existing_file_refs:
+        ignored_untracked = _find_gitignored_untracked_relpaths(
+            root_path, [canon_rel for _, _, canon_rel in existing_file_refs]
+        )
+        for ref, prefix, canon_rel in existing_file_refs:
+            if canon_rel in ignored_untracked:
+                errors.append(
+                    f"[Decisions] {rel}: {prefix} evidence_ref {ref!r} points to a gitignored untracked path "
+                    f"({canon_rel}) that will fail in clean CI checkouts"
+                )
 
     if status == "accepted" and evidence_refs and concrete_ref_count == 0:
         errors.append(

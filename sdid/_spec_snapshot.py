@@ -856,6 +856,12 @@ def load_ledger_outcomes(
                     row_label=row_label,
                     require_env_provenance_for_promoted=lcfg.require_env_provenance_for_promoted,
                     forbid_dirty_tree_for_promoted=lcfg.forbid_dirty_tree_for_promoted,
+                    legacy_run_ids=lcfg.env_provenance_legacy_run_ids,
+                    dirty_tree_legacy_run_ids=lcfg.forbid_dirty_tree_legacy_run_ids,
+                    required_phases=lcfg.env_provenance_required_phases,
+                    exempt_phases=lcfg.env_provenance_exempt_phases,
+                    required_run_kinds=lcfg.env_provenance_required_run_kinds,
+                    exempt_run_kinds=lcfg.env_provenance_exempt_run_kinds,
                 )
             )
             if lcfg.check_prf1_consistency:

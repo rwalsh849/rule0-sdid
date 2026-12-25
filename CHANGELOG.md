@@ -2,6 +2,26 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## Unreleased
+
+### Fixed
+- **Missing Review-Pack Helpers in Train-Aware `spec_first` Audit (`sdid/_spec_review_pillars.py` — closes #32):** Defined `collect_diff_name_status` and `is_under_any_dir_prefix` in `sdid/_spec_review_pillars.py`, fixing `NameError` crashes in `_audit_spec_first_train_aware()` on multi-commit / `--no-ff` merge-train PRs.
+- **Ledger Suite/Champion Resolution in Twin-Loop Evaluators (`sdid/_spec_evals.py` — closes #34):** Resolved ledger rows by `best_so_far.run_id`, `eval_suite`/`suite`, and `phase` fallback using `flatten_numeric_metrics()` for nested metrics, and prioritized `promoted` / non-`rejected_dead_end` rows so negative experiments never clobber active champions.
+
+### Added
+- **Gitignored `evidence_refs` Rejection & Local-vs-CI `[SpecApiDrift]` Parity (`sdid/_spec_decision_meta.py`, `sdid/rule0_plugin.py` — closes #33):**
+  - `validate_decision_evidence_refs()` fails closed when a `doc:`/`test:`/`audit:` reference points to a `.gitignore`d untracked file inside a Git repository, catching local-only references before they break clean CI checkouts.
+  - `SdidPlugin.on_verify()` now runs `audit_spec_api_drift()` when `base_ref` is available (non-staged), closing the local `rule0 verify` vs CI `PR Review Pack` `[SpecApiDrift]` mismatch.
+- **Brownfield `env_provenance` / Dirty-Tree Ratchet & Mechanical `--hill-climb` Analyzers (`sdid/config.py`, `sdid/ledger.py`, `sdid/_spec_evals.py`, `sdid/_spec_snapshot.py`, `sdid/_spec_validators.py`, `sdid/spec.py`, `sdid/rule0_plugin.py` — closes #34):**
+  - Added opt-in `LedgerConfig` brownfield grandfathering & scoping fields (`env_provenance_legacy_run_ids`, `env_provenance_required_phases`, `env_provenance_exempt_phases`, `env_provenance_required_run_kinds`, `env_provenance_exempt_run_kinds`, `forbid_dirty_tree_legacy_run_ids`) and matching CLI flags on `sdid ledger --verify`, while always verifying any `env_provenance` block that *is* present fail-closed against tampering.
+  - Verified non-`unverified` `best_so_far.run_id` entries against configured ledgers during `validate_spec(..., verify_ledger=True)` and rejected `best_so_far.status == "meets_goal"` citing `rejected_dead_end` runs.
+  - Added `sdid spec --hill-climb [--node <id>] [--stagnation-threshold N] [--fail-on-goal-gap] [--json]` and standalone `sdid ledger --ledger <path> --hill-climb [--suite S] [--phase P] [--objective O] [--goal G]` to evaluate promotion candidates (`project_goals`, `objective`, `tie_breaker`, `min_margin`, `split_audit`, `ENV_DRIFT`) and flag capacity-wall stagnation streaks (`ML_HILL_CLIMBING.md` §4), plus `SdidPlugin.on_advise()` hill-climbing advisories.
+
+### Upgrade Notes
+- **Backwards-compatible for classic & Twin-Loop SDID repositories:** All new `LedgerConfig` scoping keys default to `()`, and classic SDID repositories produce byte-identical compiled `spec_graph.json` and `SPEC_INDEX.md`.
+- Repositories with `.gitignore`d untracked files referenced by `DEC-*.md` `doc:`/`test:`/`audit:` `evidence_refs` will now fail closed locally before CI breaks; replace those refs with tracked files or `run:`/`issue:`/`pr:` references.
+- `rule0 verify` (non-staged with a `base_ref`) now surfaces `[SpecApiDrift]` violations locally matching CI `PR Review Pack`.
+
 ## 0.5.1 (2026-12-24)
 
 Hygiene, self-dogfooding, and CI test-audit release covering CLI capability parity, timing budgets, `pytest` helper collection, `compute_watch_paths_sha256` cache exclusions, and `[SilentSwallower]` cleanup.

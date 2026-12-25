@@ -1,6 +1,6 @@
 # ML Hill-Climbing & Model Lifecycle Standard
 
-> Harness-agnostic, domain-neutral methodology for iterative machine learning, ranking, scoring, and empirical modeling. Pairs with [`EXPERIMENT_LEDGER.md`](EXPERIMENT_LEDGER.md) (`rule0/ledger.py`), [`EVAL_AND_OUTPUT_AUDIT.md`](EVAL_AND_OUTPUT_AUDIT.md), and [`SDID.md`](SDID.md). Opt-in for repositories that train, tune, calibrate, or evaluate statistical/ML models.
+> Harness-agnostic, domain-neutral methodology for iterative machine learning, ranking, scoring, and empirical modeling. Pairs with [`EXPERIMENT_LEDGER.md`](EXPERIMENT_LEDGER.md) (`sdid ledger`), [`EVAL_AND_OUTPUT_AUDIT.md`](EVAL_AND_OUTPUT_AUDIT.md), and [`SDID.md`](SDID.md). Opt-in for repositories that train, tune, calibrate, or evaluate statistical/ML models.
 
 ---
 
@@ -9,7 +9,7 @@
 1. **Match Split Boundaries to Real Correlation Structure:** Never evaluate correlated data with naive random row splits. Group cross-validation and train/val/test splits by the actual unit of correlation — entity, user, session, source document, group/cluster, time window, or physical block — so near-duplicates never leak across splits.
 2. **Lock at Least One Untouched Zero-Shot Holdout:** Designate a representative real-world holdout set strictly off-limits for feature engineering, threshold tuning, hyperparameter sweeps, or prompt iteration. Report its score only as a final generalization check.
 3. **Representative Cohorts Over Toy Fixtures:** Do not promote model, ranking, or preprocessing changes on single-item spot checks or minimal smoke fixtures. Validate against stratified real-corpus cohorts plus hard negatives (see also [`WORK_QUEUE_AND_TRAIN.md`](WORK_QUEUE_AND_TRAIN.md) §2 for sandbox-to-local handoffs).
-4. **Enforce Mechanically (`rule0/split_audit.py`):** Run `rule0-split-audit` against `(train_records, eval_records)` to emit a canonical `split_audit` block (`zero_leakage_verified: true`, `train_groups`, `eval_groups`, `audit_sha256`), seal `train_groups` / `train_split_manifest_sha256` inside `rule0/ledger.py` `lock_checkpoint()`, and enable `ledger.require_split_audit_for_promoted: true` in `.agents/rule0.json` to ratchet promoted runs fail-closed.
+4. **Enforce Mechanically (`sdid split-audit`):** Run `sdid split-audit` against `(train_records, eval_records)` to emit a canonical `split_audit` block (`zero_leakage_verified: true`, `train_groups`, `eval_groups`, `audit_sha256`), seal `train_groups` / `train_split_manifest_sha256` inside `sdid/ledger.py` `lock_checkpoint()`, and enable `ledger.require_split_audit_for_promoted: true` in `.agents/sdid.json` / `.agents/rule0.json` to ratchet promoted runs fail-closed.
 
 ---
 
@@ -23,7 +23,7 @@
 ## 3. Mechanistic Ablation Attribution & No Synthetic Backfills
 
 1. **Verify What Actually Caused the Gain:** Before attributing a metric jump to a new module, feature, loss term, or transform, run controlled ablations / negative controls and inspect learned weights, gates, or coefficients. If a new component collapses toward a no-op (e.g., near-zero learned weight), attribute the improvement to whatever else changed (such as augmentation, data cleaning, or regularization) rather than keeping dead complexity.
-2. **Log Both Wins and Negative Results:** Record baselines, ablations, Pareto trade-offs, and `rejected_dead_end` experiments in the append-only experiment ledger (`rule0/ledger.py`) with exact provenance so future sessions never repeat disproven ideas.
+2. **Log Both Wins and Negative Results:** Record baselines, ablations, Pareto trade-offs, and `rejected_dead_end` experiments in the append-only experiment ledger (`sdid ledger`) with exact provenance so future sessions never repeat disproven ideas.
 3. **Never Backfill Synthetic Proxy Signals onto Historical Logs:** When introducing a new signal that was not recorded in historical telemetry, strictly forbid fabricating, approximating, or backfilling proxy values onto past logs to make offline training/evaluation appear apples-to-apples. Either collect real observations for a cycle first, or document an explicit judgment call backed by side-by-side human evaluation ([`EVAL_AND_OUTPUT_AUDIT.md`](EVAL_AND_OUTPUT_AUDIT.md) §1) and a pre-agreed post-deploy validation plan ([`RELEASE_AND_DEPLOY.md`](RELEASE_AND_DEPLOY.md)).
 
 ---
@@ -36,10 +36,10 @@ Separate routine data freshness from model mutation so scheduled syncs never des
 | :--- | :--- | :--- |
 | **Tier 0 — No Rebuild** | Rely on normal incremental data/index updates; mutate `0` model artifacts. | Routine small data changes below defined drift thresholds. |
 | **Tier 1 — Lightweight Refresh** | Rebuild lookup tables, alias/lexicon indexes, or calibration metadata without retraining model weights. | Entity/alias coverage or minor metadata drift where underlying representations still generalize. |
-| **Tier 2 — Targeted Continuation** | Lock the current champion in the checkpoint vault (`rule0/ledger.py`), refresh auxiliary artifacts, and run a focused continuation/fine-tune pass. | Localized slice failures, moderate distribution shift, or new task examples that fit within current model capacity. |
+| **Tier 2 — Targeted Continuation** | Lock the current champion in the checkpoint vault (`sdid/ledger.py`), refresh auxiliary artifacts, and run a focused continuation/fine-tune pass. | Localized slice failures, moderate distribution shift, or new task examples that fit within current model capacity. |
 | **Tier 3 — Clean Full Retrain** | Retrain from scratch (or upgrade architecture/capacity) in one joint pass over all tasks, slices, and hard negatives. | Major schema/domain/volume shifts, backbone upgrades, or when Tier 2 hits a capacity wall. |
 
-1. **Capacity-Wall ("Whack-a-Mole") Stop Rule:** When stacked `Tier 2` continuation patches begin exhibiting cross-slice boundary displacement — fixing one cohort regresses another previously passing cohort or hard-negative slice — **halt further sequential continuation patching immediately**. Escalate directly to a clean `Tier 3` joint retrain (and record the dead end in the ledger and SDID `anti_specs`).
+1. **Capacity-Wall ("Whack-a-Mole") Stop Rule:** When stacked `Tier 2` continuation patches begin exhibiting cross-slice boundary displacement — fixing one cohort regresses another previously passing cohort or hard-negative slice — **halt further sequential continuation patching immediately**. Escalate directly to a clean `Tier 3` joint retrain (and record the dead end in the ledger and SDID `anti_specs`). Use `sdid spec --repo-root . --hill-climb` (or `sdid ledger --ledger <path> --hill-climb --stagnation-threshold 5`) to mechanically detect consecutive non-improving / `rejected_dead_end` streaks and verify promotion candidates against `project_goals`, `objective`, `tie_breaker`, `min_margin`, `split_audit`, and `ENV_DRIFT`.
 2. **Read-Only Drift Monitoring:** Scheduled drift checks run strictly read-only against data stores and emit structured alert/report payloads naming the triggered threshold and recommended tier. Never auto-retrain or overwrite promoted checkpoints unattended.
 
 ---
@@ -47,5 +47,5 @@ Separate routine data freshness from model mutation so scheduled syncs never des
 ## 5. Hard Promotion Gates & Regime-Conditional Routing
 
 1. **Fail-Closed Quantitative Promotion Gates:** Define explicit promotion gates covering global quality, worst-slice performance, hard-negative false-positive rate (FPR), calibration coverage, and sample-size minimums. Never promote a candidate that fails any mandatory gate, even if an aggregate score rises.
-2. **Lock Outgoing Champion First:** Always create an immutable SHA-256 checkpoint lock (`rule0/ledger.py` vault) before overwriting or promoting over a known-good artifact.
+2. **Lock Outgoing Champion First:** Always create an immutable SHA-256 checkpoint lock (`sdid/ledger.py` vault) before overwriting or promoting over a known-good artifact.
 3. **Regime-Conditional Routing Over Averaged Compromises:** When a model or pipeline wins on average but degrades catastrophically in a known operating regime (e.g., missing input modality, low-resource slice, cold-start entity, or uncalibrated sensor/input), do **not** ship the compromised average alone. Route explicitly by detected operating regime to a regime-safe model/fallback, and capture the trade-off and rejected single-model approach as an SDID `DEC-*` record with explicit `anti_specs` (`standards/SDID.md`).

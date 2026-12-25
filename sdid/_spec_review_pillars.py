@@ -80,6 +80,76 @@ def _norm_relpath(raw: str) -> str:
     return norm
 
 
+def is_under_any_dir_prefix(rel_posix: str, dirs: Sequence[str]) -> bool:
+    for raw_d in dirs:
+        clean = str(raw_d or "").replace("\\", "/").strip("/")
+        if not clean:
+            continue
+        if clean == "." or rel_posix == clean or rel_posix.startswith(f"{clean}/"):
+            return True
+    return False
+
+
+def collect_diff_name_status(
+    root: Path,
+    merge_base_sha: str,
+    git_head_sha: str,
+    *,
+    exclude_relpaths: Sequence[str] = (),
+) -> List[Tuple[str, Optional[str], str]]:
+    """Return `(status_code, old_relpath_or_none, new_relpath)` for `<merge_base_sha>..<git_head_sha>`."""
+    excluded = {_norm_relpath(r) for r in exclude_relpaths if r}
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "-z",
+            merge_base_sha,
+            git_head_sha,
+        ],
+        capture_output=True,
+        check=False,
+        timeout=GIT_TIMEOUT_S,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"[ReceiptGitError] git diff --name-status failed: {detail}")
+
+    tokens = proc.stdout.decode("utf-8", errors="replace").split("\x00")
+    entries: List[Tuple[str, Optional[str], str]] = []
+    idx = 0
+    while idx < len(tokens):
+        st = tokens[idx].strip()
+        idx += 1
+        if not st:
+            continue
+        code = st[0]
+        if code in ("R", "C"):
+            if idx + 1 >= len(tokens):
+                break
+            old_p = _norm_relpath(tokens[idx])
+            new_p = _norm_relpath(tokens[idx + 1])
+            idx += 2
+            if new_p in excluded:
+                continue
+            entries.append((st, old_p, new_p))
+        else:
+            if idx >= len(tokens):
+                break
+            rel_p = _norm_relpath(tokens[idx])
+            idx += 1
+            if rel_p in excluded:
+                continue
+            old_p = None if code == "A" else rel_p
+            entries.append((st, old_p, rel_p))
+    return entries
+
+
 def _git_show_blob_text(root: Path, rev: str, rel_posix: str) -> Optional[str]:
     proc = run_git_review(root, ["show", f"{rev}:{rel_posix}"])
     if proc.returncode != 0:

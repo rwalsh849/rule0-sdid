@@ -27,7 +27,16 @@
       "properties": {
         "default_ledger_relpath": { "type": "string" },
         "default_markdown_relpath": { "type": "string" },
-        "require_split_audit_for_promoted": { "type": "boolean" }
+        "require_split_audit_for_promoted": { "type": "boolean" },
+        "require_env_provenance_for_promoted": { "type": "boolean" },
+        "forbid_dirty_tree_for_promoted": { "type": "boolean" },
+        "env_world_watch_paths": { "type": "array", "items": { "type": "string" } },
+        "env_provenance_legacy_run_ids": { "type": "array", "items": { "type": "string" } },
+        "env_provenance_required_phases": { "type": "array", "items": { "type": "string" } },
+        "env_provenance_exempt_phases": { "type": "array", "items": { "type": "string" } },
+        "env_provenance_required_run_kinds": { "type": "array", "items": { "type": "string" } },
+        "env_provenance_exempt_run_kinds": { "type": "array", "items": { "type": "string" } },
+        "forbid_dirty_tree_legacy_run_ids": { "type": "array", "items": { "type": "string" } }
       }
     }
   },
