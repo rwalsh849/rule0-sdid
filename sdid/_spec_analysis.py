@@ -471,6 +471,158 @@ def audit_spec_graph_imports_impl(
     return violations
 
 
+def _matches_raw_ingest_pattern(
+    mod_name: str,
+    candidate_relpaths: Sequence[str],
+    pattern: str,
+) -> bool:
+    pat = str(pattern or "").strip()
+    if not pat:
+        return False
+    norm_pat = pat.replace("\\", "/").lstrip("./")
+    if "/" in norm_pat or "*" in norm_pat or norm_pat.endswith(".py"):
+        for cand in candidate_relpaths:
+            norm_c = cand.replace("\\", "/").lstrip("./")
+            if norm_c == norm_pat or match_module_glob(norm_c, norm_pat):
+                return True
+        return False
+    if mod_name == pat or mod_name.startswith(pat + "."):
+        return True
+    pat_path = pat.replace(".", "/")
+    for cand in candidate_relpaths:
+        norm_c = cand.replace("\\", "/").lstrip("./")
+        if norm_c in (f"{pat_path}.py", f"{pat_path}/__init__.py") or norm_c.startswith(f"{pat_path}/"):
+            return True
+    return False
+
+
+def audit_interface_raw_ingest_imports_impl(
+    repo_root: Path,
+    *,
+    validate_system_graph_fn: Callable[[Path, Path, str, List[str]], Dict[str, Dict[str, Any]]],
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Fail closed with `[SpecTierInversionImport]` when `tier: interface` modules import `spec.raw_ingest_modules` (`#39`)."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    raw_ingest_pats = tuple(str(p).strip() for p in getattr(cfg.spec, "raw_ingest_modules", ()) if str(p).strip())
+    if not raw_ingest_pats:
+        return []
+
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="TierInversion")
+    except SpecGuardError as exc:
+        return [f"[SpecTierInversionImport] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecTierInversionImport] Spec directory does not exist: {eff_spec_dir}"]
+
+    spec_rel = spec_path.relative_to(root).as_posix()
+    graph_errors: List[str] = []
+    nodes_by_id = validate_system_graph_fn(spec_path, root, spec_rel, graph_errors)
+    if graph_errors:
+        return graph_errors
+
+    interface_nodes: Dict[str, Tuple[str, ...]] = {
+        nid: tuple(node.get("module_globs") or ())
+        for nid, node in sorted(nodes_by_id.items())
+        if str(node.get("tier") or "").strip() == "interface" and node.get("module_globs")
+    }
+    if not interface_nodes:
+        return []
+
+    auth_layers = tuple(
+        str(x).strip() for x in getattr(cfg.spec, "authoritative_domain_layers", ()) if str(x).strip()
+    )
+    auth_hint = ", ".join(auth_layers) if auth_layers else "core/domain/service/runtime"
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    seen: Set[Path] = set()
+    py_files: List[Path] = []
+    for raw_dir in cfg.rule0.scan_dirs:
+        base = (root / raw_dir).resolve()
+        if base.is_file() and base.suffix == ".py" and base not in seen:
+            seen.add(base)
+            py_files.append(base)
+        elif base.is_dir():
+            for fp in _walk_spec_source_files(base, skip_dirs, (".py",)):
+                if fp not in seen:
+                    seen.add(fp)
+                    py_files.append(fp)
+
+    source_roots: List[str] = []
+    for raw_src_root in (*cfg.rule0.strict_src_dirs, *cfg.rule0.scan_dirs):
+        norm_root = str(raw_src_root or "").replace("\\", "/").strip("/")
+        if (
+            norm_root
+            and norm_root != "."
+            and norm_root not in source_roots
+            and _is_non_package_source_root(root, norm_root)
+        ):
+            source_roots.append(norm_root)
+
+    violations: List[str] = []
+    for fp in sorted(py_files):
+        rel = fp.relative_to(root).as_posix()
+        owning_iface = sorted(
+            nid for nid, globs in interface_nodes.items() if any(match_module_glob(rel, g) for g in globs)
+        )
+        if not owning_iface:
+            continue
+
+        text = fp.read_text(encoding="utf-8-sig", errors="replace")
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError as exc:
+            violations.append(f"[SpecTierInversionImport] SyntaxError in {rel}:{exc.lineno}: {exc.msg}")
+            continue
+
+        recorded: Set[Tuple[int, str, str]] = set()
+        for node in ast.walk(tree):
+            imported_mods: List[Tuple[int, str, bool]] = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_mods.append((node.lineno, alias.name, False))
+            elif isinstance(node, ast.ImportFrom):
+                lvl = int(getattr(node, "level", 0) or 0)
+                is_rel = lvl > 0
+                base_mod = (
+                    _resolve_relative_import_module(rel, lvl, node.module) if is_rel else (node.module or "")
+                )
+                if base_mod:
+                    imported_mods.append((node.lineno, base_mod, is_rel))
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_mods.append((node.lineno, f"{base_mod}.{alias.name}", is_rel))
+
+            for lineno, mod, is_rel in imported_mods:
+                line_txt = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                if _RULE0_OK_RE.search(line_txt):
+                    continue
+                cand_rels = _module_to_candidate_relpaths(
+                    mod,
+                    source_roots=source_roots,
+                    repo_root=root,
+                    is_relative=is_rel,
+                )
+                for pat in raw_ingest_pats:
+                    if _matches_raw_ingest_pattern(mod, cand_rels, pat):
+                        for nid in owning_iface:
+                            sig = (lineno, nid, pat)
+                            if sig in recorded:
+                                continue
+                            recorded.add(sig)
+                            violations.append(
+                                f"[SpecTierInversionImport] {rel}:{lineno} (tier='interface' node {nid!r}) "
+                                f"directly imports raw-ingest module `{mod}` (matches {pat!r}); "
+                                f"Presentation-as-Projection requires consuming an authoritative non-interface "
+                                f"layer ({auth_hint}) instead of bypassing logic to parse raw feeds."
+                            )
+    return violations
+
+
 def audit_spec_module_coverage_impl(
     repo_root: Path,
     *,

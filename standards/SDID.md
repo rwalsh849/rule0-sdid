@@ -116,7 +116,7 @@ spec/
   - Compiled into the `## Pending Decisions & Open Questions` table in `spec/SPEC_INDEX.md` and `pending_decisions` array in `spec/spec_graph.json`. Query via `rule0/spec.py --pending-decisions`, render an opt-in 3-question human-alignment elicitation card (1. Trade-off & Options, 2. Active Fail-Closed Default `default_in_code` + `blocking_for`, 3. Falsifiable `reopen_triggers` & `anti_specs` to lock upon resolution) via `rule0/spec.py --elicit-decision <DEC-ID> [--json]`, and enforce milestone gates with `--fail-on-blocking-decisions preprod|release` (exact `blocking_for` match; exits `1` on blockers).
 - **Required body headings:**
   - `## Context & Evidence`
-  - `## Decision`
+  - `## Decision` *(for any decision touching authoritative state, safety limits, exclusions, or presentation layers, explicitly answer: **Authoritative Logic Owner vs. Presentation Projection** — which `tier != interface` node owns the authoritative state/enforcement, and how `tier: interface` projects it read-only?)*
   - `## Anti-Specs (Do Not Rebuild)`
 
 ### Layer 5 — `spec/contracts/` & Compiled Indexes
@@ -358,5 +358,19 @@ For external wire protocols, binary/XML dialects, agency/vendor schemas, and thi
   sdid spec --repo-root . --diff-external-lock <CONTRACT_ID> --candidate <NEW_SPEC_PATH> [--extractor xml_dialect|json_schema|tabular|normalized_json] [--json]
   ```
   Compares a candidate newer upstream artifact (via built-in or custom registered extractors in `sdid.external_contracts`) against the pinned lock entry, surfacing every added/removed/renamed enum member, changed numeric code, wire checksum (`crc_extra`) drift, and field mutation, and exiting non-zero until all breaking drift and new enum members carry explicit dispositions. Automatically integrated into `rule0 verify` (`SdidPlugin.on_verify`) and `rule0 review-pack` Pillar 1 when `spec/external_contracts.lock.json` is present.
+
+---
+
+## 16. Logic-First / Presentation-as-Projection & Mechanical Tier-Inversion Guards (`#39`)
+
+To prevent **Presentation-Before-Logic Inversion** (where authoritative domain state, safety constraints, or external data parsing are wired directly into UI/overlay layers before or around logic layers, creating split-source-of-truth seams):
+
+1. **Logic Layer First:** Whenever a capability or decision introduces authoritative domain state, safety constraints, hard exclusions, ceilings, or lifecycle transitions, the owning `tier != interface` (`core` / `domain` / `service` / `runtime` / `data`) contract, schema, and enforcement logic MUST be designed and wired **before** any `tier: interface` presentation work.
+2. **Presentation as Pure Projection (Single Source of Truth):** Every `tier: interface` / UI / overlay node MUST render strictly as a read-only projection of authoritative logic-layer outputs/DTOs. Presentation layers MUST NOT bypass logic layers to re-parse raw external safety/data feeds or hold parallel shadow state.
+3. **Explicit Advisory-Only Boundary:** Non-authoritative situational-awareness overlays (e.g., reference basemaps, non-enforced visual annotations) MUST be explicitly marked `advisory_only: true` in `DEC-*.md` frontmatter so they are never confused with enforced logic-layer constraints.
+
+### Mechanical Enforcement (`sdid spec --check-tier-inversion` / `.agents/rule0.json`)
+- **Decision / Capability Scope Audit (`[SpecTierInversionDecision]`):** Detects active `DEC-*.md` records whose `## Decision` or `anti_specs` declare hard enforcement/safety/exclusion language (`exclusion`, `no-fly`, `ceiling`, `geofence`, `veto`, `hard limit`, `hard stop`, `safety interlock`, `authoritative state`, etc.) while linking *only* to `tier: interface` capabilities (and not marked `advisory_only: true`). Surfaces as non-blocking advisories in `sdid spec --check` by default, and fails closed when `spec.enforce_logic_first_decisions: true` or `--check-tier-inversion` is enabled.
+- **Opt-In Raw-Ingest Import Guard for `tier: interface` Nodes (`[SpecTierInversionImport]`):** Configure `spec.raw_ingest_modules` (file globs or dotted Python module prefixes) and optional `spec.authoritative_domain_layers` in `.agents/sdid.json` / `.agents/rule0.json`. Any `tier: interface` module directly importing a raw-ingest parser/loader fails closed during `--check-graph-imports`, `--check-tier-inversion`, `SdidPlugin.on_check()`, and `SdidPlugin.on_verify()` (unless annotated with `# rule0-ok:`).
 
 

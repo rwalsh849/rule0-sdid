@@ -112,7 +112,8 @@
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_gitignored_untracked_evidence_ref_fails_closed_while_tracked_passes",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_fails_closed_on_unspecd_merge_step",
-        "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed"
+        "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
+        "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_tier_inversion_decision_scope_and_raw_ingest_imports_fail_closed"
       ],
       "owner_node": "spec_engine",
       "path": "spec/capabilities/CAP-002.md",
@@ -125,7 +126,8 @@
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
         "rwalsh849/rule0-sdid#34",
-        "rwalsh849/rule0-sdid#37"
+        "rwalsh849/rule0-sdid#37",
+        "rwalsh849/rule0-sdid#39"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -142,7 +144,8 @@
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_spec_hill_climb_ready_to_promote_env_drift_split_audit_and_capacity_wall",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_passes_when_merge1_lands_spec_and_merge2_lands_code",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
-        "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile"
+        "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile",
+        "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_properly_layered_service_to_interface_and_advisory_only_pass"
       ]
     },
     {
@@ -254,7 +257,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 11,
+    "issue_count": 12,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -314,6 +317,12 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-sdid#39": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-sdid#4": {
         "capabilities": [],
         "decisions": [
@@ -341,6 +350,7 @@
       "rwalsh849/rule0-sdid#34",
       "rwalsh849/rule0-sdid#37",
       "rwalsh849/rule0-sdid#38",
+      "rwalsh849/rule0-sdid#39",
       "rwalsh849/rule0-sdid#4",
       "rwalsh849/rule0-sdid#8"
     ],

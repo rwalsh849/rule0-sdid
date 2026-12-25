@@ -96,5 +96,6 @@
 | `issue` | `rwalsh849/rule0-sdid#34` | CAP-002, CAP-003 | - |
 | `issue` | `rwalsh849/rule0-sdid#37` | CAP-002, CAP-003 | - |
 | `issue` | `rwalsh849/rule0-sdid#38` | CAP-005 | - |
+| `issue` | `rwalsh849/rule0-sdid#39` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#4` | - | DEC-002 |
 | `issue` | `rwalsh849/rule0-sdid#8` | CAP-004 | DEC-003 |

@@ -84,10 +84,12 @@ from sdid._spec_validators import (
     build_coverage,
     collect_pending_decisions,
     resolve_ledger_paths,
+    audit_interface_raw_ingest_imports,
     validate_capabilities,
     validate_cross_links,
     validate_decisions,
     validate_hazards,
+    validate_logic_first_decision_scope,
     validate_schemas,
     validate_system_graph,
 )
@@ -235,6 +237,13 @@ def validate_spec(
 
     validate_cross_links(nodes_by_id, caps, decs, errors)
     validate_eval_decision_cross_links(decs, evals, errors)
+    tier_inversion_findings = validate_logic_first_decision_scope(root, caps, decs)
+    warnings: List[str] = []
+    if tier_inversion_findings:
+        if getattr(cfg.spec, "enforce_logic_first_decisions", False):
+            errors.extend(tier_inversion_findings)
+        else:
+            warnings.extend(tier_inversion_findings)
     validate_eval_warmstart_exports(
         root,
         decs,
@@ -276,6 +285,8 @@ def validate_spec(
         result["governed_contracts"] = {k: governed_contracts[k] for k in sorted(governed_contracts)}
     if contract_blast_radius:
         result["contract_blast_radius"] = {k: contract_blast_radius[k] for k in sorted(contract_blast_radius)}
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 
@@ -508,9 +519,37 @@ def audit_spec_graph_imports(
     repo_root: Path, *, spec_dir: Optional[str] = None, config: Optional[ProjectConfig] = None, strict_undeclared_deps: Optional[bool] = None,
 ) -> List[str]:
     """Enforce `system_graph.json` `forbidden_deps` (and optional strict `depends_on`) against Python AST imports."""
-    return audit_spec_graph_imports_impl(
+    violations = audit_spec_graph_imports_impl(
         repo_root, validate_system_graph_fn=validate_system_graph, spec_dir=spec_dir, config=config, strict_undeclared_deps=strict_undeclared_deps,
     )
+    violations.extend(audit_interface_raw_ingest_imports(repo_root, spec_dir=spec_dir, config=config))
+    return violations
+
+
+def audit_tier_inversion(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Run strict Logic-First decision-scope and `tier: interface` raw-ingest import guards (`#39`)."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    val = validate_spec(root, spec_dir=eff_spec_dir, config=cfg)
+    dec_findings = validate_logic_first_decision_scope(
+        root,
+        val.get("capabilities") or {},
+        val.get("decisions") or {},
+    )
+    import_findings = audit_interface_raw_ingest_imports(root, spec_dir=eff_spec_dir, config=cfg)
+    errors = [*dec_findings, *import_findings]
+    return {
+        "ok": not errors,
+        "decision_scope_violations": dec_findings,
+        "raw_ingest_import_violations": import_findings,
+        "errors": errors,
+    }
 
 
 def validate_pending_fragments(
@@ -735,6 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-discover ledger path(s) from .agents/rule0.json (spec.ledger_paths or ledger.default_ledger_relpath)",
     )
     parser.add_argument("--check-graph-imports", action="store_true", help="Enforce system_graph.json forbidden_deps against Python AST imports using node module_globs")
+    parser.add_argument("--check-tier-inversion", action="store_true", help="Enforce Logic-First / Presentation-as-Projection decision scope and tier='interface' raw-ingest import guards")
     parser.add_argument("--strict-undeclared-deps", action="store_true", help="With --check-graph-imports, also fail closed on cross-node imports not declared in depends_on")
     parser.add_argument("--check-api-drift", action="store_true", help="Fail closed when owned modules add public functions/classes, mutate defaults/enums, or change UPPER_SNAKE_CASE constants without spec sync")
     parser.add_argument("--check-spec-first", action="store_true", help="In spec.workflow_mode='spec_first', fail closed if new strict_src_dirs modules or public symbols lack a pre-existing spec at --base-ref")
@@ -1010,6 +1050,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.scaffold_missing_caps,
             args.coverage_report,
             args.check_graph_imports,
+            args.check_tier_inversion,
             args.check_module_coverage,
             args.check_api_drift,
             args.check_spec_first,
@@ -1640,6 +1681,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             json_payload["diff_external_lock"] = ed_res
         else:
             print(render_external_diff_markdown(ed_res).rstrip())
+
+    if args.check_tier_inversion:
+        ti_res = audit_tier_inversion(root, spec_dir=eff_spec_dir, config=cfg)
+        if not ti_res["ok"]:
+            exit_code = 1
+            spec_friction_msgs.extend(ti_res["errors"])
+        if args.json:
+            json_payload["check_tier_inversion"] = ti_res
+        elif not ti_res["ok"]:
+            for err in ti_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+        else:
+            print(f"OK: 0 Logic-First / Presentation-as-Projection tier-inversion violations in {root}")
 
     if args.verify_spec_version or args.export_snapshot or args.verify_snapshot_ledger is not None:
         snap_rc = handle_snapshot_cli(
