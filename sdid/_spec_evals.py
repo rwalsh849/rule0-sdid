@@ -374,6 +374,34 @@ def validate_evals(
             else:
                 errors.append(f"[Evals] {rel}: requires_hard_negative_audit must be boolean when provided")
 
+        reject_noop_warmstart_export: Optional[bool] = None
+        if "reject_noop_warmstart_export" in fm and fm["reject_noop_warmstart_export"] is not None:
+            if isinstance(fm["reject_noop_warmstart_export"], bool):
+                reject_noop_warmstart_export = fm["reject_noop_warmstart_export"]
+            else:
+                errors.append(f"[Evals] {rel}: reject_noop_warmstart_export must be boolean when provided")
+
+        selection_metric_allowlist: Optional[List[str]] = None
+        if "selection_metric_allowlist" in fm and fm["selection_metric_allowlist"] is not None:
+            selection_metric_allowlist = _req_list(
+                fm["selection_metric_allowlist"],
+                "selection_metric_allowlist",
+                rel,
+                errors,
+                "[Evals]",
+                allow_empty=False,
+            )
+
+        primary_metric: Optional[str] = None
+        if "primary_metric" in fm and fm["primary_metric"] is not None:
+            pm = _req_str(fm["primary_metric"], "primary_metric", rel, errors, "[Evals]")
+            if pm:
+                if pm not in measures_metrics:
+                    errors.append(
+                        f"[Evals] {rel}: primary_metric {pm!r} is not in measures_metrics ({sorted(measures_metrics)})"
+                    )
+                primary_metric = pm
+
         supersedes = ""
         if "supersedes" in fm and fm["supersedes"] is not None:
             supersedes = _req_str(fm["supersedes"], "supersedes", rel, errors, "[Evals]")
@@ -447,6 +475,12 @@ def validate_evals(
             ev_entry["max_anchor_regression"] = max_anchor_regression
         if requires_hard_negative_audit is not None:
             ev_entry["requires_hard_negative_audit"] = requires_hard_negative_audit
+        if reject_noop_warmstart_export is not None:
+            ev_entry["reject_noop_warmstart_export"] = reject_noop_warmstart_export
+        if selection_metric_allowlist is not None:
+            ev_entry["selection_metric_allowlist"] = selection_metric_allowlist
+        if primary_metric is not None:
+            ev_entry["primary_metric"] = primary_metric
         evals_by_id[eid] = ev_entry
 
     # Validate supersedes targets within evals_by_id
@@ -698,6 +732,7 @@ def _load_ledger_index(
     cfg: ProjectConfig,
     *,
     warnings: Optional[List[str]] = None,
+    extra_ledger_paths: Optional[Sequence[Path]] = None,
 ) -> Dict[str, Any]:
     """Load and index all configured JSONL ledgers by `run_id`, `eval_suite`/`suite`, and `phase`."""
     from sdid.ledger import load_ledger_entries
@@ -705,6 +740,11 @@ def _load_ledger_index(
     resolved_root = root.resolve()
     candidates: List[Path] = []
     seen: Set[Path] = set()
+    for extra in extra_ledger_paths or ():
+        fp = Path(extra).resolve()
+        if fp.is_file() and fp not in seen:
+            seen.add(fp)
+            candidates.append(fp)
     raw_paths = list(cfg.spec.ledger_paths)
     if cfg.ledger.default_ledger_relpath:
         raw_paths.append(cfg.ledger.default_ledger_relpath)
@@ -757,6 +797,61 @@ def _load_ledger_index(
         "rows_by_phase": rows_by_phase,
         "all_rows": all_rows,
     }
+
+
+def validate_eval_warmstart_exports(
+    root: Path,
+    decs_by_id: Mapping[str, Mapping[str, Any]],
+    evals_by_id: Mapping[str, Mapping[str, Any]],
+    cfg: ProjectConfig,
+    errors: List[str],
+    *,
+    explicit_ledger_files: Optional[Sequence[Path]] = None,
+) -> None:
+    """Fail closed in `sdid spec --check` for `EVAL-*` contracts with `reject_noop_warmstart_export: true`."""
+    gated_evals = {eid: ev for eid, ev in sorted(evals_by_id.items()) if ev.get("reject_noop_warmstart_export") is True}
+    if not gated_evals:
+        return
+
+    from sdid._ledger_hill_climb import check_warmstart_noop_export
+
+    ledger_warnings: List[str] = []
+    ledger_index = _load_ledger_index(
+        root,
+        cfg,
+        warnings=ledger_warnings,
+        extra_ledger_paths=explicit_ledger_files,
+    )
+    errors.extend(ledger_warnings)
+    by_run_id: Mapping[str, Dict[str, Any]] = ledger_index["by_run_id"]
+    rows_by_suite: Mapping[str, List[Dict[str, Any]]] = ledger_index["rows_by_suite"]
+    rows_by_phase: Mapping[str, List[Dict[str, Any]]] = ledger_index["rows_by_phase"]
+
+    for eid, ev in gated_evals.items():
+        suite = str(ev.get("eval_suite") or "").strip()
+        seen_rids: Set[str] = set()
+        scoped_rows: List[Dict[str, Any]] = []
+        for row in (*(rows_by_suite.get(suite) or ()), *(rows_by_phase.get(suite) or ())):
+            rid = str(row.get("run_id") or "").strip()
+            if rid and rid not in seen_rids:
+                seen_rids.add(rid)
+                scoped_rows.append(row)
+        for dec in decs_by_id.values():
+            if dec.get("eval_ref") != eid:
+                continue
+            bsf = dec.get("best_so_far") if isinstance(dec.get("best_so_far"), Mapping) else {}
+            bsf_rid = str(bsf.get("run_id") or "").strip()
+            if bsf_rid and bsf_rid in by_run_id and bsf_rid not in seen_rids:
+                seen_rids.add(bsf_rid)
+                scoped_rows.append(by_run_id[bsf_rid])
+        for row in scoped_rows:
+            rid = str(row.get("run_id") or "").strip()
+            status = str(row.get("status") or "").strip()
+            ctx = f"{eid} ({ev['path']}) run {rid!r}"
+            ws_warn, ws_errs = check_warmstart_noop_export(row, row_label=ctx)
+            errors.extend(ws_errs)
+            if ws_warn is not None and status != "rejected_dead_end":
+                errors.append(ws_warn["message"])
 
 
 def _select_active_run_from_rows(rows: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1245,6 +1340,7 @@ def analyze_hill_climbing(
     fail_on_goal_gap: bool = False,
 ) -> Dict[str, Any]:
     """Mechanically evaluate Design Development hill-climbing tracks against configured ledgers."""
+    from sdid._ledger_hill_climb import check_selection_metric_alignment, check_warmstart_noop_export
     from sdid.split_audit import verify_hard_negative_audit_block, verify_split_audit_block
 
     if isinstance(stagnation_threshold, bool) or not isinstance(stagnation_threshold, int) or stagnation_threshold < 1:
@@ -1273,6 +1369,8 @@ def analyze_hill_climbing(
         "env_drift_candidates": 0,
         "recall_collapse_candidates": 0,
         "hard_negative_audit_failures": 0,
+        "warmstart_noop_warnings": 0,
+        "selection_metric_warnings": 0,
     }
 
     for did, dec in sorted(decs_by_id.items()):
@@ -1295,11 +1393,29 @@ def analyze_hill_climbing(
         goals = list(dec.get("project_goals") or ())
         requires_split_audit = bool(ev.get("requires_split_audit")) if ev else False
         requires_hn_audit = bool(ev.get("requires_hard_negative_audit")) if ev else False
+        reject_noop_warmstart = bool(ev.get("reject_noop_warmstart_export")) if ev else False
+        sel_allowlist = list(ev.get("selection_metric_allowlist") or ()) if ev else []
+        primary_metric = str(ev.get("primary_metric") or "").strip() if ev else ""
         hn_metrics = list(ev.get("hard_negative_metrics") or ()) if ev else []
         anchor_metrics = list(ev.get("positive_anchor_metrics") or ()) if ev else []
         max_anchor_reg = float(ev.get("max_anchor_regression") or 0.0) if ev else 0.0
         grounding = str(ev.get("grounding") or "") if ev else None
         res_mode = str(dec.get("resolution_mode") or "human_choice")
+
+        target_metrics: List[str] = []
+        if primary_metric:
+            target_metrics.append(primary_metric)
+        parsed_obj_m = parse_objective_spec(objective) if objective else None
+        if parsed_obj_m and parsed_obj_m[1] not in target_metrics:
+            target_metrics.append(parsed_obj_m[1])
+        for g in goals:
+            pg = parse_goal_constraint(g)
+            if pg and pg[0] not in target_metrics:
+                target_metrics.append(pg[0])
+        if not target_metrics and ev:
+            for mm in ev.get("measures_metrics") or ():
+                if str(mm).strip() and str(mm).strip() not in target_metrics:
+                    target_metrics.append(str(mm).strip())
 
         champ_metrics = (
             champion_run.get("metrics")
@@ -1365,13 +1481,31 @@ def analyze_hill_climbing(
         env_drift_candidates: List[str] = []
         recall_collapse_candidates: List[str] = []
         hn_audit_failures: List[str] = []
+        track_warmstart_warnings: List[Dict[str, Any]] = []
+        track_selection_warnings: List[Dict[str, Any]] = []
+        warmstart_noop_rids: Set[str] = set()
         max_mining_round = 0
         for row in track_rows:
+            r_rid = str(row.get("run_id") or "").strip()
+            r_status = str(row.get("status") or "").strip()
             hna_r = row.get("hard_negative_audit")
             if isinstance(hna_r, dict):
                 mr = hna_r.get("mining_round")
                 if isinstance(mr, int) and not isinstance(mr, bool) and mr > max_mining_round:
                     max_mining_round = mr
+            if r_status != "rejected_dead_end":
+                ws_w, _ws_e = check_warmstart_noop_export(row, row_label=f"{did} run {r_rid!r}")
+                if ws_w is not None:
+                    track_warmstart_warnings.append(ws_w)
+                    warmstart_noop_rids.add(r_rid)
+                sel_w = check_selection_metric_alignment(
+                    row,
+                    target_metrics=target_metrics,
+                    selection_metric_allowlist=sel_allowlist,
+                    row_label=f"{did} run {r_rid!r}",
+                )
+                if sel_w is not None:
+                    track_selection_warnings.append(sel_w)
         last_improving_offset = -1
 
         for offset, cand in enumerate(candidate_slice):
@@ -1457,6 +1591,9 @@ def analyze_hill_climbing(
                     else:
                         block_reasons.append("positive_anchor_regression")
 
+            if reject_noop_warmstart and cand_rid in warmstart_noop_rids:
+                block_reasons.append("warmstart_noop_epoch0")
+
             if res_mode == "auto_by_metric" and grounding in WEAK_RELEASE_GROUNDING:
                 block_reasons.append("weak_evaluator_grounding")
 
@@ -1512,6 +1649,8 @@ def analyze_hill_climbing(
         counts["env_drift_candidates"] += len(env_drift_candidates)
         counts["recall_collapse_candidates"] += len(recall_collapse_candidates)
         counts["hard_negative_audit_failures"] += len(hn_audit_failures)
+        counts["warmstart_noop_warnings"] += len(track_warmstart_warnings)
+        counts["selection_metric_warnings"] += len(track_selection_warnings)
 
         tracks.append(
             {
@@ -1524,6 +1663,8 @@ def analyze_hill_climbing(
                 "grounding": grounding,
                 "requires_split_audit": requires_split_audit,
                 "requires_hard_negative_audit": requires_hn_audit,
+                "reject_noop_warmstart_export": reject_noop_warmstart,
+                "selection_metric_allowlist": sel_allowlist,
                 "hard_negative_metrics": hn_metrics,
                 "positive_anchor_metrics": anchor_metrics,
                 "max_mining_round": max_mining_round,
@@ -1546,6 +1687,8 @@ def analyze_hill_climbing(
                 "env_drift_candidates": env_drift_candidates,
                 "recall_collapse_candidates": recall_collapse_candidates,
                 "hard_negative_audit_failures": hn_audit_failures,
+                "warmstart_noop_warnings": track_warmstart_warnings,
+                "selection_metric_warnings": track_selection_warnings,
                 "trailing_non_improving_streak": trailing_non_improving,
                 "trailing_rejected_dead_end_streak": trailing_rejected,
                 "capacity_wall_warning": capacity_wall_warning,
@@ -1574,6 +1717,8 @@ def render_hill_climbing_markdown(report: Mapping[str, Any]) -> str:
         f"ready_to_promote={c.get('ready_to_promote', 0)}, "
         f"capacity_wall_warnings={c.get('capacity_wall_warnings', 0)}, "
         f"recall_collapse_candidates={c.get('recall_collapse_candidates', 0)}, "
+        f"warmstart_noop_warnings={c.get('warmstart_noop_warnings', 0)}, "
+        f"selection_metric_warnings={c.get('selection_metric_warnings', 0)}, "
         f"status_contradictions={c.get('status_contradictions', 0)}"
     )
     lines.append("")
@@ -1601,6 +1746,10 @@ def render_hill_climbing_markdown(report: Mapping[str, Any]) -> str:
             lines.append(f"  - Contradiction: {contradiction}")
         for blk in tr.get("blocked_candidates") or ():
             lines.append(f"  - Blocked candidate `{blk['run_id']}`: {', '.join(blk['block_reasons'])}")
+        for ws in tr.get("warmstart_noop_warnings") or ():
+            lines.append(f"  - Advisory: {ws.get('message') or ws}")
+        for sm in tr.get("selection_metric_warnings") or ():
+            lines.append(f"  - Advisory: {sm.get('message') or sm}")
     return "\n".join(lines).rstrip() + "\n"
 
 

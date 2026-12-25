@@ -1160,6 +1160,326 @@ class TestSdidCiAndHillClimbing(unittest.TestCase):
             plugin_viols = SdidPlugin().on_check(repo, cfg, use_cache=False)
             self.assertTrue(any("[HardNegativeAuditInvalid]" in v for v in plugin_viols), plugin_viols)
 
+    def test_warmstart_noop_epoch0_detection_override_and_post_warmup_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "ledger.jsonl"
+            rows = [
+                # Warm-started Epoch-0 export (warmup_epochs=1.0 -> cutoff=1) -> triggers WARMSTART_NOOP_EPOCH0
+                {
+                    "run_id": "ws_epoch0",
+                    "suite": "ft_suite",
+                    "status": "ablation",
+                    "params": {
+                        "pretrain_weights": "checkpoints/base_v1.pth",
+                        "warmup_epochs": 1.0,
+                        "exported_epoch": 0,
+                        "epochs_completed": 5,
+                        "selection_metric": "val/ema_mAP_50_95",
+                    },
+                    "metrics": {"froc_nauc_030": 0.61, "fp_per_100": 24.4},
+                },
+                # Warm-started Epoch-1 export with fractional warmup_epochs=0.5 (ceil=1) -> also triggers
+                {
+                    "run_id": "ws_epoch1_frac",
+                    "suite": "ft_suite",
+                    "status": "promoted",
+                    "checkpoint_selection": {
+                        "pretrain_weights": "checkpoints/base_v1.pth",
+                        "warmup_epochs": 0.5,
+                        "exported_epoch": 1,
+                        "epochs_completed": 5,
+                        "metric": "val/ema_mAP_50_95",
+                    },
+                    "metrics": {"froc_nauc_030": 0.62, "fp_per_100": 22.0},
+                },
+                # Explicitly acknowledged warm-start Epoch-0 export -> clean
+                {
+                    "run_id": "ws_epoch0_acked",
+                    "suite": "ft_suite",
+                    "status": "ablation",
+                    "params": {
+                        "pretrain_weights": "checkpoints/base_v1.pth",
+                        "warmup_epochs": 1.0,
+                        "exported_epoch": 0,
+                        "epochs_completed": 5,
+                        "allow_noop_warmstart_export": True,
+                    },
+                    "metrics": {"froc_nauc_030": 0.61, "fp_per_100": 24.4},
+                },
+                # Post-warmup Epoch-5 export -> clean
+                {
+                    "run_id": "ws_epoch5_win",
+                    "suite": "ft_suite",
+                    "status": "promoted",
+                    "params": {
+                        "pretrain_weights": "checkpoints/base_v1.pth",
+                        "warmup_epochs": 1.0,
+                        "exported_epoch": 5,
+                        "epochs_completed": 5,
+                        "selection_metric": "val/froc_nauc_030",
+                    },
+                    "metrics": {"froc_nauc_030": 0.67, "fp_per_100": 14.4},
+                },
+                # From-scratch run (no pretrain_weights) exporting Epoch 0 -> clean
+                {
+                    "run_id": "scratch_epoch0",
+                    "suite": "ft_suite",
+                    "status": "baseline",
+                    "params": {"warmup_epochs": 1.0, "exported_epoch": 0, "epochs_completed": 5},
+                    "metrics": {"froc_nauc_030": 0.55, "fp_per_100": 30.0},
+                },
+                # Documented dead-end warm-start Epoch-0 run -> never fails closed
+                {
+                    "run_id": "ws_dead_end_epoch0",
+                    "suite": "ft_suite",
+                    "status": "rejected_dead_end",
+                    "params": {
+                        "pretrain_weights": "checkpoints/base_v1.pth",
+                        "warmup_epochs": 1.0,
+                        "exported_epoch": 0,
+                        "epochs_completed": 5,
+                    },
+                    "metrics": {"froc_nauc_030": 0.60, "fp_per_100": 25.0},
+                },
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            # Default verify_ledger_file: ok=True with structured warnings for ws_epoch0 & ws_epoch1_frac only
+            soft = verify_ledger_file(lp)
+            self.assertTrue(soft["ok"], soft)
+            self.assertEqual(len(soft["warnings"]), 2, soft["warnings"])
+            self.assertTrue(all("[WARMSTART_NOOP_EPOCH0]" in w for w in soft["warnings"]))
+            self.assertTrue(any("ws_epoch0" in w for w in soft["warnings"]))
+            self.assertTrue(any("ws_epoch1_frac" in w for w in soft["warnings"]))
+            self.assertFalse(any("ws_epoch0_acked" in w for w in soft["warnings"]))
+            self.assertFalse(any("ws_epoch5_win" in w for w in soft["warnings"]))
+            self.assertFalse(any("scratch_epoch0" in w for w in soft["warnings"]))
+            self.assertFalse(any("ws_dead_end_epoch0" in w for w in soft["warnings"]))
+
+            # Strict opt-in reject_noop_warmstart_export=True fails closed
+            strict = verify_ledger_file(lp, reject_noop_warmstart_export=True)
+            self.assertFalse(strict["ok"])
+            self.assertEqual(len(strict["issues"]), 2, strict["issues"])
+            self.assertTrue(all("[WARMSTART_NOOP_EPOCH0]" in i for i in strict["issues"]))
+
+            # CLI --verify --reject-noop-warmstart-export exits 1; modifier without --verify fails closed
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc_strict = ledger_main(["--ledger", str(lp), "--verify", "--reject-noop-warmstart-export", "--json"])
+            self.assertEqual(rc_strict, 1)
+            self.assertFalse(json.loads(out_buf.getvalue())["ok"])
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_bad_mod = ledger_main(["--ledger", str(lp), "--list", "--reject-noop-warmstart-export"])
+            self.assertEqual(rc_bad_mod, 1)
+            self.assertIn("--reject-noop-warmstart-export requires --verify", err_buf.getvalue())
+
+            # Negative: malformed warm-start / checkpoint_selection fields fail closed even without strict flag
+            bad_cases = [
+                {"checkpoint_selection": "not-a-dict"},
+                {"params": {"pretrain_weights": "w.pth", "warmup_epochs": -0.5, "exported_epoch": 0}},
+                {"params": {"pretrain_weights": "w.pth", "exported_epoch": True}},
+                {"params": {"pretrain_weights": "w.pth", "exported_epoch": 6, "epochs_completed": 5}},
+                {"params": {"pretrain_weights": "w.pth", "epochs_completed": 0}},
+                {"params": {"pretrain_weights": "w.pth", "exported_epoch": 0, "allow_noop_warmstart_export": "true"}},
+            ]
+            for idx, extra in enumerate(bad_cases):
+                bad_lp = Path(tmp) / f"bad_{idx}.jsonl"
+                bad_row = {"run_id": f"bad_{idx}", "status": "ablation", "metrics": {}, **extra}
+                bad_lp.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
+                bad_res = verify_ledger_file(bad_lp)
+                self.assertFalse(bad_res["ok"], f"Expected failure for {extra}")
+                self.assertTrue(
+                    any("[LedgerCheckpointSelectionInvalid]" in i for i in bad_res["issues"]),
+                    bad_res["issues"],
+                )
+
+    def test_selection_metric_misalignment_and_eval_opt_in_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _write_minimal_spec_repo(repo, workflow_mode="iterative", ledger_paths=["experiments/ledger.jsonl"])
+            (repo / "spec" / "evals").mkdir(parents=True, exist_ok=True)
+            eval_doc_p = repo / "spec" / "evals" / "EVAL-FT-01.md"
+
+            # 1) Negative: invalid EVAL-* frontmatter values fail closed
+            eval_doc_p.write_text(
+                "---\n"
+                "id: EVAL-FT-01\n"
+                "title: Fine-Tune Operational Evaluator\n"
+                "eval_suite: ft_suite\n"
+                "eval_kind: ml_dataset\n"
+                "grounding: offline_real_data\n"
+                "requires_split_audit: false\n"
+                "reject_noop_warmstart_export: yes\n"
+                "primary_metric: unknown_metric\n"
+                "selection_metric_allowlist: []\n"
+                "valid_for: ['post-warmup fine-tune evaluation']\n"
+                "invalid_for: ['holdout checkpoint selection']\n"
+                "measures_metrics: [froc_nauc_030, fp_per_100]\n"
+                "watch_paths: [src/core.py]\n"
+                "anti_specs: ['Never select checkpoints on locked holdouts']\n"
+                "decisions: [DEC-001]\n"
+                "---\n\n"
+                "## Protocol & Grounding\nReal operational holdout.\n\n"
+                "## Anti-Specs (How Not to Measure)\nNever leak holdouts.\n",
+                encoding="utf-8",
+            )
+            bad_val = validate_spec(repo, config=load_config(repo))
+            self.assertFalse(bad_val["ok"])
+            self.assertTrue(any("reject_noop_warmstart_export must be boolean" in e for e in bad_val["errors"]), bad_val["errors"])
+            self.assertTrue(any("primary_metric 'unknown_metric' is not in measures_metrics" in e for e in bad_val["errors"]), bad_val["errors"])
+            self.assertTrue(any("selection_metric_allowlist" in e for e in bad_val["errors"]), bad_val["errors"])
+
+            # 2) Valid EVAL-FT-01 with reject_noop_warmstart_export=true + primary_metric + selection_metric_allowlist
+            eval_doc_p.write_text(
+                "---\n"
+                "id: EVAL-FT-01\n"
+                "title: Fine-Tune Operational Evaluator\n"
+                "eval_suite: ft_suite\n"
+                "eval_kind: ml_dataset\n"
+                "grounding: offline_real_data\n"
+                "requires_split_audit: false\n"
+                "reject_noop_warmstart_export: true\n"
+                "primary_metric: froc_nauc_030\n"
+                "selection_metric_allowlist: [val/froc_nauc_030]\n"
+                "valid_for: ['post-warmup fine-tune evaluation']\n"
+                "invalid_for: ['holdout checkpoint selection']\n"
+                "measures_metrics: [froc_nauc_030, fp_per_100]\n"
+                "watch_paths: [src/core.py]\n"
+                "anti_specs: ['Never select checkpoints on locked holdouts']\n"
+                "decisions: [DEC-001]\n"
+                "---\n\n"
+                "## Protocol & Grounding\nReal operational holdout.\n\n"
+                "## Anti-Specs (How Not to Measure)\nNever leak holdouts.\n",
+                encoding="utf-8",
+            )
+            (repo / "spec" / "decisions" / "DEC-001.md").write_text(
+                "---\n"
+                "id: DEC-001\n"
+                "title: Improve Operational FROC nAUC Under FP Budget\n"
+                "status: provisional\n"
+                "evidence_refs: [run:ft_base, test:tests/test_core.py]\n"
+                "reopen_triggers: ['FP/100 exceeds 15.0']\n"
+                "anti_specs: ['Never export an untrained Epoch-0 warm-start checkpoint']\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: []\n"
+                "source_prs: []\n"
+                "resolution_mode: metric_then_human\n"
+                "eval_ref: EVAL-FT-01\n"
+                "objective: maximize:froc_nauc_030\n"
+                "project_goals:\n"
+                "  - froc_nauc_030 >= 0.65\n"
+                "  - fp_per_100 <= 15.0\n"
+                "best_so_far:\n"
+                "  run_id: ft_base\n"
+                "  status: below_goal\n"
+                "---\n\n"
+                "## Context & Evidence\nBaseline before warm-start fine-tuning.\n\n"
+                "## Decision\nFine-tune with post-warmup validation checkpoint selection.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNever export untrained Epoch-0 warm-start checkpoints.\n",
+                encoding="utf-8",
+            )
+
+            (repo / "experiments").mkdir(parents=True, exist_ok=True)
+            lp = repo / "experiments" / "ledger.jsonl"
+            rows = [
+                {
+                    "run_id": "ft_base",
+                    "suite": "ft_suite",
+                    "status": "baseline",
+                    "metrics": {"froc_nauc_030": 0.61, "fp_per_100": 24.4},
+                },
+                {
+                    "run_id": "ft_noop_epoch0",
+                    "suite": "ft_suite",
+                    "status": "ablation",
+                    "checkpoint_selection": {
+                        "pretrain_weights": "checkpoints/base.pth",
+                        "warmup_epochs": 1.0,
+                        "exported_epoch": 0,
+                        "epochs_completed": 5,
+                        "metric": "val/ema_mAP_50_95",
+                    },
+                    "metrics": {"froc_nauc_030": 0.66, "fp_per_100": 14.8},
+                },
+                {
+                    "run_id": "ft_epoch5_winner",
+                    "suite": "ft_suite",
+                    "status": "ablation",
+                    "checkpoint_selection": {
+                        "pretrain_weights": "checkpoints/base.pth",
+                        "warmup_epochs": 1.0,
+                        "exported_epoch": 5,
+                        "epochs_completed": 5,
+                        "metric": "val/froc_nauc_030",
+                    },
+                    "metrics": {"froc_nauc_030": 0.67, "fp_per_100": 14.4},
+                },
+            ]
+            lp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            # Standalone ledger --hill-climb flags both WARMSTART_NOOP_EPOCH0 and SELECTION_METRIC_MISALIGNMENT
+            lhc = analyze_ledger_hill_climbing(
+                lp,
+                suite_filter="ft_suite",
+                objective="maximize:froc_nauc_030",
+                goals=["fp_per_100 <= 15.0"],
+            )
+            self.assertEqual(lhc["warmstart_noop_warning_count"], 1, lhc)
+            self.assertEqual(lhc["selection_metric_warning_count"], 1, lhc)
+            self.assertEqual(lhc["tracks"][0]["warmstart_noop_warnings"][0]["run_id"], "ft_noop_epoch0")
+            self.assertEqual(lhc["tracks"][0]["selection_metric_warnings"][0]["run_id"], "ft_noop_epoch0")
+            self.assertEqual(lhc["tracks"][0]["selection_metric_warnings"][0]["code"], "SELECTION_METRIC_MISALIGNMENT")
+            md = render_ledger_hill_climbing_markdown(lhc)
+            self.assertIn("WARMSTART_NOOP_EPOCH0", md)
+            self.assertIn("SELECTION_METRIC_MISALIGNMENT", md)
+            self.assertIn("validation splits only", md)
+
+            # Explicit allowlist matching val/ema_mAP_50_95 clears misalignment on ft_noop_epoch0 and flags ft_epoch5_winner
+            lhc_allow = analyze_ledger_hill_climbing(
+                lp,
+                suite_filter="ft_suite",
+                selection_metric_allowlist=["val/ema_mAP_50_95"],
+            )
+            self.assertEqual(lhc_allow["selection_metric_warning_count"], 1)
+            self.assertEqual(lhc_allow["tracks"][0]["selection_metric_warnings"][0]["run_id"], "ft_epoch5_winner")
+
+            # sdid spec --check fails closed because EVAL-FT-01 sets reject_noop_warmstart_export: true
+            cfg = load_config(repo)
+            val_fail = validate_spec(repo, verify_ledger=True, config=cfg)
+            self.assertFalse(val_fail["ok"])
+            self.assertTrue(
+                any("[WARMSTART_NOOP_EPOCH0]" in e and "ft_noop_epoch0" in e for e in val_fail["errors"]),
+                val_fail["errors"],
+            )
+
+            # analyze_hill_climbing blocks ft_noop_epoch0 with warmstart_noop_epoch0 while promoting ft_epoch5_winner
+            hc = analyze_hill_climbing(repo, val_fail, cfg)
+            self.assertEqual(hc["counts"]["warmstart_noop_warnings"], 1)
+            self.assertEqual(hc["counts"]["selection_metric_warnings"], 1)
+            tr = hc["tracks"][0]
+            self.assertEqual([c["run_id"] for c in tr["ready_to_promote_candidates"]], ["ft_epoch5_winner"])
+            blk_map = {b["run_id"]: b["block_reasons"] for b in tr["blocked_candidates"]}
+            self.assertIn("warmstart_noop_epoch0", blk_map["ft_noop_epoch0"])
+            spec_md = render_hill_climbing_markdown(hc)
+            self.assertIn("WARMSTART_NOOP_EPOCH0", spec_md)
+            self.assertIn("SELECTION_METRIC_MISALIGNMENT", spec_md)
+
+            # Marking ft_noop_epoch0 as rejected_dead_end passes sdid spec --check with 0 warnings
+            rows[1]["status"] = "rejected_dead_end"
+            lp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            val_ok = validate_spec(repo, verify_ledger=True, config=cfg)
+            self.assertTrue(val_ok["ok"], val_ok["errors"])
+            self.assertTrue(compile_index(repo, verify_ledger=True, config=cfg)["ok"])
+            hc_clean = analyze_hill_climbing(repo, val_ok, cfg)
+            self.assertEqual(hc_clean["counts"]["warmstart_noop_warnings"], 0)
+            self.assertEqual(hc_clean["counts"]["selection_metric_warnings"], 0)
+            self.assertEqual(
+                [c["run_id"] for c in hc_clean["tracks"][0]["ready_to_promote_candidates"]],
+                ["ft_epoch5_winner"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

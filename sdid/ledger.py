@@ -31,6 +31,9 @@ if __package__ in (None, ""):
 
 from sdid._ledger_hill_climb import (
     analyze_ledger_hill_climbing_impl,
+    check_selection_metric_alignment as check_selection_metric_alignment,
+    check_warmstart_noop_export as check_warmstart_noop_export,
+    inspect_run_training_provenance as inspect_run_training_provenance,
     render_ledger_hill_climbing_markdown as render_ledger_hill_climbing_markdown,
 )
 from sdid.split_audit import (
@@ -958,6 +961,7 @@ def verify_ledger_file(
     check_prf1: bool = True,
     require_env_provenance_for_promoted: bool = False,
     forbid_dirty_tree_for_promoted: bool = False,
+    reject_noop_warmstart_export: bool = False,
     legacy_run_ids: Sequence[str] = (),
     dirty_tree_legacy_run_ids: Sequence[str] = (),
     required_phases: Sequence[str] = (),
@@ -978,6 +982,7 @@ def verify_ledger_file(
     rows = load_ledger_entries(path)
     seen: set[str] = set()
     issues: List[str] = []
+    warnings: List[str] = []
     for idx, rec in enumerate(rows, start=1):
         rid = str(rec["run_id"]).strip()
         if rid in seen:
@@ -1001,6 +1006,13 @@ def verify_ledger_file(
                 exempt_run_kinds=exempt_run_kinds,
             )
         )
+        ws_warn, ws_errs = check_warmstart_noop_export(rec, row_label=row_label)
+        issues.extend(ws_errs)
+        if ws_warn is not None and status != "rejected_dead_end":
+            if reject_noop_warmstart_export:
+                issues.append(ws_warn["message"])
+            else:
+                warnings.append(ws_warn["message"])
         if "hard_negative_audit" in rec and rec["hard_negative_audit"] is not None:
             hna = rec["hard_negative_audit"]
             hna_ctx = f"{row_label} hard_negative_audit"
@@ -1016,7 +1028,7 @@ def verify_ledger_file(
                     row_label=row_label,
                 )
             )
-    return {"ok": not issues, "row_count": len(rows), "issues": issues}
+    return {"ok": not issues, "row_count": len(rows), "issues": issues, "warnings": warnings}
 
 
 def load_locked_checkpoints(bench_dir: Path) -> List[Dict[str, Any]]:
@@ -1731,6 +1743,7 @@ def analyze_ledger_hill_climbing(
     objective: Optional[str] = None,
     goals: Sequence[str] = (),
     stagnation_threshold: int = 5,
+    selection_metric_allowlist: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Analyze per-suite/per-phase hill-climbing trajectory, goal satisfaction, and capacity-wall streaks."""
     return analyze_ledger_hill_climbing_impl(
@@ -1744,6 +1757,7 @@ def analyze_ledger_hill_climbing(
         objective=objective,
         goals=goals,
         stagnation_threshold=stagnation_threshold,
+        selection_metric_allowlist=selection_metric_allowlist,
     )
 
 
@@ -1913,6 +1927,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail --verify if any promoted run was recorded with a dirty working tree",
     )
     parser.add_argument(
+        "--reject-noop-warmstart-export",
+        action="store_true",
+        help="Promote WARMSTART_NOOP_EPOCH0 warnings to fail-closed errors during --verify",
+    )
+    parser.add_argument(
         "--env-legacy-run-id",
         action="append",
         default=[],
@@ -1983,6 +2002,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Consecutive non-improving / rejected_dead_end runs before flagging a capacity-wall advisory (default: 5)",
     )
+    parser.add_argument(
+        "--selection-metric-allowlist",
+        action="append",
+        default=[],
+        help="Allowed checkpoint selection metric name for --hill-climb SELECTION_METRIC_MISALIGNMENT checks (repeatable)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return parser
 
@@ -2009,6 +2034,8 @@ def _execute_ledger_cli(ledger_path: Path, args: argparse.Namespace) -> int:
         raise ValueError("--require-env-provenance requires --verify")
     if args.forbid_dirty_tree and not args.verify:
         raise ValueError("--forbid-dirty-tree requires --verify")
+    if args.reject_noop_warmstart_export and not args.verify:
+        raise ValueError("--reject-noop-warmstart-export requires --verify")
     if not has_action:
         raise ValueError(
             "At least one action flag is required "
@@ -2025,6 +2052,7 @@ def _execute_ledger_cli(ledger_path: Path, args: argparse.Namespace) -> int:
             check_prf1=not args.no_check_prf1,
             require_env_provenance_for_promoted=bool(args.require_env_provenance),
             forbid_dirty_tree_for_promoted=bool(args.forbid_dirty_tree),
+            reject_noop_warmstart_export=bool(args.reject_noop_warmstart_export),
             legacy_run_ids=args.env_legacy_run_id,
             dirty_tree_legacy_run_ids=args.dirty_legacy_run_id,
             required_phases=args.env_required_phase,
@@ -2103,6 +2131,7 @@ def _execute_ledger_cli(ledger_path: Path, args: argparse.Namespace) -> int:
             objective=args.objective,
             goals=args.goal,
             stagnation_threshold=args.stagnation_threshold,
+            selection_metric_allowlist=args.selection_metric_allowlist,
         )
         action_results["hill_climb"] = hc_res
         if not args.json:

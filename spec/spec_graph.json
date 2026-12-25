@@ -124,7 +124,8 @@
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
-        "rwalsh849/rule0-sdid#34"
+        "rwalsh849/rule0-sdid#34",
+        "rwalsh849/rule0-sdid#37"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -137,6 +138,7 @@
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_hard_negative_mining_audit_and_recall_collapse_gates",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_on_verify_and_on_review_pack_agree_on_spec_api_drift",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_selection_metric_misalignment_and_eval_opt_in_guards",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_spec_hill_climb_ready_to_promote_env_drift_split_audit_and_capacity_wall",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_passes_when_merge1_lands_spec_and_merge2_lands_code",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
@@ -152,13 +154,15 @@
       "negative_verification_tests": [
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_env_provenance_and_dirty_tree_brownfield_ratchet_and_tamper_rejection",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_hard_negative_mining_audit_and_recall_collapse_gates",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_warmstart_noop_epoch0_detection_override_and_post_warmup_pass",
         "tests/test_ledger_env_provenance.py::TestEnvProvenanceConfigAndIsolation::test_ledger_config_defaults_and_strict_validation"
       ],
       "owner_node": "ledger_engine",
       "path": "spec/capabilities/CAP-003.md",
       "schemas": [],
       "source_issues": [
-        "rwalsh849/rule0-sdid#34"
+        "rwalsh849/rule0-sdid#34",
+        "rwalsh849/rule0-sdid#37"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -166,6 +170,7 @@
       "title": "Append-Only Experiment Ledger, Environment Provenance & Split-Leakage Auditing",
       "verification_tests": [
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_ledger_hill_climb_standalone_for_classic_and_monolithic_ledgers",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_warmstart_noop_epoch0_detection_override_and_post_warmup_pass",
         "tests/test_ledger.py",
         "tests/test_split_audit.py"
       ]
@@ -245,7 +250,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 9,
+    "issue_count": 10,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -292,6 +297,13 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-sdid#37": {
+        "capabilities": [
+          "CAP-002",
+          "CAP-003"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-sdid#4": {
         "capabilities": [],
         "decisions": [
@@ -317,6 +329,7 @@
       "rwalsh849/rule0-sdid#32",
       "rwalsh849/rule0-sdid#33",
       "rwalsh849/rule0-sdid#34",
+      "rwalsh849/rule0-sdid#37",
       "rwalsh849/rule0-sdid#4",
       "rwalsh849/rule0-sdid#8"
     ],
