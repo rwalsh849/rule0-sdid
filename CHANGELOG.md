@@ -2,6 +2,15 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.7.1 (2026-12-25)
+
+- **Node 24-Native GitHub Actions Workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml` — PR #44):**
+  - Upgraded CI and release workflows from deprecated Node.js 20 action majors to Node 24-native major releases (`actions/checkout@v7`, `actions/setup-python@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `actions/attest-build-provenance@v4`, `softprops/action-gh-release@v3`), eliminating Node.js 20 runner deprecation warnings.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.7.0` → `0.7.1`):** Zero breaking CLI, schema, or API changes.
+- Upgrade via `pip install -U "rule0-sdid==0.7.1"` (or `pip install -U "rule0[sdid]==1.5.1" "rule0-sdid>=0.7.1"` / `git -C .sdid fetch --tags && git -C .sdid checkout v0.7.1`).
+
 ## 0.7.0 (2026-12-25)
 
 Warm-start Epoch-0 no-op export & checkpoint selection-metric alignment guards (`#37`), generalizable external upstream protocol/vendor contract locks with 100% enum-exhaustiveness & fail-closed upgrade diffs (`#38`), and Logic-First / Presentation-as-Projection mechanical tier-inversion guards (`#39`).
