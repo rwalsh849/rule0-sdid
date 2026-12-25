@@ -1,6 +1,6 @@
 # Experiment Ledger & Golden Checkpoint Standard
 
-> Harness-agnostic scientific reproducibility rules backed by `rule0/ledger.py`. For iterative modeling methodology (grouped splits, synthetic grounding, ablation attribution, `Tier 0–3` retraining, capacity-wall stop rule, and regime-conditional routing), see [`ML_HILL_CLIMBING.md`](ML_HILL_CLIMBING.md).
+> Harness-agnostic scientific reproducibility rules backed by `sdid ledger` (`sdid/ledger.py`). For iterative modeling methodology (grouped splits, synthetic grounding, ablation attribution, `Tier 0–3` retraining, capacity-wall stop rule, and regime-conditional routing), see [`ML_HILL_CLIMBING.md`](ML_HILL_CLIMBING.md).
 
 ---
 
@@ -52,9 +52,12 @@ When benchmarks run against complex evaluation environments (simulators, rendere
 ### Fail-Closed Validation & Opt-In `.agents/rule0.json` Flags
 
 - Whenever `env_provenance` is present on any ledger row, `verify_ledger_file()`, `upsert_experiment_run()`, `audit_ledger_env_provenance()`, and `rule0/guard.py --check` always validate all 64/40-hex digests, strict boolean `git_dirty`, trimmed artifact keys, `capabilities_snapshot` hash agreement, and `provenance_sha256` self-integrity — even when opt-in flags are `false`.
-- All promotion gates default to `false` to preserve backwards compatibility on legacy ledger rows:
-  - `ledger.require_env_provenance_for_promoted` (`bool = false`): reject `status == "promoted"` rows missing `env_provenance` with `[LedgerEnvProvenanceMissing]`.
-  - `ledger.forbid_dirty_tree_for_promoted` (`bool = false`): reject `status == "promoted"` rows with `env_provenance.git_dirty=True` or `git_tree_dirty=True` with `[LedgerDirtyTreePromoted]`.
+- All promotion gates default to `false` to preserve backwards compatibility on legacy ledger rows, with brownfield grandfathering & phase/run_kind scoping mirroring `split_audit_*`:
+  - `ledger.require_env_provenance_for_promoted` (`bool = false`): reject in-scope `status == "promoted"` rows outside `env_provenance_legacy_run_ids` missing `env_provenance` with `[LedgerEnvProvenanceMissing]`.
+  - `ledger.env_provenance_legacy_run_ids` (`list[str] = []`): grandfathered historical promoted `run_id`s exempt from missing-`env_provenance` failure (any `env_provenance` block *present* on a grandfathered row is still verified fail-closed against tampering).
+  - `ledger.env_provenance_required_phases` / `env_provenance_exempt_phases` / `env_provenance_required_run_kinds` / `env_provenance_exempt_run_kinds`: disjoint scoping filters matching `split_audit_*`.
+  - `ledger.forbid_dirty_tree_for_promoted` (`bool = false`): reject `status == "promoted"` rows outside `forbid_dirty_tree_legacy_run_ids` with `env_provenance.git_dirty=True` or `git_tree_dirty=True` with `[LedgerDirtyTreePromoted]`.
+  - `ledger.forbid_dirty_tree_legacy_run_ids` (`list[str] = []`): grandfathered historical promoted `run_id`s exempt from `[LedgerDirtyTreePromoted]`.
   - `ledger.env_world_watch_paths` (`list[str] = []`): relative paths hashed by `compute_env_world_sha256()` / `build_env_provenance()`.
 
 ```json
@@ -62,17 +65,20 @@ When benchmarks run against complex evaluation environments (simulators, rendere
   "ledger": {
     "require_env_provenance_for_promoted": true,
     "forbid_dirty_tree_for_promoted": true,
+    "env_provenance_legacy_run_ids": ["legacy_promoted_run_001"],
+    "forbid_dirty_tree_legacy_run_ids": ["legacy_promoted_run_001"],
     "env_world_watch_paths": ["env/world.json", "configs/scenarios"]
   }
 }
 ```
 
-### CLI Run Comparison (`--compare`)
+### CLI Run Comparison (`--compare`) & Hill-Climbing Summary (`--hill-climb`)
 
 Compare two runs across all 4 provenance layers and fail closed on drifted evaluation worlds:
 
 ```bash
-python3 rule0/ledger.py --ledger experiments/ledger.jsonl --compare run_a run_b --strict-env-match --json
+sdid ledger --ledger experiments/ledger.jsonl --compare run_a run_b --strict-env-match --json
+sdid ledger --ledger experiments/ledger.jsonl --hill-climb --objective "maximize:f1" --goal "fpr <= 0.05"
 ```
 
 - Emits `status: "ENV_DRIFT"` (and exits non-zero under `--strict-env-match`) whenever `env_world_sha256` differs between `run_a` and `run_b`.

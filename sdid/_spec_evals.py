@@ -324,6 +324,56 @@ def validate_evals(
                 fm["hard_case_slices"], "hard_case_slices", rel, errors, "[Evals]", allow_empty=True
             )
 
+        hard_negative_metrics: Optional[List[str]] = None
+        if "hard_negative_metrics" in fm and fm["hard_negative_metrics"] is not None:
+            hard_negative_metrics = _req_list(
+                fm["hard_negative_metrics"], "hard_negative_metrics", rel, errors, "[Evals]", allow_empty=False
+            )
+            for m_name in hard_negative_metrics:
+                if m_name not in measures_metrics:
+                    errors.append(
+                        f"[Evals] {rel}: hard_negative_metrics entry {m_name!r} is not in measures_metrics ({sorted(measures_metrics)})"
+                    )
+
+        positive_anchor_metrics: Optional[List[str]] = None
+        if "positive_anchor_metrics" in fm and fm["positive_anchor_metrics"] is not None:
+            positive_anchor_metrics = _req_list(
+                fm["positive_anchor_metrics"], "positive_anchor_metrics", rel, errors, "[Evals]", allow_empty=False
+            )
+            for m_name in positive_anchor_metrics:
+                if m_name not in measures_metrics:
+                    errors.append(
+                        f"[Evals] {rel}: positive_anchor_metrics entry {m_name!r} is not in measures_metrics ({sorted(measures_metrics)})"
+                    )
+
+        if hard_negative_metrics and positive_anchor_metrics:
+            hn_overlap = sorted(set(hard_negative_metrics) & set(positive_anchor_metrics))
+            if hn_overlap:
+                errors.append(
+                    f"[Evals] {rel}: hard_negative_metrics and positive_anchor_metrics must be disjoint; overlapping: {hn_overlap}"
+                )
+
+        max_anchor_regression: Optional[float] = None
+        if "max_anchor_regression" in fm and fm["max_anchor_regression"] is not None:
+            raw_mar = fm["max_anchor_regression"]
+            try:
+                mar_val = float(raw_mar) if not isinstance(raw_mar, bool) else float("nan")
+            except (TypeError, ValueError):
+                mar_val = float("nan")
+            if not math.isfinite(mar_val) or mar_val < 0.0:
+                errors.append(
+                    f"[Evals] {rel}: max_anchor_regression must be a finite number >= 0, got {raw_mar!r}"
+                )
+            else:
+                max_anchor_regression = mar_val
+
+        requires_hard_negative_audit: Optional[bool] = None
+        if "requires_hard_negative_audit" in fm and fm["requires_hard_negative_audit"] is not None:
+            if isinstance(fm["requires_hard_negative_audit"], bool):
+                requires_hard_negative_audit = fm["requires_hard_negative_audit"]
+            else:
+                errors.append(f"[Evals] {rel}: requires_hard_negative_audit must be boolean when provided")
+
         supersedes = ""
         if "supersedes" in fm and fm["supersedes"] is not None:
             supersedes = _req_str(fm["supersedes"], "supersedes", rel, errors, "[Evals]")
@@ -368,7 +418,7 @@ def validate_evals(
             if heading not in parsed.body:
                 errors.append(f"[Evals] {rel}: missing required Markdown section {heading!r}")
 
-        evals_by_id[eid] = {
+        ev_entry: Dict[str, Any] = {
             "id": eid,
             "title": title,
             "path": rel,
@@ -389,6 +439,15 @@ def validate_evals(
             "verification_tests": verification_tests,
             "negative_verification_tests": negative_verification_tests,
         }
+        if hard_negative_metrics is not None:
+            ev_entry["hard_negative_metrics"] = hard_negative_metrics
+        if positive_anchor_metrics is not None:
+            ev_entry["positive_anchor_metrics"] = positive_anchor_metrics
+        if max_anchor_regression is not None:
+            ev_entry["max_anchor_regression"] = max_anchor_regression
+        if requires_hard_negative_audit is not None:
+            ev_entry["requires_hard_negative_audit"] = requires_hard_negative_audit
+        evals_by_id[eid] = ev_entry
 
     # Validate supersedes targets within evals_by_id
     for eid, ev in sorted(evals_by_id.items()):
@@ -408,6 +467,7 @@ def parse_and_validate_decision_design_dev_fields(
     rel: str,
     dec_status: str,
     errors: List[str],
+    ledger_outcomes: Optional[Mapping[str, Set[str]]] = None,
 ) -> Dict[str, Any]:
     """Parse optional Twin-Loop Design Development fields on a `DEC-*.md` document.
 
@@ -545,6 +605,23 @@ def parse_and_validate_decision_design_dev_fields(
             "cannot be marked 'accepted' without per-regime graduation or explicit human ratification"
         )
 
+    if ledger_outcomes is not None and isinstance(out.get("best_so_far"), dict):
+        bsf_rid = str(out["best_so_far"].get("run_id") or "").strip()
+        if bsf_rid and best_so_far_status != "unverified":
+            if bsf_rid not in ledger_outcomes:
+                errors.append(
+                    f"[Decisions] {rel}: best_so_far.run_id {bsf_rid!r} not found in ledger(s)"
+                )
+            elif (
+                best_so_far_status == "meets_goal"
+                and ledger_outcomes[bsf_rid]
+                and ledger_outcomes[bsf_rid] <= {"rejected_dead_end"}
+            ):
+                errors.append(
+                    f"[Decisions] {rel}: best_so_far.run_id {bsf_rid!r} with status='meets_goal' "
+                    "cites a rejected_dead_end ledger run"
+                )
+
     return out
 
 
@@ -600,13 +677,29 @@ def validate_eval_decision_cross_links(
                 )
 
 
-def _load_latest_ledger_runs_by_suite(
+def _extract_metric_value(metrics: Any, metric_name: str) -> Optional[float]:
+    """Lookup a finite numeric metric directly or via flattened nested keys."""
+    if not isinstance(metrics, dict):
+        return None
+    direct = metrics.get(metric_name)
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool) and math.isfinite(float(direct)):
+        return float(direct)
+    from sdid.ledger import flatten_numeric_metrics
+
+    flat = flatten_numeric_metrics(metrics)
+    val = flat.get(metric_name)
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _load_ledger_index(
     root: Path,
     cfg: ProjectConfig,
     *,
     warnings: Optional[List[str]] = None,
-) -> Dict[str, Dict[str, Any]]:
-    """Load the latest matching ledger entry per `eval_suite`, recording unreadable/corrupt ledger diagnostics."""
+) -> Dict[str, Any]:
+    """Load and index all configured JSONL ledgers by `run_id`, `eval_suite`/`suite`, and `phase`."""
     from sdid.ledger import load_ledger_entries
 
     resolved_root = root.resolve()
@@ -627,7 +720,11 @@ def _load_latest_ledger_runs_by_suite(
                 seen.add(fp)
                 candidates.append(fp)
 
-    by_suite: Dict[str, Dict[str, Any]] = {}
+    by_run_id: Dict[str, Dict[str, Any]] = {}
+    rows_by_suite: Dict[str, List[Dict[str, Any]]] = {}
+    rows_by_phase: Dict[str, List[Dict[str, Any]]] = {}
+    all_rows: List[Dict[str, Any]] = []
+
     for lp in candidates:
         try:
             rows = load_ledger_entries(lp)
@@ -643,10 +740,104 @@ def _load_latest_ledger_runs_by_suite(
                 print(f"WARNING: {err_msg}", file=sys.stderr)
             continue
         for row in rows:
-            suite = str(row.get("eval_suite") or "").strip()
+            rid = str(row.get("run_id") or "").strip()
+            if rid:
+                by_run_id[rid] = row
+            suite = str(row.get("eval_suite") or row.get("suite") or "").strip()
             if suite:
-                by_suite[suite] = row
+                rows_by_suite.setdefault(suite, []).append(row)
+            phase = str(row.get("phase") or "").strip()
+            if phase:
+                rows_by_phase.setdefault(phase, []).append(row)
+            all_rows.append(row)
+
+    return {
+        "by_run_id": by_run_id,
+        "rows_by_suite": rows_by_suite,
+        "rows_by_phase": rows_by_phase,
+        "all_rows": all_rows,
+    }
+
+
+def _select_active_run_from_rows(rows: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Select the latest promoted run, falling back to latest non-rejected_dead_end run, then latest row."""
+    if not rows:
+        return None
+    for row in reversed(rows):
+        if str(row.get("status") or "").strip() == "promoted":
+            return row
+    for row in reversed(rows):
+        if str(row.get("status") or "").strip() != "rejected_dead_end":
+            return row
+    return rows[-1]
+
+
+def _load_latest_ledger_runs_by_suite(
+    root: Path,
+    cfg: ProjectConfig,
+    *,
+    warnings: Optional[List[str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Load the active champion/non-rejected ledger entry per `eval_suite`/`suite` (with `phase` fallback)."""
+    index = _load_ledger_index(root, cfg, warnings=warnings)
+    by_suite: Dict[str, Dict[str, Any]] = {}
+    for phase, p_rows in index["rows_by_phase"].items():
+        chosen = _select_active_run_from_rows(p_rows)
+        if chosen is not None:
+            by_suite[phase] = chosen
+    for suite, s_rows in index["rows_by_suite"].items():
+        chosen = _select_active_run_from_rows(s_rows)
+        if chosen is not None:
+            by_suite[suite] = chosen
     return by_suite
+
+
+def _resolve_decision_champion_and_track(
+    dec: Mapping[str, Any],
+    ev: Optional[Mapping[str, Any]],
+    ledger_index: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Return `(champion_run, track_rows, newer_promoted_run)` for a Design Development decision."""
+    by_run_id: Mapping[str, Dict[str, Any]] = ledger_index["by_run_id"]
+    rows_by_suite: Mapping[str, List[Dict[str, Any]]] = ledger_index["rows_by_suite"]
+    rows_by_phase: Mapping[str, List[Dict[str, Any]]] = ledger_index["rows_by_phase"]
+
+    suite = str(ev.get("eval_suite") or "").strip() if ev else ""
+    track_rows: List[Dict[str, Any]] = []
+    if suite and suite in rows_by_suite:
+        track_rows = list(rows_by_suite[suite])
+    elif suite and suite in rows_by_phase:
+        track_rows = list(rows_by_phase[suite])
+
+    bsf = dec.get("best_so_far") if isinstance(dec.get("best_so_far"), dict) else {}
+    bsf_run_id = str(bsf.get("run_id") or "").strip()
+    bsf_row = by_run_id.get(bsf_run_id) if bsf_run_id else None
+
+    if bsf_row is not None and not track_rows:
+        bsf_suite = str(bsf_row.get("eval_suite") or bsf_row.get("suite") or "").strip()
+        bsf_phase = str(bsf_row.get("phase") or "").strip()
+        if bsf_suite and bsf_suite in rows_by_suite:
+            track_rows = list(rows_by_suite[bsf_suite])
+        elif bsf_phase and bsf_phase in rows_by_phase:
+            track_rows = list(rows_by_phase[bsf_phase])
+        else:
+            track_rows = [bsf_row]
+
+    champion_run = bsf_row if bsf_row is not None else _select_active_run_from_rows(track_rows)
+
+    newer_promoted: Optional[Dict[str, Any]] = None
+    if bsf_row is not None and track_rows:
+        bsf_idx = -1
+        for idx, r in enumerate(track_rows):
+            if str(r.get("run_id") or "").strip() == bsf_run_id:
+                bsf_idx = idx
+        if bsf_idx >= 0:
+            for r in reversed(track_rows[bsf_idx + 1 :]):
+                if str(r.get("status") or "").strip() == "promoted":
+                    newer_promoted = r
+                    break
+
+    return champion_run, track_rows, newer_promoted
 
 
 def _decision_nodes(dec: Mapping[str, Any], caps_by_id: Mapping[str, Mapping[str, Any]]) -> Set[str]:
@@ -687,7 +878,7 @@ def analyze_stale_decisions(
             superseded_evals[str(sup)] = eid
 
     ledger_warnings: List[str] = []
-    latest_runs_by_suite = _load_latest_ledger_runs_by_suite(root, cfg, warnings=ledger_warnings)
+    ledger_index = _load_ledger_index(root, cfg, warnings=ledger_warnings)
 
     # First pass: compute intrinsic per-decision state (below_goal, stale, provisional/needs_data)
     intrinsic: Dict[str, Dict[str, Any]] = {}
@@ -702,15 +893,13 @@ def analyze_stale_decisions(
         goal_gaps: List[Dict[str, Any]] = []
         state = "resolved"
 
-        # 1. Check eval staleness (superseded EVAL-* or env_world_sha256 drift)
+        # 1. Check eval staleness (superseded EVAL-*, newer promoted run, or env_world_sha256 drift)
         stale_reasons: List[str] = []
-        latest_run: Optional[Dict[str, Any]] = None
-        if eval_ref and eval_ref in evals_by_id:
-            ev = evals_by_id[eval_ref]
+        ev = evals_by_id.get(eval_ref) if (eval_ref and eval_ref in evals_by_id) else None
+        latest_run, _track_rows, newer_promoted = _resolve_decision_champion_and_track(dec, ev, ledger_index)
+        if ev is not None:
             if eval_ref in superseded_evals:
                 stale_reasons.append(f"eval_ref {eval_ref} was superseded by {superseded_evals[eval_ref]}")
-            suite = str(ev.get("eval_suite") or "")
-            latest_run = latest_runs_by_suite.get(suite)
             cur_watch_sha = ev.get("watch_paths_sha256")
             if latest_run and cur_watch_sha:
                 env_prov = latest_run.get("env_provenance")
@@ -723,6 +912,11 @@ def analyze_stale_decisions(
                     stale_reasons.append(
                         f"EVAL watch_paths hash drifted ({recorded_sha[:12]} -> {cur_watch_sha[:12]}) since run {latest_run.get('run_id')}"
                     )
+        if newer_promoted is not None:
+            bsf_dict = dec.get("best_so_far") if isinstance(dec.get("best_so_far"), dict) else {}
+            stale_reasons.append(
+                f"best_so_far ({bsf_dict.get('run_id', 'unspecified')}) superseded by newer promoted run {newer_promoted.get('run_id')}"
+            )
 
         # 2. Check upstream superseded decisions
         for up_id in dec.get("extends") or ():
@@ -730,7 +924,7 @@ def analyze_stale_decisions(
             if up_dec and str(up_dec.get("status") or "") == "superseded":
                 stale_reasons.append(f"upstream decision {up_id} is superseded")
 
-        # 3. Check goal gaps against best_so_far and latest ledger run metrics
+        # 3. Check goal gaps against best_so_far and active champion ledger run metrics
         bsf = dec.get("best_so_far") if isinstance(dec.get("best_so_far"), dict) else {}
         if bsf.get("status") == "below_goal":
             reasons.append(f"best_so_far ({bsf.get('run_id', 'unspecified')}) marked below_goal")
@@ -741,19 +935,18 @@ def analyze_stale_decisions(
                 if not parsed_g:
                     continue
                 m_name, op, thresh = parsed_g
-                if m_name in metrics and isinstance(metrics[m_name], (int, float)) and not isinstance(metrics[m_name], bool):
-                    actual = float(metrics[m_name])
-                    if not evaluate_goal_constraint(actual, op, thresh):
-                        goal_gaps.append(
-                            {
-                                "metric": m_name,
-                                "op": op,
-                                "threshold": thresh,
-                                "actual": actual,
-                                "delta": round(actual - thresh, 6),
-                                "run_id": latest_run.get("run_id"),
-                            }
-                        )
+                actual = _extract_metric_value(metrics, m_name)
+                if actual is not None and not evaluate_goal_constraint(actual, op, thresh):
+                    goal_gaps.append(
+                        {
+                            "metric": m_name,
+                            "op": op,
+                            "threshold": thresh,
+                            "actual": actual,
+                            "delta": round(actual - thresh, 6),
+                            "run_id": latest_run.get("run_id"),
+                        }
+                    )
 
         if goal_gaps or bsf.get("status") == "below_goal":
             state = "below_goal"
@@ -997,6 +1190,417 @@ def render_design_maturity_markdown(report: Mapping[str, Any]) -> str:
         for item in report["unverified_accepted"]:
             lines.append(f"- **{item['id']}**: {item['reason']}")
         lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _evaluate_candidate_improvement(
+    cand_metrics: Mapping[str, Any],
+    champ_metrics: Optional[Mapping[str, Any]],
+    *,
+    objective: Optional[str],
+    tie_breaker: Optional[str],
+    min_margin: float,
+    champion_had_goal_gaps: bool,
+) -> Tuple[bool, Optional[float]]:
+    """Return `(is_improvement, objective_delta)` comparing a goal-passing candidate against champion."""
+    if objective:
+        parsed_obj = parse_objective_spec(objective)
+        if not parsed_obj:
+            return False, None
+        direction, obj_metric = parsed_obj
+        cand_val = _extract_metric_value(cand_metrics, obj_metric)
+        if cand_val is None:
+            return False, None
+        champ_val = _extract_metric_value(champ_metrics, obj_metric) if champ_metrics is not None else None
+        if champ_val is None:
+            return True, None
+        raw_delta = round(cand_val - champ_val, 6)
+        gain = (cand_val - champ_val) if direction == "maximize" else (champ_val - cand_val)
+        if min_margin > 0.0:
+            if gain >= min_margin:
+                return True, raw_delta
+        elif gain > 0.0:
+            return True, raw_delta
+        if abs(gain) <= max(min_margin, 1e-12) and tie_breaker:
+            parsed_tb = parse_objective_spec(tie_breaker)
+            if parsed_tb:
+                tb_dir, tb_metric = parsed_tb
+                c_tb = _extract_metric_value(cand_metrics, tb_metric)
+                b_tb = _extract_metric_value(champ_metrics, tb_metric) if champ_metrics is not None else None
+                if c_tb is not None and b_tb is not None:
+                    tb_gain = (c_tb - b_tb) if tb_dir == "maximize" else (b_tb - c_tb)
+                    if tb_gain > 0.0:
+                        return True, raw_delta
+        return False, raw_delta
+    return bool(champion_had_goal_gaps), None
+
+
+def analyze_hill_climbing(
+    root: Path,
+    validated: Mapping[str, Any],
+    cfg: ProjectConfig,
+    *,
+    node_filter: Optional[str] = None,
+    stagnation_threshold: int = 5,
+    fail_on_goal_gap: bool = False,
+) -> Dict[str, Any]:
+    """Mechanically evaluate Design Development hill-climbing tracks against configured ledgers."""
+    from sdid.split_audit import verify_hard_negative_audit_block, verify_split_audit_block
+
+    if isinstance(stagnation_threshold, bool) or not isinstance(stagnation_threshold, int) or stagnation_threshold < 1:
+        raise SpecGuardError(f"stagnation_threshold must be an integer >= 1, got {stagnation_threshold!r}")
+
+    decs_by_id: Mapping[str, Mapping[str, Any]] = validated.get("decisions") or {}
+    evals_by_id: Mapping[str, Mapping[str, Any]] = validated.get("evals") or {}
+    caps_by_id: Mapping[str, Mapping[str, Any]] = validated.get("capabilities") or {}
+    nodes_by_id: Mapping[str, Mapping[str, Any]] = validated.get("nodes") or {}
+
+    if node_filter and node_filter not in nodes_by_id:
+        raise SpecGuardError(f"Unknown --node {node_filter!r}; valid nodes: {sorted(nodes_by_id)}")
+
+    ledger_warnings: List[str] = []
+    ledger_index = _load_ledger_index(root, cfg, warnings=ledger_warnings)
+
+    tracks: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {
+        "total_tracks": 0,
+        "meets_goal": 0,
+        "below_goal": 0,
+        "unverified": 0,
+        "ready_to_promote": 0,
+        "capacity_wall_warnings": 0,
+        "status_contradictions": 0,
+        "env_drift_candidates": 0,
+        "recall_collapse_candidates": 0,
+        "hard_negative_audit_failures": 0,
+    }
+
+    for did, dec in sorted(decs_by_id.items()):
+        if not (dec.get("eval_ref") or dec.get("project_goals") or dec.get("objective") or dec.get("best_so_far")):
+            continue
+        owning_nodes = sorted(_decision_nodes(dec, caps_by_id))
+        if node_filter and node_filter not in owning_nodes:
+            continue
+
+        eval_ref = dec.get("eval_ref")
+        ev = evals_by_id.get(eval_ref) if (eval_ref and eval_ref in evals_by_id) else None
+        champion_run, track_rows, newer_promoted = _resolve_decision_champion_and_track(dec, ev, ledger_index)
+
+        bsf = dec.get("best_so_far") if isinstance(dec.get("best_so_far"), dict) else {}
+        bsf_run_id = str(bsf.get("run_id") or "").strip() or None
+        bsf_declared_status = str(bsf.get("status") or "").strip() or None
+        objective = dec.get("objective")
+        tie_breaker = dec.get("tie_breaker")
+        min_margin = float(dec.get("min_margin") or 0.0)
+        goals = list(dec.get("project_goals") or ())
+        requires_split_audit = bool(ev.get("requires_split_audit")) if ev else False
+        requires_hn_audit = bool(ev.get("requires_hard_negative_audit")) if ev else False
+        hn_metrics = list(ev.get("hard_negative_metrics") or ()) if ev else []
+        anchor_metrics = list(ev.get("positive_anchor_metrics") or ()) if ev else []
+        max_anchor_reg = float(ev.get("max_anchor_regression") or 0.0) if ev else 0.0
+        grounding = str(ev.get("grounding") or "") if ev else None
+        res_mode = str(dec.get("resolution_mode") or "human_choice")
+
+        champ_metrics = (
+            champion_run.get("metrics")
+            if isinstance(champion_run, dict) and isinstance(champion_run.get("metrics"), dict)
+            else {}
+        )
+        champ_goal_gaps: List[Dict[str, Any]] = []
+        champ_missing_goals: List[str] = []
+        for g in goals:
+            parsed_g = parse_goal_constraint(g)
+            if not parsed_g:
+                continue
+            m_name, op, thresh = parsed_g
+            actual = _extract_metric_value(champ_metrics, m_name)
+            if actual is None:
+                champ_missing_goals.append(g)
+            elif not evaluate_goal_constraint(actual, op, thresh):
+                champ_goal_gaps.append(
+                    {
+                        "metric": m_name,
+                        "op": op,
+                        "threshold": thresh,
+                        "actual": actual,
+                        "delta": round(actual - thresh, 6),
+                    }
+                )
+
+        champ_world_sha = ""
+        if isinstance(champion_run, dict) and isinstance(champion_run.get("env_provenance"), dict):
+            champ_world_sha = str(champion_run["env_provenance"].get("env_world_sha256") or "").strip()
+
+        status_contradictions: List[str] = []
+        if bsf_declared_status == "meets_goal" and champ_goal_gaps:
+            status_contradictions.append(
+                f"best_so_far.status='meets_goal' contradicts ledger metrics for "
+                f"{champion_run.get('run_id') if champion_run else bsf_run_id}: "
+                + "; ".join(f"{gg['metric']}={gg['actual']} misses {gg['op']} {gg['threshold']}" for gg in champ_goal_gaps)
+            )
+        if (
+            bsf_declared_status == "meets_goal"
+            and isinstance(champion_run, dict)
+            and str(champion_run.get("status") or "").strip() == "rejected_dead_end"
+        ):
+            status_contradictions.append(
+                f"best_so_far.status='meets_goal' cites rejected_dead_end run {champion_run.get('run_id')}"
+            )
+
+        champ_idx = -1
+        if champion_run is not None:
+            champ_rid = str(champion_run.get("run_id") or "").strip()
+            for idx, r in enumerate(track_rows):
+                if str(r.get("run_id") or "").strip() == champ_rid:
+                    champ_idx = idx
+        if champion_run is None:
+            candidate_slice = list(track_rows)
+        elif champ_idx >= 0:
+            candidate_slice = track_rows[champ_idx + 1 :]
+        else:
+            candidate_slice = []
+
+        ready_to_promote: List[Dict[str, Any]] = []
+        blocked_candidates: List[Dict[str, Any]] = []
+        env_drift_candidates: List[str] = []
+        recall_collapse_candidates: List[str] = []
+        hn_audit_failures: List[str] = []
+        max_mining_round = 0
+        for row in track_rows:
+            hna_r = row.get("hard_negative_audit")
+            if isinstance(hna_r, dict):
+                mr = hna_r.get("mining_round")
+                if isinstance(mr, int) and not isinstance(mr, bool) and mr > max_mining_round:
+                    max_mining_round = mr
+        last_improving_offset = -1
+
+        for offset, cand in enumerate(candidate_slice):
+            cand_rid = str(cand.get("run_id") or "").strip()
+            cand_status = str(cand.get("status") or "").strip()
+            if cand_status == "rejected_dead_end":
+                continue
+            cand_metrics = cand.get("metrics") if isinstance(cand.get("metrics"), dict) else {}
+
+            goals_passed = True
+            for g in goals:
+                parsed_g = parse_goal_constraint(g)
+                if not parsed_g:
+                    continue
+                m_name, op, thresh = parsed_g
+                c_val = _extract_metric_value(cand_metrics, m_name)
+                if c_val is None or not evaluate_goal_constraint(c_val, op, thresh):
+                    goals_passed = False
+                    break
+            if not goals_passed:
+                continue
+
+            is_imp, obj_delta = _evaluate_candidate_improvement(
+                cand_metrics,
+                champ_metrics if champion_run is not None else None,
+                objective=objective,
+                tie_breaker=tie_breaker,
+                min_margin=min_margin,
+                champion_had_goal_gaps=bool(champ_goal_gaps or champ_missing_goals or champion_run is None),
+            )
+            if not is_imp:
+                continue
+
+            block_reasons: List[str] = []
+            cand_env = cand.get("env_provenance") if isinstance(cand.get("env_provenance"), dict) else None
+            cand_world_sha = str(cand_env.get("env_world_sha256") or "").strip() if cand_env else ""
+            if champ_world_sha and cand_world_sha and cand_world_sha != champ_world_sha:
+                block_reasons.append("env_drift")
+                env_drift_candidates.append(cand_rid)
+            if requires_split_audit:
+                sa = cand.get("split_audit")
+                if not isinstance(sa, dict) or verify_split_audit_block(sa, require_verified=True):
+                    block_reasons.append("missing_or_invalid_split_audit")
+
+            cand_hna = cand.get("hard_negative_audit")
+            cand_params = cand.get("params") if isinstance(cand.get("params"), dict) else {}
+            is_mined_cand = bool(
+                cand_hna is not None
+                or cand_params.get("hard_negative_mining") is True
+                or (
+                    isinstance(cand_params.get("train_negative_fraction"), (int, float))
+                    and not isinstance(cand_params.get("train_negative_fraction"), bool)
+                    and float(cand_params["train_negative_fraction"]) > 0.0
+                )
+            )
+            if cand_hna is not None:
+                if not isinstance(cand_hna, dict) or verify_hard_negative_audit_block(cand_hna, require_verified=True):
+                    block_reasons.append("invalid_hard_negative_audit")
+                    hn_audit_failures.append(cand_rid)
+            elif requires_hn_audit and is_mined_cand:
+                block_reasons.append("missing_hard_negative_audit")
+                hn_audit_failures.append(cand_rid)
+
+            if anchor_metrics and champion_run is not None:
+                regressed_anchors: List[str] = []
+                for am in anchor_metrics:
+                    champ_a = _extract_metric_value(champ_metrics, am)
+                    cand_a = _extract_metric_value(cand_metrics, am)
+                    if champ_a is not None and cand_a is not None and (champ_a - cand_a) > max_anchor_reg + 1e-12:
+                        regressed_anchors.append(am)
+                if regressed_anchors:
+                    hn_improved = any(
+                        (
+                            (champ_h := _extract_metric_value(champ_metrics, hm)) is not None
+                            and (cand_h := _extract_metric_value(cand_metrics, hm)) is not None
+                            and cand_h < champ_h
+                        )
+                        for hm in hn_metrics
+                    )
+                    if hn_improved or is_mined_cand:
+                        block_reasons.append("recall_collapse_on_hn_mining")
+                        recall_collapse_candidates.append(cand_rid)
+                    else:
+                        block_reasons.append("positive_anchor_regression")
+
+            if res_mode == "auto_by_metric" and grounding in WEAK_RELEASE_GROUNDING:
+                block_reasons.append("weak_evaluator_grounding")
+
+            cand_summary = {
+                "run_id": cand_rid,
+                "status": cand_status,
+                "objective_delta": obj_delta,
+                "block_reasons": block_reasons,
+            }
+            if block_reasons:
+                blocked_candidates.append(cand_summary)
+            else:
+                ready_to_promote.append(cand_summary)
+                last_improving_offset = offset
+
+        if last_improving_offset >= 0:
+            trailing_non_improving = len(candidate_slice) - 1 - last_improving_offset
+        else:
+            trailing_non_improving = len(candidate_slice)
+        trailing_rejected = 0
+        for r in reversed(track_rows):
+            if str(r.get("status") or "").strip() == "rejected_dead_end":
+                trailing_rejected += 1
+            else:
+                break
+        if bsf_declared_status == "unverified" and champion_run is None:
+            goal_state = "unverified"
+        elif champ_goal_gaps or bsf_declared_status == "below_goal":
+            goal_state = "below_goal"
+        elif champion_run is None and goals:
+            goal_state = "unverified"
+        else:
+            goal_state = "meets_goal"
+
+        actively_climbing = bool(
+            goal_state == "below_goal"
+            or objective
+            or str(dec.get("status") or "provisional") != "accepted"
+        )
+        capacity_wall_warning = (
+            (actively_climbing and trailing_non_improving >= stagnation_threshold)
+            or (trailing_rejected >= stagnation_threshold)
+        )
+
+        counts["total_tracks"] += 1
+        counts[goal_state] += 1
+        if ready_to_promote:
+            counts["ready_to_promote"] += 1
+        if capacity_wall_warning:
+            counts["capacity_wall_warnings"] += 1
+        if status_contradictions:
+            counts["status_contradictions"] += len(status_contradictions)
+        counts["env_drift_candidates"] += len(env_drift_candidates)
+        counts["recall_collapse_candidates"] += len(recall_collapse_candidates)
+        counts["hard_negative_audit_failures"] += len(hn_audit_failures)
+
+        tracks.append(
+            {
+                "decision_id": did,
+                "title": dec.get("title", ""),
+                "status": dec.get("status", "provisional"),
+                "resolution_mode": res_mode,
+                "eval_ref": eval_ref,
+                "eval_suite": ev.get("eval_suite") if ev else None,
+                "grounding": grounding,
+                "requires_split_audit": requires_split_audit,
+                "requires_hard_negative_audit": requires_hn_audit,
+                "hard_negative_metrics": hn_metrics,
+                "positive_anchor_metrics": anchor_metrics,
+                "max_mining_round": max_mining_round,
+                "owning_nodes": owning_nodes,
+                "objective": objective,
+                "tie_breaker": tie_breaker,
+                "min_margin": min_margin,
+                "best_so_far_run_id": bsf_run_id,
+                "best_so_far_status": bsf_declared_status,
+                "champion_run_id": str(champion_run.get("run_id") or "").strip() if champion_run else None,
+                "newer_promoted_run_id": str(newer_promoted.get("run_id") or "").strip() if newer_promoted else None,
+                "goal_state": goal_state,
+                "goal_gaps": champ_goal_gaps,
+                "missing_goal_metrics": champ_missing_goals,
+                "status_contradictions": status_contradictions,
+                "track_run_count": len(track_rows),
+                "candidate_runs_after_champion": len(candidate_slice),
+                "ready_to_promote_candidates": ready_to_promote,
+                "blocked_candidates": blocked_candidates,
+                "env_drift_candidates": env_drift_candidates,
+                "recall_collapse_candidates": recall_collapse_candidates,
+                "hard_negative_audit_failures": hn_audit_failures,
+                "trailing_non_improving_streak": trailing_non_improving,
+                "trailing_rejected_dead_end_streak": trailing_rejected,
+                "capacity_wall_warning": capacity_wall_warning,
+            }
+        )
+
+    ok = not (fail_on_goal_gap and (counts["below_goal"] > 0 or counts["status_contradictions"] > 0))
+    return {
+        "ok": ok,
+        "node_filter": node_filter,
+        "stagnation_threshold": stagnation_threshold,
+        "counts": counts,
+        "tracks": tracks,
+        "warnings": ledger_warnings,
+    }
+
+
+def render_hill_climbing_markdown(report: Mapping[str, Any]) -> str:
+    lines = ["# SDID Hill-Climbing & Promotion Readiness Report", ""]
+    if report.get("node_filter"):
+        lines.append(f"- Node Filter: `{report['node_filter']}`")
+    c = report.get("counts") or {}
+    lines.append(
+        f"- Summary: tracks={c.get('total_tracks', 0)}, meets_goal={c.get('meets_goal', 0)}, "
+        f"below_goal={c.get('below_goal', 0)}, unverified={c.get('unverified', 0)}, "
+        f"ready_to_promote={c.get('ready_to_promote', 0)}, "
+        f"capacity_wall_warnings={c.get('capacity_wall_warnings', 0)}, "
+        f"recall_collapse_candidates={c.get('recall_collapse_candidates', 0)}, "
+        f"status_contradictions={c.get('status_contradictions', 0)}"
+    )
+    lines.append("")
+    if not report.get("tracks"):
+        lines.append("No Design Development hill-climbing tracks (`eval_ref`/`project_goals`/`best_so_far`) configured.")
+        return "\n".join(lines).rstrip() + "\n"
+    for tr in report["tracks"]:
+        flags: List[str] = [f"goal={tr['goal_state']}"]
+        if tr.get("ready_to_promote_candidates"):
+            rids = ", ".join(x["run_id"] for x in tr["ready_to_promote_candidates"])
+            flags.append(f"READY_TO_PROMOTE=[{rids}]")
+        if tr.get("capacity_wall_warning"):
+            flags.append(f"CAPACITY_WALL(streak={tr['trailing_non_improving_streak']})")
+        if tr.get("status_contradictions"):
+            flags.append("STATUS_CONTRADICTION")
+        lines.append(
+            f"- **{tr['decision_id']}** (`{tr.get('eval_ref') or '-'}`, champion=`{tr.get('champion_run_id') or '-'}`): "
+            f"{tr['title']} — {'; '.join(flags)}"
+        )
+        for gap in tr.get("goal_gaps") or ():
+            lines.append(
+                f"  - Goal gap: `{gap['metric']}`={gap['actual']} misses `{gap['op']} {gap['threshold']}` (delta={gap['delta']})"
+            )
+        for contradiction in tr.get("status_contradictions") or ():
+            lines.append(f"  - Contradiction: {contradiction}")
+        for blk in tr.get("blocked_candidates") or ():
+            lines.append(f"  - Blocked candidate `{blk['run_id']}`: {', '.join(blk['block_reasons'])}")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1327,7 +1931,7 @@ def audit_probe_to_production_distillation(
     staleness = analyze_stale_decisions(root, validated, cfg)
     stale_by_id = {d["id"]: d for d in staleness["decisions"]}
     ledger_errors: List[str] = []
-    latest_runs_by_suite = _load_latest_ledger_runs_by_suite(root, cfg, warnings=ledger_errors)
+    ledger_index = _load_ledger_index(root, cfg, warnings=ledger_errors)
 
     violations: List[str] = list(ledger_errors)
     checked_pairs: Set[Tuple[str, str]] = set()
@@ -1379,20 +1983,23 @@ def audit_probe_to_production_distillation(
                         f"while linked decision {did} has best_so_far.status='unverified'"
                     )
                 elif dec.get("project_goals") and status != "accepted":
-                    # Check whether a latest ledger run exists and satisfies every project_goal metric
+                    # Check whether an active champion ledger run exists and satisfies every project_goal metric
                     eval_ref = dec.get("eval_ref")
                     ev = evals_by_id.get(eval_ref) if eval_ref else None
-                    suite = str(ev.get("eval_suite") or "") if ev else ""
-                    latest_run = latest_runs_by_suite.get(suite) if suite else None
-                    metrics = latest_run.get("metrics") if isinstance(latest_run, dict) and isinstance(latest_run.get("metrics"), dict) else {}
+                    latest_run, _tr_rows, _np_run = _resolve_decision_champion_and_track(dec, ev, ledger_index)
+                    metrics = (
+                        latest_run.get("metrics")
+                        if isinstance(latest_run, dict) and isinstance(latest_run.get("metrics"), dict)
+                        else {}
+                    )
                     unverified_goals: List[str] = []
                     for g in dec.get("project_goals") or ():
                         parsed_g = parse_goal_constraint(g)
                         if not parsed_g:
                             continue
                         m_name, op, thresh = parsed_g
-                        val = metrics.get(m_name)
-                        if not isinstance(val, (int, float)) or isinstance(val, bool) or not evaluate_goal_constraint(float(val), op, thresh):
+                        val = _extract_metric_value(metrics, m_name)
+                        if val is None or not evaluate_goal_constraint(val, op, thresh):
                             unverified_goals.append(g)
                     if unverified_goals:
                         violations.append(

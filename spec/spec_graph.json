@@ -110,6 +110,8 @@
       "negative_verification_tests": [
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_gitignored_untracked_evidence_ref_fails_closed_while_tracked_passes",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_fails_closed_on_unspecd_merge_step",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed"
       ],
       "owner_node": "spec_engine",
@@ -119,7 +121,10 @@
       ],
       "source_issues": [
         "rwalsh849/rule0-sdid#1",
-        "rwalsh849/rule0-sdid#3"
+        "rwalsh849/rule0-sdid#3",
+        "rwalsh849/rule0-sdid#32",
+        "rwalsh849/rule0-sdid#33",
+        "rwalsh849/rule0-sdid#34"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -130,6 +135,10 @@
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_dir_import_leak_guard_dual_profile",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_to_production_distillation_goal_gap_gate",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_hard_negative_mining_audit_and_recall_collapse_gates",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_on_verify_and_on_review_pack_agree_on_spec_api_drift",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_spec_hill_climb_ready_to_promote_env_drift_split_audit_and_capacity_wall",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_passes_when_merge1_lands_spec_and_merge2_lands_code",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile"
       ]
@@ -141,17 +150,22 @@
       ],
       "id": "CAP-003",
       "negative_verification_tests": [
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_env_provenance_and_dirty_tree_brownfield_ratchet_and_tamper_rejection",
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_hard_negative_mining_audit_and_recall_collapse_gates",
         "tests/test_ledger_env_provenance.py::TestEnvProvenanceConfigAndIsolation::test_ledger_config_defaults_and_strict_validation"
       ],
       "owner_node": "ledger_engine",
       "path": "spec/capabilities/CAP-003.md",
       "schemas": [],
-      "source_issues": [],
+      "source_issues": [
+        "rwalsh849/rule0-sdid#34"
+      ],
       "source_prs": [],
       "status": "implemented",
       "tier": "domain",
       "title": "Append-Only Experiment Ledger, Environment Provenance & Split-Leakage Auditing",
       "verification_tests": [
+        "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_ledger_hill_climb_standalone_for_classic_and_monolithic_ledgers",
         "tests/test_ledger.py",
         "tests/test_split_audit.py"
       ]
@@ -231,7 +245,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 6,
+    "issue_count": 9,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -259,6 +273,25 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-sdid#32": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#33": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#34": {
+        "capabilities": [
+          "CAP-002",
+          "CAP-003"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-sdid#4": {
         "capabilities": [],
         "decisions": [
@@ -281,6 +314,9 @@
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",
+      "rwalsh849/rule0-sdid#32",
+      "rwalsh849/rule0-sdid#33",
+      "rwalsh849/rule0-sdid#34",
       "rwalsh849/rule0-sdid#4",
       "rwalsh849/rule0-sdid#8"
     ],
@@ -530,6 +566,7 @@
       "id": "ledger_engine",
       "module_globs": [
         "sdid/ledger.py",
+        "sdid/_ledger_*.py",
         "sdid/split_audit.py"
       ],
       "name": "Empirical Experiment Ledger & Split Audit Engine",

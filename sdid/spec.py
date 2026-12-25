@@ -50,8 +50,10 @@ from sdid._spec_diff_audits import (
 )
 from sdid._spec_evals import (
     analyze_design_maturity,
+    analyze_hill_climbing,
     analyze_stale_decisions,
     render_design_maturity_markdown,
+    render_hill_climbing_markdown,
     render_stale_decisions_markdown,
     validate_eval_decision_cross_links,
     validate_evals,
@@ -816,6 +818,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate configured boundary_schemas / runtime_schema_command bounds and spec-to-boundary parity",
     )
     parser.add_argument(
+        "--hill-climb",
+        action="store_true",
+        help="Analyze Design Development hill-climbing tracks (best_so_far, ready-to-promote candidates, goal gaps, ENV_DRIFT, and capacity-wall streaks)",
+    )
+    parser.add_argument(
+        "--stagnation-threshold",
+        type=int,
+        default=5,
+        help="With --hill-climb, consecutive non-improving runs before flagging a capacity-wall warning (default: 5)",
+    )
+    parser.add_argument(
+        "--fail-on-goal-gap",
+        action="store_true",
+        help="With --hill-climb, exit non-zero if any track is below_goal or has a best_so_far status contradiction",
+    )
+    parser.add_argument(
         "--export-assurance-brief",
         action="store_true",
         help="Export a strict allowlist-projected, IP-safe Requirements Assurance Brief bound to spec_tree_sha256",
@@ -918,8 +936,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--include-bodies requires --context-for without --reopen-triggers")
     if args.fail_on_unverified_assumptions and not args.design_maturity:
         parser.error("--fail-on-unverified-assumptions requires --design-maturity")
-    if args.node is not None and not (args.stale_decisions or args.design_maturity):
-        parser.error("--node requires --stale-decisions or --design-maturity")
+    if args.fail_on_goal_gap and not args.hill_climb:
+        parser.error("--fail-on-goal-gap requires --hill-climb")
+    if args.node is not None and not (args.stale_decisions or args.design_maturity or args.hill_climb):
+        parser.error("--node requires --stale-decisions, --design-maturity, or --hill-climb")
     if args.forbid_terms_file is not None and not args.export_assurance_brief:
         parser.error("--forbid-terms-file requires --export-assurance-brief")
     if args.assurance_output is not None and not (args.export_assurance_brief or args.export_contract_lock):
@@ -957,6 +977,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.reopen_triggers,
             args.stale_decisions,
             args.design_maturity,
+            args.hill_climb,
             args.check_numeric_bounds,
             args.check_si_units,
             args.check_boundary_schemas,
@@ -1001,6 +1022,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.fail_on_blocking_decisions is not None
         or args.stale_decisions
         or args.design_maturity
+        or args.hill_climb
         or args.check_numeric_bounds
         or args.check_si_units
         or args.check_boundary_schemas
@@ -1193,6 +1215,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(render_design_maturity_markdown(dm_res))
             else:
                 for err in dm_res.get("errors") or ():
+                    print(f"SPEC VIOLATION: {err}")
+
+        if args.hill_climb:
+            if not res["ok"]:
+                hc_res: Dict[str, Any] = {"ok": False, "errors": res["errors"]}
+            else:
+                try:
+                    hc_res = analyze_hill_climbing(
+                        root,
+                        res,
+                        cfg,
+                        node_filter=args.node,
+                        stagnation_threshold=args.stagnation_threshold,
+                        fail_on_goal_gap=args.fail_on_goal_gap,
+                    )
+                    if not hc_res["ok"]:
+                        exit_code = 1
+                except SpecGuardError as exc:
+                    hc_res = {"ok": False, "errors": [str(exc)]}
+                    exit_code = 1
+            if args.json:
+                json_payload["hill_climb"] = hc_res
+            elif "tracks" in hc_res:
+                print(render_hill_climbing_markdown(hc_res))
+            else:
+                for err in hc_res.get("errors") or ():
                     print(f"SPEC VIOLATION: {err}")
 
     if args.compile_index:

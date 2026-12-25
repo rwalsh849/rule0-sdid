@@ -48,6 +48,7 @@ except ImportError:  # Standalone mode without `rule0` installed
 from sdid.spec import (
     audit_accepted_spec_amendments,
     audit_probe_dir_imports,
+    audit_spec_api_drift,
     audit_spec_first_diff,
     audit_spec_graph_imports,
     audit_spec_module_coverage,
@@ -1133,6 +1134,12 @@ class SdidPlugin(_Rule0PluginBase):
                             lp,
                             require_env_provenance_for_promoted=config.ledger.require_env_provenance_for_promoted,
                             forbid_dirty_tree_for_promoted=config.ledger.forbid_dirty_tree_for_promoted,
+                            legacy_run_ids=config.ledger.env_provenance_legacy_run_ids,
+                            dirty_tree_legacy_run_ids=config.ledger.forbid_dirty_tree_legacy_run_ids,
+                            required_phases=config.ledger.env_provenance_required_phases,
+                            exempt_phases=config.ledger.env_provenance_exempt_phases,
+                            required_run_kinds=config.ledger.env_provenance_required_run_kinds,
+                            exempt_run_kinds=config.ledger.env_provenance_exempt_run_kinds,
                         )
                     )
                     if config.ledger.check_prf1_consistency:
@@ -1348,6 +1355,40 @@ class SdidPlugin(_Rule0PluginBase):
                         ),
                     }
                 )
+            if spec_dir.is_dir():
+                from sdid._spec_evals import analyze_hill_climbing
+
+                val_hc = validate_spec(root, spec_dir=config.spec.spec_dir, config=config)
+                if val_hc.get("ok"):
+                    hc = analyze_hill_climbing(root, val_hc, config)
+                    ready_tracks = [t for t in hc.get("tracks") or () if t.get("ready_to_promote_candidates")]
+                    if ready_tracks:
+                        summary_ids = ", ".join(
+                            f"{t['decision_id']} ({t['ready_to_promote_candidates'][-1]['run_id']})"
+                            for t in ready_tracks[:3]
+                        )
+                        recommendations.append(
+                            {
+                                "id": "sdid_hill_climb_ready_to_promote",
+                                "level": 2,
+                                "reason": f"{len(ready_tracks)} hill-climbing track(s) have a verified candidate beating best_so_far: {summary_ids}.",
+                                "suggestion": "Inspect with `sdid spec --repo-root . --hill-climb` and update `best_so_far` / promote after locking the outgoing champion.",
+                            }
+                        )
+                    wall_tracks = [t for t in hc.get("tracks") or () if t.get("capacity_wall_warning")]
+                    if wall_tracks:
+                        wall_ids = ", ".join(
+                            f"{t['decision_id']} (streak={t['trailing_non_improving_streak']})"
+                            for t in wall_tracks[:3]
+                        )
+                        recommendations.append(
+                            {
+                                "id": "sdid_hill_climb_capacity_wall",
+                                "level": 2,
+                                "reason": f"{len(wall_tracks)} hill-climbing track(s) hit a capacity-wall stagnation streak: {wall_ids}.",
+                                "suggestion": "Halt sequential Tier 2 patching and evaluate a Tier 3 clean retrain or architectural pivot (`sdid spec --repo-root . --hill-climb`).",
+                            }
+                        )
         return recommendations
 
     def on_discover_mutation_tests(
@@ -1408,6 +1449,18 @@ class SdidPlugin(_Rule0PluginBase):
                     )
                     if not trans["ok"]:
                         spec_violations.extend(trans["errors"])
+                    if not staged:
+                        spec_checks_run.append("check_api_drift")
+                        seen_sv = set(spec_violations)
+                        for drift_v in audit_spec_api_drift(
+                            root,
+                            base_ref=base_ref,
+                            spec_dir=config.spec.spec_dir,
+                            config=config,
+                        ):
+                            if drift_v not in seen_sv:
+                                seen_sv.add(drift_v)
+                                spec_violations.append(drift_v)
                 spec_checks_run.append("check_index_fresh")
                 fresh = check_index_fresh(
                     root, spec_dir=config.spec.spec_dir, verify_ledger=verify_ledger, config=config, use_cache=use_cache

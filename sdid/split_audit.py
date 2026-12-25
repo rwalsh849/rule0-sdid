@@ -414,6 +414,203 @@ def verify_split_audit_block(
     return issues
 
 
+FORBIDDEN_MINING_SOURCE_SPLITS: frozenset[str] = frozenset(
+    {
+        "eval",
+        "evaluation",
+        "test",
+        "holdout",
+        "val",
+        "validation",
+        "zero_shot",
+        "unseen",
+    }
+)
+
+
+def audit_hard_negative_mining(
+    mined_records: Sequence[Mapping[str, Any]],
+    eval_records: Sequence[Mapping[str, Any]],
+    *,
+    mining_round: int = 1,
+    mined_from_run_id: str = "",
+    source_split: str = "train",
+    positive_count: Optional[int] = None,
+    hash_algorithm: str = "sha256",
+    perceptual_max_hamming: int = 0,
+    base_dir: Optional[Path] = None,
+    require_groups: bool = True,
+) -> Dict[str, Any]:
+    """Audit hard-negative mining provenance against eval/holdout splits (`mined ∩ eval == ∅`) with canonical SHA-256."""
+    issues: List[str] = []
+    if isinstance(mining_round, bool) or not isinstance(mining_round, int) or mining_round < 1:
+        raise ValueError(f"mining_round must be an integer >= 1, got {mining_round!r}")
+    src_split = str(source_split or "").strip()
+    if not src_split:
+        issues.append("source_split must be a non-empty string")
+    elif src_split.lower() in FORBIDDEN_MINING_SOURCE_SPLITS:
+        issues.append(
+            f"source_split {src_split!r} is a forbidden evaluation/holdout split "
+            "(hard negatives must be mined strictly from train or a disjoint mining pool)"
+        )
+
+    neg_ratio: Optional[float] = None
+    if positive_count is not None:
+        if isinstance(positive_count, bool) or not isinstance(positive_count, int) or positive_count <= 0:
+            raise ValueError(f"positive_count must be a positive integer when provided, got {positive_count!r}")
+        total = len(mined_records) + positive_count
+        if total > 0 and len(mined_records) > 0:
+            neg_ratio = round(len(mined_records) / total, 6)
+
+    base_audit = audit_splits(
+        mined_records,
+        eval_records,
+        hash_algorithm=hash_algorithm,
+        perceptual_max_hamming=perceptual_max_hamming,
+        base_dir=base_dir,
+        require_groups=require_groups,
+    )
+    for item in base_audit.get("issues") or ():
+        issues.append(str(item).replace("train[", "mined[", 1))
+    if base_audit["content_hash_overlaps"] > 0:
+        issues.append(
+            f"Hard-negative holdout leakage: {base_audit['content_hash_overlaps']} mined content hash(es) overlap eval"
+        )
+    if base_audit["group_overlaps"] > 0:
+        issues.append(
+            f"Hard-negative holdout leakage: {base_audit['group_overlaps']} mined group(s) overlap eval_groups"
+        )
+    if base_audit["perceptual_overlaps"] > 0:
+        issues.append(
+            f"Hard-negative holdout leakage: {base_audit['perceptual_overlaps']} near-duplicate perceptual overlap(s) with eval"
+        )
+
+    block: Dict[str, Any] = {
+        "schema_version": "1.0",
+        "zero_holdout_leakage_verified": not issues,
+        "hash_algorithm": base_audit["hash_algorithm"],
+        "source_split": src_split,
+        "mining_round": mining_round,
+        "mined_from_run_id": str(mined_from_run_id or "").strip(),
+        "mined_count": base_audit["train_count"],
+        "eval_count": base_audit["eval_count"],
+        "negative_ratio": neg_ratio,
+        "mined_from_groups": list(base_audit["train_groups"]),
+        "eval_groups": list(base_audit["eval_groups"]),
+        "mined_manifest_sha256": base_audit["train_split_manifest_sha256"],
+        "eval_manifest_sha256": base_audit["eval_split_manifest_sha256"],
+        "content_hash_overlaps": base_audit["content_hash_overlaps"],
+        "group_overlaps": base_audit["group_overlaps"],
+        "perceptual_overlaps": base_audit["perceptual_overlaps"],
+        "overlap_samples": dict(base_audit["overlap_samples"]),
+        "issues": issues,
+    }
+    block["audit_sha256"] = compute_split_audit_sha256(block)
+    return block
+
+
+def verify_hard_negative_audit_block(
+    block: Any,
+    *,
+    require_verified: bool = True,
+    context: str = "hard_negative_audit",
+) -> List[str]:
+    """Validate structure, integrity SHA-256, and zero-holdout-leakage invariants of a `hard_negative_audit` block."""
+    if not isinstance(block, dict):
+        return [f"[HardNegativeAuditInvalid] {context}: expected dict, got {type(block).__name__}"]
+
+    issues: List[str] = []
+    zv = block.get("zero_holdout_leakage_verified")
+    if not isinstance(zv, bool):
+        issues.append(f"[HardNegativeAuditInvalid] {context}: 'zero_holdout_leakage_verified' must be a boolean")
+
+    src_split = block.get("source_split")
+    if not isinstance(src_split, str) or not src_split.strip():
+        issues.append(f"[HardNegativeAuditInvalid] {context}: 'source_split' must be a non-empty string")
+    elif src_split.strip().lower() in FORBIDDEN_MINING_SOURCE_SPLITS:
+        issues.append(
+            f"[HardNegativeAuditInvalid] {context}: source_split {src_split!r} is a forbidden evaluation/holdout split"
+        )
+
+    mround = block.get("mining_round")
+    if isinstance(mround, bool) or not isinstance(mround, int) or mround < 1:
+        issues.append(f"[HardNegativeAuditInvalid] {context}: 'mining_round' must be an integer >= 1")
+
+    for count_field in ("content_hash_overlaps", "group_overlaps", "perceptual_overlaps"):
+        raw = block.get(count_field, 0 if count_field == "perceptual_overlaps" else None)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            issues.append(f"[HardNegativeAuditInvalid] {context}: '{count_field}' must be a non-negative integer")
+
+    neg_ratio = block.get("negative_ratio")
+    if neg_ratio is not None:
+        if (
+            isinstance(neg_ratio, bool)
+            or not isinstance(neg_ratio, (int, float))
+            or not (0.0 < float(neg_ratio) < 1.0)
+        ):
+            issues.append(
+                f"[HardNegativeAuditInvalid] {context}: 'negative_ratio' must be a finite number strictly in (0, 1)"
+            )
+
+    for list_field in ("mined_from_groups", "eval_groups"):
+        raw_list = block.get(list_field)
+        if not isinstance(raw_list, list) or not all(isinstance(x, str) and x.strip() for x in raw_list):
+            issues.append(f"[HardNegativeAuditInvalid] {context}: '{list_field}' must be a list of non-empty strings")
+
+    stored_sha = block.get("audit_sha256")
+    if stored_sha is None:
+        if require_verified:
+            issues.append(f"[HardNegativeAuditInvalid] {context}: missing required 'audit_sha256'")
+    elif not isinstance(stored_sha, str) or not stored_sha.strip():
+        issues.append(f"[HardNegativeAuditInvalid] {context}: 'audit_sha256' must be a non-empty string")
+    else:
+        try:
+            expected_sha = compute_split_audit_sha256(block)
+        except (TypeError, ValueError) as exc:
+            issues.append(f"[HardNegativeAuditInvalid] {context}: failed computing audit_sha256 ({exc})")
+        else:
+            if stored_sha.strip() != expected_sha:
+                issues.append(
+                    f"[HardNegativeAuditInvalid] {context}: audit_sha256 mismatch "
+                    f"(stored={stored_sha!r}, expected={expected_sha!r})"
+                )
+
+    if "issues" in block and not isinstance(block["issues"], list):
+        issues.append(f"[HardNegativeAuditInvalid] {context}: 'issues' must be a list")
+
+    if require_verified:
+        if zv is not True:
+            issues.append(f"[HardNegativeAuditInvalid] {context}: zero_holdout_leakage_verified is not True")
+        if block.get("content_hash_overlaps") not in (0,):
+            issues.append(f"[HardNegativeAuditInvalid] {context}: content_hash_overlaps must be 0")
+        if block.get("group_overlaps") not in (0,):
+            issues.append(f"[HardNegativeAuditInvalid] {context}: group_overlaps must be 0")
+        if block.get("perceptual_overlaps", 0) not in (0,):
+            issues.append(f"[HardNegativeAuditInvalid] {context}: perceptual_overlaps must be 0")
+        if isinstance(block.get("issues"), list) and block["issues"]:
+            issues.append(
+                f"[HardNegativeAuditInvalid] {context}: hard_negative_audit carries unresolved issues: {block['issues'][:3]}"
+            )
+        mg = block.get("mined_from_groups")
+        eg = block.get("eval_groups")
+        if isinstance(mg, list) and not mg:
+            issues.append(f"[HardNegativeAuditInvalid] {context}: mined_from_groups must be non-empty")
+        if isinstance(eg, list) and not eg:
+            issues.append(f"[HardNegativeAuditInvalid] {context}: eval_groups must be non-empty")
+        if (
+            isinstance(mg, list)
+            and isinstance(eg, list)
+            and all(isinstance(x, str) and x.strip() for x in mg)
+            and all(isinstance(x, str) and x.strip() for x in eg)
+        ):
+            grp_overlap = sorted({x.strip() for x in mg} & {x.strip() for x in eg})
+            if grp_overlap:
+                issues.append(
+                    f"[HardNegativeAuditInvalid] {context}: mined_from_groups and eval_groups overlap: {grp_overlap[:10]}"
+                )
+    return issues
+
+
 def _normalize_group_list(raw: Any, field_name: str, issues: List[str]) -> List[str]:
     if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple, set, frozenset)):
         issues.append(f"{field_name} must be a list/sequence of non-empty strings, got {type(raw).__name__}")
@@ -512,7 +709,17 @@ def load_records_manifest(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="rule0 Split-Leakage Audit & Checkpoint Provenance CLI")
     parser.add_argument("--train-manifest", type=Path, default=None, help="JSON/JSONL manifest of training records")
+    parser.add_argument(
+        "--mined-manifest",
+        type=Path,
+        default=None,
+        help="JSON/JSONL manifest of mined hard-negative records to verify zero holdout leakage against --eval-manifest",
+    )
     parser.add_argument("--eval-manifest", type=Path, required=True, help="JSON/JSONL manifest of eval records")
+    parser.add_argument("--mining-round", type=int, default=1, help="With --mined-manifest, mining round >= 1")
+    parser.add_argument("--mined-from-run-id", default="", help="With --mined-manifest, source model ledger run_id")
+    parser.add_argument("--source-split", default="train", help="With --mined-manifest, source split name (must not be eval/holdout)")
+    parser.add_argument("--positive-count", type=int, default=None, help="With --mined-manifest, positive training sample count for negative_ratio")
     parser.add_argument("--hash-algorithm", choices=VALID_HASH_ALGORITHMS, default="sha256")
     parser.add_argument("--base-dir", type=Path, default=None, help="Base directory for relative paths in manifests")
     parser.add_argument("--path-field", default="path")
@@ -592,8 +799,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(rendered)
         return 0 if result["ok"] else 1
 
+    if args.mined_manifest is not None:
+        mined_records = load_records_manifest(
+            args.mined_manifest,
+            path_field=args.path_field,
+            group_field=args.group_field,
+            label_field=args.label_field,
+            hash_field=args.hash_field,
+            perceptual_field=args.perceptual_field,
+        )
+        hn_audit = audit_hard_negative_mining(
+            mined_records,
+            eval_records,
+            mining_round=args.mining_round,
+            mined_from_run_id=args.mined_from_run_id,
+            source_split=args.source_split,
+            positive_count=args.positive_count,
+            hash_algorithm=args.hash_algorithm,
+            perceptual_max_hamming=args.perceptual_max_hamming,
+            base_dir=args.base_dir,
+            require_groups=not args.allow_missing_groups,
+        )
+        rendered = json.dumps(hn_audit, indent=2, ensure_ascii=False) + "\n"
+        if args.output is not None:
+            atomic_write_text(args.output, rendered)
+        sys.stdout.write(rendered)
+        return 0 if hn_audit["zero_holdout_leakage_verified"] else 1
+
     if args.train_manifest is None:
-        raise ValueError("Provide --train-manifest or --verify-checkpoint-lock")
+        raise ValueError("Provide --train-manifest, --mined-manifest, or --verify-checkpoint-lock")
     train_records = load_records_manifest(
         args.train_manifest,
         path_field=args.path_field,

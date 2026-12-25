@@ -29,7 +29,16 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from sdid.split_audit import atomic_write_text, verify_eval_groups_disjoint, verify_split_audit_block
+from sdid._ledger_hill_climb import (
+    analyze_ledger_hill_climbing_impl,
+    render_ledger_hill_climbing_markdown as render_ledger_hill_climbing_markdown,
+)
+from sdid.split_audit import (
+    atomic_write_text,
+    verify_eval_groups_disjoint,
+    verify_hard_negative_audit_block,
+    verify_split_audit_block,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -600,6 +609,78 @@ def build_env_provenance(
     return block
 
 
+def _validate_scoping_filters(
+    *,
+    required_phases: Sequence[str],
+    exempt_phases: Sequence[str],
+    required_run_kinds: Sequence[str],
+    exempt_run_kinds: Sequence[str],
+) -> Tuple[set[str], set[str], set[str], set[str]]:
+    req_phases = _normalize_scope_values(required_phases, label="required_phases")
+    ex_phases = _normalize_scope_values(exempt_phases, label="exempt_phases")
+    overlap_phases = sorted(req_phases & ex_phases)
+    if overlap_phases:
+        raise ValueError(
+            f"required_phases and exempt_phases must be disjoint; overlapping phase(s): {overlap_phases}"
+        )
+    req_kinds = _normalize_scope_values(required_run_kinds, label="required_run_kinds")
+    ex_kinds = _normalize_scope_values(exempt_run_kinds, label="exempt_run_kinds")
+    overlap_kinds = sorted(req_kinds & ex_kinds)
+    if overlap_kinds:
+        raise ValueError(
+            f"required_run_kinds and exempt_run_kinds must be disjoint; overlapping run_kind(s): {overlap_kinds}"
+        )
+    return req_phases, ex_phases, req_kinds, ex_kinds
+
+
+def _row_matches_provenance_scope(
+    rec: Mapping[str, Any],
+    *,
+    row_label: str,
+    req_phases: set[str],
+    ex_phases: set[str],
+    req_kinds: set[str],
+    ex_kinds: set[str],
+    scope_name: str,
+) -> Tuple[bool, List[str]]:
+    """Return `(in_scope, schema_issues)` for phase/run_kind provenance gating."""
+    schema_issues: List[str] = []
+    phase_scoping_active = bool(req_phases or ex_phases)
+    kind_scoping_active = bool(req_kinds or ex_kinds)
+
+    phase_val = ""
+    if phase_scoping_active:
+        raw_phase = rec.get("phase")
+        if raw_phase is not None and not isinstance(raw_phase, str):
+            schema_issues.append(
+                f"[LedgerSchemaDrift] {row_label}: field 'phase' must be a string when {scope_name} phase scoping "
+                f"is enabled, got {type(raw_phase).__name__}"
+            )
+            return False, schema_issues
+        phase_val = raw_phase.strip() if isinstance(raw_phase, str) else ""
+
+    kind_val = ""
+    if kind_scoping_active:
+        raw_kind = rec.get("run_kind")
+        if raw_kind is not None and not isinstance(raw_kind, str):
+            schema_issues.append(
+                f"[LedgerSchemaDrift] {row_label}: field 'run_kind' must be a string when {scope_name} run_kind "
+                f"scoping is enabled, got {type(raw_kind).__name__}"
+            )
+            return False, schema_issues
+        kind_val = raw_kind.strip() if isinstance(raw_kind, str) else ""
+
+    if phase_val and phase_val in ex_phases:
+        return False, schema_issues
+    if kind_val and kind_val in ex_kinds:
+        return False, schema_issues
+    if req_phases and phase_val not in req_phases:
+        return False, schema_issues
+    if req_kinds and kind_val not in req_kinds:
+        return False, schema_issues
+    return True, schema_issues
+
+
 def check_row_env_provenance(
     rec: Mapping[str, Any],
     *,
@@ -607,7 +688,19 @@ def check_row_env_provenance(
     row_label: str,
     require_env_provenance_for_promoted: bool,
     forbid_dirty_tree_for_promoted: bool,
+    legacy_run_ids: Sequence[str] = (),
+    dirty_tree_legacy_run_ids: Sequence[str] = (),
+    required_phases: Sequence[str] = (),
+    exempt_phases: Sequence[str] = (),
+    required_run_kinds: Sequence[str] = (),
+    exempt_run_kinds: Sequence[str] = (),
 ) -> List[str]:
+    req_phases, ex_phases, req_kinds, ex_kinds = _validate_scoping_filters(
+        required_phases=required_phases,
+        exempt_phases=exempt_phases,
+        required_run_kinds=required_run_kinds,
+        exempt_run_kinds=exempt_run_kinds,
+    )
     issues: List[str] = []
     has_env_prov = "env_provenance" in rec and rec["env_provenance"] is not None
     env_prov = rec.get("env_provenance")
@@ -617,12 +710,31 @@ def check_row_env_provenance(
     if status != "promoted":
         return issues
 
-    if require_env_provenance_for_promoted and not has_env_prov:
-        issues.append(
-            f"[LedgerEnvProvenanceMissing] {row_label}: "
-            "promoted run is missing required 'env_provenance' block"
+    rid = str(rec.get("run_id") or "").strip()
+    legacy_set = _normalize_scope_values(legacy_run_ids, label="legacy_run_ids") if legacy_run_ids else set()
+    dirty_legacy_set = (
+        _normalize_scope_values(dirty_tree_legacy_run_ids, label="dirty_tree_legacy_run_ids")
+        if dirty_tree_legacy_run_ids
+        else set()
+    )
+
+    if require_env_provenance_for_promoted and rid not in legacy_set:
+        in_scope, scope_issues = _row_matches_provenance_scope(
+            rec,
+            row_label=row_label,
+            req_phases=req_phases,
+            ex_phases=ex_phases,
+            req_kinds=req_kinds,
+            ex_kinds=ex_kinds,
+            scope_name="env_provenance",
         )
-    if forbid_dirty_tree_for_promoted:
+        issues.extend(scope_issues)
+        if in_scope and not has_env_prov:
+            issues.append(
+                f"[LedgerEnvProvenanceMissing] {row_label}: "
+                "promoted run is missing required 'env_provenance' block"
+            )
+    if forbid_dirty_tree_for_promoted and rid not in dirty_legacy_set:
         env_dirty = isinstance(env_prov, dict) and env_prov.get("git_dirty") is True
         top_dirty = rec.get("git_tree_dirty") is True
         if env_dirty or top_dirty:
@@ -638,8 +750,24 @@ def audit_ledger_env_provenance(
     *,
     require_env_provenance_for_promoted: bool = False,
     forbid_dirty_tree_for_promoted: bool = False,
+    legacy_run_ids: Sequence[str] = (),
+    dirty_tree_legacy_run_ids: Sequence[str] = (),
+    required_phases: Sequence[str] = (),
+    exempt_phases: Sequence[str] = (),
+    required_run_kinds: Sequence[str] = (),
+    exempt_run_kinds: Sequence[str] = (),
 ) -> List[str]:
-    """Audit ``env_provenance`` integrity on all rows and optional promoted-row gates."""
+    """Audit ``env_provenance`` integrity on all rows and optional ratcheted promoted-row gates."""
+    _validate_scoping_filters(
+        required_phases=required_phases,
+        exempt_phases=exempt_phases,
+        required_run_kinds=required_run_kinds,
+        exempt_run_kinds=exempt_run_kinds,
+    )
+    if legacy_run_ids:
+        _normalize_scope_values(legacy_run_ids, label="legacy_run_ids")
+    if dirty_tree_legacy_run_ids:
+        _normalize_scope_values(dirty_tree_legacy_run_ids, label="dirty_tree_legacy_run_ids")
     path = Path(ledger_path)
     if not path.is_file():
         raise FileNotFoundError(f"Ledger file does not exist: {path}")
@@ -653,6 +781,13 @@ def audit_ledger_env_provenance(
         if enforce_promoted:
             status, status_issues = validate_ledger_row_status(rec, row_label=ctx)
             issues.extend(status_issues)
+        if "hard_negative_audit" in rec and rec["hard_negative_audit"] is not None:
+            hna = rec["hard_negative_audit"]
+            hna_ctx = f"{ctx} hard_negative_audit"
+            req_hna = (status == "promoted") or (str(rec.get("status") or "").strip() == "promoted")
+            if not req_hna and isinstance(hna, dict) and hna.get("audit_sha256") is None:
+                issues.append(f"[HardNegativeAuditInvalid] {hna_ctx}: missing required 'audit_sha256'")
+            issues.extend(verify_hard_negative_audit_block(hna, require_verified=req_hna, context=hna_ctx))
         issues.extend(
             check_row_env_provenance(
                 rec,
@@ -660,6 +795,12 @@ def audit_ledger_env_provenance(
                 row_label=ctx,
                 require_env_provenance_for_promoted=require_env_provenance_for_promoted,
                 forbid_dirty_tree_for_promoted=forbid_dirty_tree_for_promoted,
+                legacy_run_ids=legacy_run_ids,
+                dirty_tree_legacy_run_ids=dirty_tree_legacy_run_ids,
+                required_phases=required_phases,
+                exempt_phases=exempt_phases,
+                required_run_kinds=required_run_kinds,
+                exempt_run_kinds=exempt_run_kinds,
             )
         )
     return issues
@@ -817,8 +958,20 @@ def verify_ledger_file(
     check_prf1: bool = True,
     require_env_provenance_for_promoted: bool = False,
     forbid_dirty_tree_for_promoted: bool = False,
+    legacy_run_ids: Sequence[str] = (),
+    dirty_tree_legacy_run_ids: Sequence[str] = (),
+    required_phases: Sequence[str] = (),
+    exempt_phases: Sequence[str] = (),
+    required_run_kinds: Sequence[str] = (),
+    exempt_run_kinds: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Verify a JSONL ledger file has valid finite JSON, unique `run_id`s, valid statuses, P/R/F1, and env_provenance."""
+    _validate_scoping_filters(
+        required_phases=required_phases,
+        exempt_phases=exempt_phases,
+        required_run_kinds=required_run_kinds,
+        exempt_run_kinds=exempt_run_kinds,
+    )
     path = Path(ledger_path)
     if not path.is_file():
         raise FileNotFoundError(f"Ledger file does not exist: {path}")
@@ -840,8 +993,21 @@ def verify_ledger_file(
                 row_label=row_label,
                 require_env_provenance_for_promoted=require_env_provenance_for_promoted,
                 forbid_dirty_tree_for_promoted=forbid_dirty_tree_for_promoted,
+                legacy_run_ids=legacy_run_ids,
+                dirty_tree_legacy_run_ids=dirty_tree_legacy_run_ids,
+                required_phases=required_phases,
+                exempt_phases=exempt_phases,
+                required_run_kinds=required_run_kinds,
+                exempt_run_kinds=exempt_run_kinds,
             )
         )
+        if "hard_negative_audit" in rec and rec["hard_negative_audit"] is not None:
+            hna = rec["hard_negative_audit"]
+            hna_ctx = f"{row_label} hard_negative_audit"
+            req_hna = status == "promoted"
+            if not req_hna and isinstance(hna, dict) and hna.get("audit_sha256") is None:
+                issues.append(f"[HardNegativeAuditInvalid] {hna_ctx}: missing required 'audit_sha256'")
+            issues.extend(verify_hard_negative_audit_block(hna, require_verified=req_hna, context=hna_ctx))
         if check_prf1:
             issues.extend(
                 check_metrics_prf1_consistency(
@@ -1557,6 +1723,30 @@ def write_ledger_markdown(
     return out
 
 
+def analyze_ledger_hill_climbing(
+    ledger_path: Path,
+    *,
+    suite_filter: Optional[str] = None,
+    phase_filter: Optional[str] = None,
+    objective: Optional[str] = None,
+    goals: Sequence[str] = (),
+    stagnation_threshold: int = 5,
+) -> Dict[str, Any]:
+    """Analyze per-suite/per-phase hill-climbing trajectory, goal satisfaction, and capacity-wall streaks."""
+    return analyze_ledger_hill_climbing_impl(
+        ledger_path,
+        load_entries_fn=load_ledger_entries,
+        verify_env_prov_fn=verify_env_provenance_block,
+        flatten_metrics_fn=flatten_numeric_metrics,
+        valid_statuses=VALID_RUN_STATUSES,
+        suite_filter=suite_filter,
+        phase_filter=phase_filter,
+        objective=objective,
+        goals=goals,
+        stagnation_threshold=stagnation_threshold,
+    )
+
+
 def sanitize_mlflow_key(raw_key: str) -> str:
     """Normalize nested metric/parameter keys for MLflow identifiers."""
     cleaned = raw_key.replace("<->", "_vs_").replace("%", "pct").replace("@", "_at_")
@@ -1722,6 +1912,77 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail --verify if any promoted run was recorded with a dirty working tree",
     )
+    parser.add_argument(
+        "--env-legacy-run-id",
+        action="append",
+        default=[],
+        help="Grandfathered legacy run_id for --verify --require-env-provenance (repeatable)",
+    )
+    parser.add_argument(
+        "--dirty-legacy-run-id",
+        action="append",
+        default=[],
+        help="Grandfathered legacy run_id for --verify --forbid-dirty-tree (repeatable)",
+    )
+    parser.add_argument(
+        "--env-required-phase",
+        action="append",
+        default=[],
+        help="Restrict --verify --require-env-provenance to promoted runs matching this phase (repeatable)",
+    )
+    parser.add_argument(
+        "--env-exempt-phase",
+        action="append",
+        default=[],
+        help="Exempt promoted runs matching this phase from --verify --require-env-provenance (repeatable)",
+    )
+    parser.add_argument(
+        "--env-required-run-kind",
+        action="append",
+        default=[],
+        help="Restrict --verify --require-env-provenance to promoted runs matching this run_kind (repeatable)",
+    )
+    parser.add_argument(
+        "--env-exempt-run-kind",
+        action="append",
+        default=[],
+        help="Exempt promoted runs matching this run_kind from --verify --require-env-provenance (repeatable)",
+    )
+    parser.add_argument(
+        "--hill-climb",
+        action="store_true",
+        help="Analyze hill-climbing progression, champion trajectory, goal gates, and capacity-wall stagnation streaks",
+    )
+    parser.add_argument(
+        "--suite",
+        type=str,
+        default=None,
+        help="Filter --hill-climb to a single eval_suite/suite name",
+    )
+    parser.add_argument(
+        "--phase",
+        type=str,
+        default=None,
+        help="Filter --hill-climb to a single phase name",
+    )
+    parser.add_argument(
+        "--objective",
+        type=str,
+        default=None,
+        help="Optional objective for --hill-climb ('maximize:<metric>' or 'minimize:<metric>')",
+    )
+    parser.add_argument(
+        "--goal",
+        action="append",
+        default=[],
+        help="Optional goal constraint for --hill-climb ('<metric> >=|<=|>|< <number>', repeatable)",
+    )
+    parser.add_argument(
+        "--stagnation-threshold",
+        type=int,
+        default=5,
+        help="Consecutive non-improving / rejected_dead_end runs before flagging a capacity-wall advisory (default: 5)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return parser
 
@@ -1739,6 +2000,7 @@ def _execute_ledger_cli(ledger_path: Path, args: argparse.Namespace) -> int:
             bool(args.check_jumps),
             bool(args.render_markdown),
             bool(args.compare),
+            bool(args.hill_climb),
         )
     )
     if args.strict_env_match and not args.compare:
@@ -1750,7 +2012,7 @@ def _execute_ledger_cli(ledger_path: Path, args: argparse.Namespace) -> int:
     if not has_action:
         raise ValueError(
             "At least one action flag is required "
-            "(--verify, --list, --verify-locks, --check-split-audit, --check-jumps, --render-markdown, or --compare)"
+            "(--verify, --list, --verify-locks, --check-split-audit, --check-jumps, --render-markdown, --compare, or --hill-climb)"
         )
     if args.verify_locks and not args.vault_root:
         raise ValueError("--verify-locks requires --vault-root")
@@ -1763,6 +2025,12 @@ def _execute_ledger_cli(ledger_path: Path, args: argparse.Namespace) -> int:
             check_prf1=not args.no_check_prf1,
             require_env_provenance_for_promoted=bool(args.require_env_provenance),
             forbid_dirty_tree_for_promoted=bool(args.forbid_dirty_tree),
+            legacy_run_ids=args.env_legacy_run_id,
+            dirty_tree_legacy_run_ids=args.dirty_legacy_run_id,
+            required_phases=args.env_required_phase,
+            exempt_phases=args.env_exempt_phase,
+            required_run_kinds=args.env_required_run_kind,
+            exempt_run_kinds=args.env_exempt_run_kind,
         )
         action_results["verify"] = res
         if not res["ok"]:
@@ -1827,6 +2095,18 @@ def _execute_ledger_cli(ledger_path: Path, args: argparse.Namespace) -> int:
             exit_code = 1
         if not args.json:
             print(json.dumps(cmp_res, indent=2, allow_nan=False))
+    if args.hill_climb:
+        hc_res = analyze_ledger_hill_climbing(
+            ledger_path,
+            suite_filter=args.suite,
+            phase_filter=args.phase,
+            objective=args.objective,
+            goals=args.goal,
+            stagnation_threshold=args.stagnation_threshold,
+        )
+        action_results["hill_climb"] = hc_res
+        if not args.json:
+            print(render_ledger_hill_climbing_markdown(hc_res).rstrip())
 
     if args.json:
         if len(action_results) == 1:

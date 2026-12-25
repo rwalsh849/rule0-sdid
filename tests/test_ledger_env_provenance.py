@@ -115,8 +115,8 @@ class TestEnvProvenanceConfigAndIsolation(unittest.TestCase):
                     load_config(root, require_config=True)
 
     def test_ledger_engine_has_zero_internal_imports(self) -> None:
-        allowed_internal = {"sdid.split_audit", "split_audit"}
-        for filename in ("ledger.py", "split_audit.py"):
+        allowed_internal = {"sdid.split_audit", "split_audit", "sdid._ledger_hill_climb"}
+        for filename in ("ledger.py", "_ledger_hill_climb.py", "split_audit.py"):
             path = REPO_ROOT / "sdid" / filename
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=filename)
             for node in ast.walk(tree):

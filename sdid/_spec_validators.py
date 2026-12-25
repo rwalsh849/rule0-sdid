@@ -816,7 +816,13 @@ def validate_decisions(
             dec_entry["open_questions"] = open_questions
         dec_entry.update(validate_decision_metadata(fm, did=did, rel=rel, errors=errors))
         dec_entry.update(
-            parse_and_validate_decision_design_dev_fields(fm, rel=rel, dec_status=status, errors=errors)
+            parse_and_validate_decision_design_dev_fields(
+                fm,
+                rel=rel,
+                dec_status=status,
+                errors=errors,
+                ledger_outcomes=ledger_outcomes,
+            )
         )
         decs[did] = dec_entry
 

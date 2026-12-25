@@ -52,6 +52,11 @@ _ALLOWLIST_CALL_NAMES: frozenset[str] = frozenset({"frozenset", "set", "tuple"})
 _RUN_REF_RE = re.compile(r"\brun:([A-Za-z0-9_.-]+)")
 _TEST_REF_RE = re.compile(r"\btest:([A-Za-z0-9_./-]+)")
 _REOPEN_TRIGGER_CITE_RE = re.compile(r"\breopen_trigger\s*:\s*(\S.{3,})", re.IGNORECASE)
+_COMMIT_SPEC_REF_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?Spec-Ref(?:\*\*)?\s*:\s*(?:\*\*)?(.*?)\s*$",
+    re.IGNORECASE,
+)
+_COMMIT_SPEC_REF_ID_RE = re.compile(r"^(?:DEC|CAP)-[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 def _reject_non_finite_json(const_str: str) -> Any:
@@ -319,6 +324,61 @@ def _git_diff_added_text(root: Path, merge_base: str, rel_posix: str) -> str:
     if proc.returncode != 0:
         return ""
     return "\n".join(ln[1:] for ln in proc.stdout.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+
+
+def _collect_stage2_provisional_spec_ref_nodes(
+    root: Path,
+    merge_base: str,
+    *,
+    node_caps: Dict[str, Set[str]],
+    node_decs: Dict[str, Set[str]],
+    caps_by_id: Dict[str, Dict[str, Any]],
+    decs_by_id: Dict[str, Dict[str, Any]],
+) -> Set[str]:
+    """Return node IDs authorized by a Stage-1 provisional `DEC-*` / draft `CAP-*` cited via `Spec-Ref:` in `<merge_base>..HEAD`."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "log", "--format=%B", f"{merge_base}..HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if proc.returncode != 0 or not proc.stdout:
+        return set()
+
+    cited_ids: Set[str] = set()
+    for line in proc.stdout.splitlines():
+        m = _COMMIT_SPEC_REF_LINE_RE.match(line)
+        if not m:
+            continue
+        raw_vals = m.group(1).strip().strip("`* ")
+        for part in re.split(r"[\s,;]+", raw_vals):
+            tok = part.strip("`*()[].,")
+            if tok and _COMMIT_SPEC_REF_ID_RE.match(tok):
+                cited_ids.add(tok)
+    if not cited_ids:
+        return set()
+
+    authorized_nodes: Set[str] = set()
+    for nid in node_caps:
+        for did in node_decs.get(nid, set()) & cited_ids:
+            dec = decs_by_id.get(did)
+            if dec and str(dec.get("status") or "").strip() == "provisional":
+                authorized_nodes.add(nid)
+                break
+        if nid in authorized_nodes:
+            continue
+        for cid in node_caps.get(nid, set()) & cited_ids:
+            cap = caps_by_id.get(cid)
+            if cap and str(cap.get("status") or "").strip() == "draft":
+                authorized_nodes.add(nid)
+                break
+    return authorized_nodes
 
 
 def _spec_doc_mentions_drift(text: str, node_id: str, rel_posix: str, symbol: str) -> bool:
@@ -603,9 +663,23 @@ def audit_spec_api_drift_impl(
     mention_candidate_files = [
         sp for sp in changed_spec_files if sp not in shared_schema_paths and not sp.endswith(".schema.json")
     ]
+    stage2_provisional_nodes = (
+        _collect_stage2_provisional_spec_ref_nodes(
+            root,
+            merge_base,
+            node_caps=node_caps,
+            node_decs=node_decs,
+            caps_by_id=caps_by_id,
+            decs_by_id=decs_by_id,
+        )
+        if cfg.spec.workflow_mode == "spec_first"
+        else set()
+    )
     unresolved: List[Tuple[str, int, str, str, str]] = []
     for rel_p, lineno, kind, sym, nid in drift_items:
         if linked_spec_paths.get(nid, set()) & changed_spec_set:
+            continue
+        if nid in stage2_provisional_nodes:
             continue
         if any(_spec_doc_mentions_drift(_get_spec_added_text(sp), nid, rel_p, sym) for sp in mention_candidate_files):
             continue
