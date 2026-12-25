@@ -1273,7 +1273,7 @@ class SdidPlugin(_Rule0PluginBase):
                         "id": "sdid_system_graph_corrupt",
                         "level": 2,
                         "reason": f"Failed parsing {graph_path.relative_to(root).as_posix()}: {exc}",
-                        "suggestion": "Run `rule0/spec.py --check` to diagnose and fix the corrupt system_graph.json.",
+                        "suggestion": "Run `sdid spec --check` to diagnose and fix the corrupt system_graph.json.",
                     }
                 )
             nodes = graph_doc.get("nodes") if isinstance(graph_doc, dict) else ()
@@ -1295,7 +1295,7 @@ class SdidPlugin(_Rule0PluginBase):
                     "id": "sdid_ledger_verify",
                     "level": 2,
                     "reason": f"Both `{config.spec.spec_dir}/` and `{config.ledger.default_ledger_relpath}` exist, but `spec.ledger_paths` is empty.",
-                    "suggestion": "Configure `spec.ledger_paths` so `rule0/spec.py --verify-ledger` validates ADR evidence references automatically.",
+                    "suggestion": "Configure `spec.ledger_paths` so `sdid spec --verify-ledger` validates ADR evidence references automatically.",
                 }
             )
         leaf_bloat_rec = advise_leaf_spec_doc_bloat(root, config)
@@ -1321,7 +1321,7 @@ class SdidPlugin(_Rule0PluginBase):
                             "id": "ledger_corrupt",
                             "level": 2,
                             "reason": f"Failed reading ledger {lp.relative_to(root).as_posix()}: {exc}",
-                            "suggestion": "Run `rule0/ledger.py --ledger <path> --verify` to diagnose corrupt ledger rows.",
+                            "suggestion": "Run `sdid ledger --ledger <path> --verify` to diagnose corrupt ledger rows.",
                         }
                     )
             if jump_msgs:
@@ -1332,7 +1332,7 @@ class SdidPlugin(_Rule0PluginBase):
                         "level": 2,
                         "reason": f"{jump_msgs[0]}{suffix}",
                         "advisories": jump_msgs,
-                        "suggestion": "Run `rule0-split-audit` against train/eval manifests and lock `train_groups` on promoted checkpoints.",
+                        "suggestion": "Run `sdid split-audit` against train/eval manifests and lock `train_groups` on promoted checkpoints.",
                     }
                 )
             if config.ledger.default_markdown_relpath and not (root / config.ledger.default_markdown_relpath).is_file():
@@ -1344,7 +1344,7 @@ class SdidPlugin(_Rule0PluginBase):
                             f"Experiment ledger(s) found but configured summary `{config.ledger.default_markdown_relpath}` is missing."
                         ),
                         "suggestion": (
-                            f"Render a deterministic summary with `rule0-ledger --ledger <path> --render-markdown {config.ledger.default_markdown_relpath}`."
+                            f"Render a deterministic summary with `sdid ledger --ledger <path> --render-markdown {config.ledger.default_markdown_relpath}`."
                         ),
                     }
                 )
