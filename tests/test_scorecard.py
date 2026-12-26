@@ -372,7 +372,9 @@ class TestSdidDesignScorecard(unittest.TestCase):
             # Architectural coupling & module coverage: 3 covered (core, service, adapter) / 4 total (+ unmapped) = 75%
             ac = rep["architectural_coupling"]
             self.assertEqual(ac["module_coverage_pct"], 75.0)
+            self.assertEqual(ac["total_graph_nodes"], 3)
             self.assertGreaterEqual(ac["max_nodes_per_feat_commit"], 2)
+            self.assertIsNotNone(ac["avg_graph_pct_per_feat_commit"])
 
             # Hill-climbing yield & wasted-run avoidance
             hc = rep["hill_climbing_yield"]
