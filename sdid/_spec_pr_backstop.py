@@ -393,9 +393,19 @@ def _audit_local_queue_closing_issues(
 ) -> List[str]:
     if not closing_ids:
         return []
-    raw_q_rel = getattr(cfg.queue, "local_queue_relpath", ".agents/local_queue.jsonl")
+    raw_q_rel = getattr(cfg.queue, "local_queue_relpath", None)
     if not isinstance(raw_q_rel, str) or not raw_q_rel.strip():
-        return []
+        q_extra = getattr(cfg.queue, "extra", None)
+        if isinstance(q_extra, Mapping):
+            raw_q_rel = q_extra.get("local_queue_relpath")
+    if not isinstance(raw_q_rel, str) or not raw_q_rel.strip():
+        plugins_map = getattr(cfg, "plugins", None)
+        pu_cfg = plugins_map.get("poweruser") if isinstance(plugins_map, Mapping) else None
+        pu_q = pu_cfg.get("queue") if isinstance(pu_cfg, Mapping) else None
+        if isinstance(pu_q, Mapping):
+            raw_q_rel = pu_q.get("local_queue_relpath")
+    if not isinstance(raw_q_rel, str) or not raw_q_rel.strip():
+        raw_q_rel = ".agents/local_queue.jsonl"
     try:
         q_path = resolve_inside_root(raw_q_rel, root, field="queue.local_queue_relpath", source="spec_first_backstop")
     except SpecGuardError as exc:

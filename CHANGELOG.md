@@ -2,6 +2,24 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.9.0 (2026-12-26)
+
+Pure-stdlib BM25F lexical search (`sdid spec --search`), compact `SPEC_INDEX.md` diet (`spec.index_mode`), hub-node `--context-for --compact`/`--budget-bytes`, `sdid_spec_index_bloat` advisory, and thinned `rule0` `v2.1.0` `QueueConfig` compatibility.
+
+### Added
+- **Pure-Stdlib Lexical `sdid spec --search` & Compact `SPEC_INDEX.md` Diet (`sdid/_spec_search.py`, `sdid/_spec_index.py`, `sdid/spec.py`, `sdid/config.py`, `sdid/rule0_plugin.py`, `tests/test_spec_search.py` — PR #51, closes #50):**
+  - Added deterministic BM25F cold-start discovery (`sdid spec --search "<query>" [--top-k N] [--json]`) scoring titles, IDs, paths, tags, and body text across `CAP-*`, `DEC-*`, `CONTRACT-*`, `EVAL-*`, and `HAZ-*` without embeddings or third-party dependencies.
+  - Added `spec.index_mode` (`"full"` | `"auto"` | `"compact"`, default `"full"`) so large repositories can keep compiled `SPEC_INDEX.md` concise (`< 24 KB`), plus `sdid_spec_index_bloat` advisory emitted via `SdidPlugin.on_advise()`.
+  - Added `--compact` and `--budget-bytes <N>` to `sdid spec --context-for` so hub nodes stay compact while preserving mandatory invariants, hazards, and forbidden dependencies.
+
+### Fixed
+- **Thinned `rule0` `v2.1.0` `QueueConfig` Compatibility (`sdid/_spec_pr_backstop.py`):**
+  - Resolved custom `queue.local_queue_relpath` across `cfg.queue.local_queue_relpath`, `cfg.queue.extra["local_queue_relpath"]`, and `cfg.plugins["poweruser"]["queue"]["local_queue_relpath"]` so `spec_first` local-queue backstops work seamlessly with both `rule0>=2.1.0` and `rule0-poweruser>=0.2.0`.
+
+### Upgrade Notes
+- **100% backwards-compatible minor release (`0.8.0` → `0.9.0`):** `spec.index_mode` defaults to `"full"`, so existing repositories produce byte-identical `SPEC_INDEX.md` and `spec_graph.json` unless opting into `"auto"` or `"compact"`.
+- Upgrade via `pip install -U "rule0-sdid==0.9.0"` (or `pip install -U "rule0[sdid]==2.1.0" "rule0-sdid>=0.9.0"`, or `git -C .sdid fetch --tags && git -C .sdid checkout v0.9.0`).
+
 ## 0.8.0 (2026-12-25)
 
 SDID Design Survival / Design Redos scorecard (`sdid spec --scorecard` + `SdidPlugin.on_scorecard()`), 4-quadrant Design-vs-Code Redo diagnosis, `owner_node`/`affected_nodes`-scoped Design-Redo Blast Radius, normalized architectural scatter, and optional `EVAL-*`/ledger hill-climbing yield (`#46`).
