@@ -113,6 +113,7 @@
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_gitignored_untracked_evidence_ref_fails_closed_while_tracked_passes",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_fails_closed_on_unspecd_merge_step",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
+        "tests/test_scorecard.py::TestSdidDesignScorecard::test_negative_invalid_window_days_and_missing_spec_dir_fail_closed",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_tier_inversion_decision_scope_and_raw_ingest_imports_fail_closed"
       ],
       "owner_node": "spec_engine",
@@ -127,7 +128,8 @@
         "rwalsh849/rule0-sdid#33",
         "rwalsh849/rule0-sdid#34",
         "rwalsh849/rule0-sdid#37",
-        "rwalsh849/rule0-sdid#39"
+        "rwalsh849/rule0-sdid#39",
+        "rwalsh849/rule0-sdid#46"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -145,6 +147,9 @@
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_passes_when_merge1_lands_spec_and_merge2_lands_code",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile",
+        "tests/test_scorecard.py::TestSdidDesignScorecard::test_contract_schema_survival_system_graph_stability_coupling_and_hill_climbing_yield",
+        "tests/test_scorecard.py::TestSdidDesignScorecard::test_dec_survival_lifecycle_vs_triggered_vs_unplanned_right_censoring_and_blast_radius",
+        "tests/test_scorecard.py::TestSdidDesignScorecard::test_four_quadrant_diagnosis_cli_and_sdid_plugin_on_scorecard",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_properly_layered_service_to_interface_and_advisory_only_pass"
       ]
     },
@@ -257,7 +262,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 12,
+    "issue_count": 13,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -329,6 +334,12 @@
           "DEC-002"
         ]
       },
+      "rwalsh849/rule0-sdid#46": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-sdid#8": {
         "capabilities": [
           "CAP-004"
@@ -352,6 +363,7 @@
       "rwalsh849/rule0-sdid#38",
       "rwalsh849/rule0-sdid#39",
       "rwalsh849/rule0-sdid#4",
+      "rwalsh849/rule0-sdid#46",
       "rwalsh849/rule0-sdid#8"
     ],
     "source_prs": []
