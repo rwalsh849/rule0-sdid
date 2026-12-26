@@ -1086,9 +1086,15 @@ def _compute_architectural_coupling(
                 if _nodes_for_file(rel_posix):
                     covered_modules += 1
 
+    total_graph_nodes = len(node_globs)
+    avg_nodes = round(sum(feat_node_counts) / len(feat_node_counts), 2) if feat_node_counts else None
+    avg_graph_pct = _pct(avg_nodes, total_graph_nodes) if (avg_nodes is not None and total_graph_nodes > 0) else None
+
     return {
+        "total_graph_nodes": total_graph_nodes,
         "feat_commits_analyzed": len(feat_node_counts),
-        "avg_nodes_per_feat_commit": round(sum(feat_node_counts) / len(feat_node_counts), 2) if feat_node_counts else None,
+        "avg_nodes_per_feat_commit": avg_nodes,
+        "avg_graph_pct_per_feat_commit": avg_graph_pct,
         "max_nodes_per_feat_commit": max(feat_node_counts) if feat_node_counts else 0,
         "total_source_modules": total_modules,
         "covered_source_modules": covered_modules,
@@ -1587,7 +1593,7 @@ def render_sdid_scorecard_markdown(report: Mapping[str, Any]) -> str:
             "",
             "## 5. Architectural Coupling & Scientific Hill-Climbing Yield",
             "",
-            f"- **Architectural Scatter:** `{_fmt(ac.get('avg_nodes_per_feat_commit'))}` avg `system_graph` nodes per `feat` commit (`{ac.get('feat_commits_analyzed', 0)}` feat commits; max `{ac.get('max_nodes_per_feat_commit', 0)}`)",
+            f"- **Architectural Scatter:** `{_fmt(ac.get('avg_nodes_per_feat_commit'))}` / `{ac.get('total_graph_nodes', 0)}` avg `system_graph` nodes (`{_fmt(ac.get('avg_graph_pct_per_feat_commit'), '%')}`) per `feat` commit (`{ac.get('feat_commits_analyzed', 0)}` feat commits; max `{ac.get('max_nodes_per_feat_commit', 0)}`)",
             f"- **`spec/` Module Coverage:** `{_fmt(ac.get('module_coverage_pct'), '%')}` ({ac.get('covered_source_modules', 0)}/{ac.get('total_source_modules', 0)} modules)",
         ]
     )
