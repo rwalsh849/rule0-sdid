@@ -2,6 +2,21 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.9.1 (2026-12-26)
+
+Drop-in patch release eliminating `enforce_si_units` Markdown false positives (hex digests, inline prose keywords, algebraic expressions), recognizing SI-suffixed parameter identifiers, extending `spec.numeric_audit_ratchet` to Markdown literals with PR-diff strictness, and expanding `VALID_SI_UNITS` (`#53`).
+
+### Fixed
+- **Markdown SI Unit False Positives, SI-Suffixed Parameters & Markdown Ratchet (`sdid/_spec_numeric.py`, `tests/test_numeric_bounds_si_units.py` — PR #54, closes #53):**
+  - Tightened `_MD_ASSIGN_RE` and added post-match filtering to ignore hex literals (`0x...`) / `>= 6`-char hex/SHA-256 digests (`0c88362b...`), inline prose/control keywords (`if`, `else`, `and`, `or`, `to`, `for`, `in`, `per`, etc.), and algebraic expressions (`2ax`, `3*mu`, `4 * delta`).
+  - Automatically recognized unambiguous SI/physical/computing parameter suffixes (`_m`, `_s`, `_ms`, `_hz`, `_mps`, `_mps2`, `_rad`, `_deg`, `_kg`, `_v`, `_a`, `_w`, `_dbm`, `_px`, `_pct`, `_count`, `_kib`, `_mib`, `_gib`, etc.) when no trailing unit is present while still failing closed on explicit unrecognized units.
+  - Extended `spec.numeric_audit_ratchet` (`units_allowlist`) to support Markdown literal keys (`<rel>#<param>`, `<rel>:<line>#<param>`, `<rel>#*`) while stripping the brownfield ratchet on newly added or modified Markdown lines in PR diffs.
+  - Expanded `VALID_SI_UNITS` with `dBm`, `W/m^2`, `J/m^2`, `1/m`, `m/px`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, and `TiB`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.9.0` → `0.9.1`):** Zero breaking CLI, schema, or compiled-index changes; brownfield repos enabling `enforce_si_units: true` can now grandfather untouched historical Markdown literals in `spec.numeric_audit_ratchet` (`units_allowlist`).
+- Upgrade via `pip install -U "rule0-sdid==0.9.1"` (or `pip install -U "rule0[sdid]==2.1.1" "rule0-sdid>=0.9.1"`, or `git -C .sdid fetch --tags && git -C .sdid checkout v0.9.1`).
+
 ## 0.9.0 (2026-12-26)
 
 Pure-stdlib BM25F lexical search (`sdid spec --search`), compact `SPEC_INDEX.md` diet (`spec.index_mode`), hub-node `--context-for --compact`/`--budget-bytes`, `sdid_spec_index_bloat` advisory, and thinned `rule0` `v2.1.0` `QueueConfig` compatibility.
