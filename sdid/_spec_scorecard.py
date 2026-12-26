@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -136,8 +137,25 @@ def _parse_iso_ts(raw: Any) -> Optional[int]:
     return int(dt.timestamp())
 
 
+def _safe_finite_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _strip_dot_slash(raw: str) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 def _is_prod_code_file(rel: str, spec_rel: str) -> bool:
-    norm = rel.strip().replace("\\", "/").lstrip("./")
+    norm = _strip_dot_slash(rel)
     if not norm:
         return False
     if norm == spec_rel or norm.startswith(spec_rel + "/"):
@@ -1065,9 +1083,13 @@ def _compute_architectural_coupling(
     scan_roots = cfg.rule0.strict_src_dirs or cfg.rule0.scan_dirs
     total_modules = 0
     covered_modules = 0
+    seen_rel_modules: Set[str] = set()
     for rel_dir in scan_roots:
-        base = (root / rel_dir).resolve()
-        if not base.is_dir() or base.is_symlink():
+        raw_base = root / rel_dir
+        if raw_base.is_symlink():
+            continue
+        base = raw_base.resolve()
+        if not base.is_dir() or not base.is_relative_to(root):
             continue
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
             cur = Path(dirpath)
@@ -1080,6 +1102,9 @@ def _compute_architectural_coupling(
                     rel_posix = fp.resolve().relative_to(root).as_posix()
                 except ValueError:
                     continue
+                if rel_posix in seen_rel_modules:
+                    continue
+                seen_rel_modules.add(rel_posix)
                 if any(match_module_glob(rel_posix, g) for g in ignore_globs):
                     continue
                 total_modules += 1
@@ -1126,8 +1151,10 @@ def _count_spec_friction_blocks(root: Path, *, win_start: int, now_ts: int) -> i
     seen: Set[Path] = set()
     count = 0
     for cand in candidates:
+        if cand.is_symlink():
+            continue
         res = cand.resolve()
-        if res in seen or not res.is_file() or res.is_symlink():
+        if res in seen or not res.is_file():
             continue
         seen.add(res)
         try:
@@ -1261,8 +1288,9 @@ def _compute_s0_catches_and_hill_climbing(
                 if isinstance(metrics, Mapping):
                     order_ts = rec_ts if rec_ts is not None else idx
                     for mk, mv in metrics.items():
-                        if isinstance(mv, (int, float)) and not isinstance(mv, bool):
-                            promoted_metric_series.setdefault(str(mk), []).append((order_ts, float(mv)))
+                        fv = _safe_finite_float(mv)
+                        if fv is not None:
+                            promoted_metric_series.setdefault(str(mk), []).append((order_ts, fv))
 
     # Augment wasted-run avoidance from live analyze_hill_climbing when EVAL-* contracts exist
     primary_metric_name: Optional[str] = None
@@ -1404,8 +1432,10 @@ def _estimate_standalone_code_redo_pct(
                 later = prod_commits[j]
                 if int(later["ts"]) - ts > h_sec:
                     break
-                if files_c.intersection(later["prod_files"]):
-                    subsequent_del += int(later["prod_deleted"])
+                del_map = later.get("prod_deleted_by_file") or {}
+                overlap_del = sum(int(del_map.get(fp, 0)) for fp in files_c)
+                if overlap_del > 0:
+                    subsequent_del += overlap_del
             obs_rewritten += min(added, subsequent_del)
         if obs_added > 0:
             return _pct(obs_rewritten, obs_added)
@@ -1482,9 +1512,9 @@ def build_sdid_scorecard(
     code_redo_pct: Optional[float] = None
     if isinstance(code_redos, Mapping):
         for ck in ("14d_pct", "7d_pct", "3d_pct"):
-            cval = code_redos.get(ck)
-            if isinstance(cval, (int, float)) and not isinstance(cval, bool):
-                code_redo_pct = float(cval)
+            fv = _safe_finite_float(code_redos.get(ck))
+            if fv is not None:
+                code_redo_pct = fv
                 break
     else:
         code_redo_pct = _estimate_standalone_code_redo_pct(prod_commits, win_start=win_start, now_ts=now_ts)

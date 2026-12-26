@@ -2,6 +2,24 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.8.0 (2026-12-25)
+
+SDID Design Survival / Design Redos scorecard (`sdid spec --scorecard` + `SdidPlugin.on_scorecard()`), 4-quadrant Design-vs-Code Redo diagnosis, `owner_node`/`affected_nodes`-scoped Design-Redo Blast Radius, normalized architectural scatter, and optional `EVAL-*`/ledger hill-climbing yield (`#46`).
+
+### Added
+- **SDID Design Goodness Scorecard & `SdidPlugin.on_scorecard()` (`sdid/_spec_scorecard.py`, `sdid/spec.py`, `sdid/rule0_plugin.py`, `tests/test_scorecard.py` — PR #47, closes #46; PR #48):**
+  - Added pure-stdlib, read-only `build_sdid_scorecard()` / `render_sdid_scorecard_markdown()`, standalone `sdid spec --scorecard [--window-days 30] [--json]`, and `SdidPlugin.on_scorecard()` enrichment for `rule0 scorecard` (strictly tagged `"human_diagnostic_only": true`).
+  - Computes strictly right-censored `7d / 14d / 30d` accepted `DEC-*` Design Survival (mechanically separating normal lifecycle progressions & bulk spec-hygiene annotation chores, triggered Twin-Loop reopens citing `reopen_triggers`/`EVAL-*`/ledger, and unplanned design redos), `7d / 14d` `CONTRACT-*` & `spec/schemas/*.json` breaking-change survival, `14d / 30d` `system_graph.json` stability (additive growth vs. module re-homing & `forbidden_deps` relaxations), and `owner_node`/`affected_nodes`-scoped Design-Redo Blast Radius (highlighting Stage-0 zero-blast catches).
+  - Computes 4-quadrant Design-vs-Code Redo diagnosis (`target_state`, `cheap_stage0_iteration`, `spec_theater`, `late_design_discovery`), Stage-0 (`S0`) pre-code catch breakdown, `T_design` (`provisional -> accepted` median hours), `>14d` provisional stall rate, architectural scatter (avg `system_graph` nodes + normalized `% of graph` per `feat` commit), `spec/` module coverage %, and optional `EVAL-*`/ledger promotion yield + wasted-run avoidance (`WARMSTART_NOOP_EPOCH0`, `ENV_DRIFT`, split leakage).
+- **Pre-Release Zero-Context Cold-Audit Hardening (`sdid/_spec_scorecard.py`, `tests/test_scorecard.py`):**
+  - Guarded ledger metric and `code_redos` numeric coercions against `OverflowError` (>308-digit integers) and non-finite `NaN`/`Infinity` values so `--scorecard --json` (`allow_nan=False`) never crashes (Probe 9).
+  - Hardened pre-resolve symlink confinement, overlapping `scan_roots` deduplication, dot-directory prefix handling, and file-overlapping standalone redo denominators.
+
+### Upgrade Notes
+- **100% backwards-compatible minor release (`0.7.1` → `0.8.0`):** Zero breaking CLI, schema, or compiled-index changes; classic SDID repositories produce byte-identical `spec_graph.json` and `SPEC_INDEX.md`.
+- Upgrade via `pip install -U "rule0-sdid==0.8.0"` (or `pip install -U "rule0[sdid]==1.6.0" "rule0-sdid>=0.8.0"`, or `git -C .sdid fetch --tags && git -C .sdid checkout v0.8.0`).
+- Run standalone via `sdid spec --repo-root . --scorecard --window-days 30` or automatically paired with `rule0 scorecard --repo-root . --window-days 30` when `rule0>=1.6.0` is installed.
+
 ## 0.7.1 (2026-12-25)
 
 - **Node 24-Native GitHub Actions Workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml` — PR #44):**
