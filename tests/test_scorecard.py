@@ -547,6 +547,21 @@ class TestSdidDesignScorecard(unittest.TestCase):
             self.assertEqual(rep["design_redo_blast_radius"]["median_blast_radius_loc"], 0.0)
             self.assertEqual(rep["design_redo_blast_radius"]["stage0_zero_blast_catches"], 1)
 
+            # Cold-audit P1 regression (Probe 9): huge >308-digit ints & NaN/Infinity never crash json.dumps(..., allow_nan=False)
+            (root / "experiments").mkdir(parents=True, exist_ok=True)
+            (root / "experiments" / "ledger.jsonl").write_text(
+                '{"run_id":"huge","status":"promoted","metrics":{"big":' + ("9" * 400) + ',"bad":NaN}}\n',
+                encoding="utf-8",
+            )
+            rep_safe = build_sdid_scorecard(
+                root,
+                window_days=30,
+                as_of_ts=base_ts + 12 * day,
+                code_redos={"14d_pct": float("nan"), "7d_pct": 10**400},
+            )
+            serialized = json.dumps(rep_safe, allow_nan=False)
+            self.assertIn('"human_diagnostic_only": true', serialized)
+
 
 if __name__ == "__main__":
     unittest.main()
