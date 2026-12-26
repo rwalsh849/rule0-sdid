@@ -2,6 +2,20 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.9.2 (2026-12-26)
+
+Drop-in documentation & guidance patch release adding schema-pinning, always-on `--context-for`, and public-contract verification guidance calibrated from the 64-run paired SDID causal ablation, plus a concise "Why Mechanical Specs vs. a Static `DESIGN.md`?" README summary.
+
+### Documentation & Guidance
+- **Quality-First SDID Guidance (`standards/SDID.md`, `skills/spec-distill-and-audit/SKILL.md` — PR #56):**
+  - Added Layer 2 schema-pinning guidance (`spec/schemas/*.schema.json` + `plugins.sdid.runtime_schema_command` + `--check-boundary-schemas` over prose-only field descriptions), Section 5 public-contract `verification_tests` guidance, and Section 6 always-on `--context-for` pre-edit guidance.
+- **Empirical Evidence README Update (`README.md` — PR #57):**
+  - Added the **Why Mechanical Specs vs. a Static `DESIGN.md`?** section summarizing the 5 concrete advantages of mechanically enforced specs with links to the open-source ablation harness and anonymized 64-run report in `rwalsh849/rule0-poweruser`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.9.1` → `0.9.2`):** Zero breaking CLI, schema, or compiled-index changes.
+- Upgrade via `pip install -U "rule0-sdid==0.9.2"` (or `pip install -U "rule0[sdid]==2.1.2" "rule0-sdid>=0.9.2"`, or `git -C .sdid fetch --tags && git -C .sdid checkout v0.9.2`).
+
 ## 0.9.1 (2026-12-26)
 
 Drop-in patch release eliminating `enforce_si_units` Markdown false positives (hex digests, inline prose keywords, algebraic expressions), recognizing SI-suffixed parameter identifiers, extending `spec.numeric_audit_ratchet` to Markdown literals with PR-diff strictness, and expanding `VALID_SI_UNITS` (`#53`).
