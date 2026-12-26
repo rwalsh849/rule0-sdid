@@ -77,6 +77,7 @@ spec/
 
 ### Layer 2 — `spec/schemas/*.schema.json`
 - Valid finite JSON object (`NaN`/`Infinity` forbidden) with required `title` (non-empty string), `type` (non-empty string), and `properties` (JSON object).
+- **Pin machine-checkable shapes instead of prose-only contracts:** Whenever a capability or issue adds or modifies an API/wire payload, CLI `--json` output, config section, or cross-module dataclass contract, pin the exact field names, required keys, enum allowlists, and finite numeric bounds in `spec/schemas/*.schema.json` (and wire `plugins.sdid.runtime_schema_command` + `--check-boundary-schemas` where applicable) rather than describing the shape only in prose. Paired ablation testing showed schema-pinned API tasks tripled holdout pass rate (`25% → 75%`) while cutting wall time `-37.5%` and pre-edit exploration turns `-36.4%`, whereas prose-only key descriptions caused even high-reasoning models to invent valid but mutually incompatible key names.
 
 ### Layer 3 — `spec/capabilities/CAP-*.md`
 - **Required frontmatter:** `id` (must match filename stem), `title`, `status`, `owner_node` (must exist in `system_graph.json`), `tier` (in tier allowlist), `schemas` (list of repo-relative schema paths), `decisions` (list of `DEC-*` IDs), `contracts` (list of repo-relative contract paths), `source_issues` (list of issue numbers/IDs), `source_prs` (list of PR numbers/IDs).
@@ -147,7 +148,7 @@ Before treating a `spec/` layer as locked:
 3. Ask the cold subagent to design a clean-room implementation and test plan from `spec/` alone, listing every ambiguity, missing invariant, implicit threshold, or UI framework assumption.
 4. Execute the **3-Way Parity & Mutation Sanity Audit** (`skills/spec-distill-and-audit/SKILL.md` §Step 4, `DEC-009`):
    - **(a) Design ↔ Code:** import boundaries, module coverage, API/constant drift, and absence of `anti_specs`.
-   - **(b) Design ↔ Tests:** AST-verified node-level `verification_tests` and mandatory `negative_verification_tests` for `Fail-Closed Invariants`, `anti_specs`, and `status: mitigated` `HAZ-*` entries.
+   - **(b) Design ↔ Tests:** AST-verified node-level `verification_tests` and mandatory `negative_verification_tests` for `Fail-Closed Invariants`, `anti_specs`, and `status: mitigated` `HAZ-*` entries. Anchor `verification_tests` and clean-room holdout checks on **public entry points, CLI/HTTP wire payloads, schema validators, and observable fail-closed behaviors** rather than unpinned private helper names or internal dataclass fields so clean-room rebuilds and future refactors retain full portability.
    - **(c) Mutation Sanity Check:** confirm that inverting or deleting each invariant in code would cause a referenced test to fail.
 5. Resolve every gap inside `spec/` (never in chat-only prose) and re-compile the index.
 
@@ -164,6 +165,7 @@ python3 <rule0>/rule0/spec.py --repo-root . --reopen-triggers [--context-for <pa
 
 - Accepts file paths (matched against node `module_globs` even before a new file exists on disk, or exact `CAP-*` / `DEC-*` / `schema` / `contract` paths) as well as exact node, `CAP-*`, or `DEC-*` IDs (repeatable).
 - Returns only the owning node(s), direct `depends_on` / `dependent_nodes`, `forbidden_deps` (with their `module_globs`) / `forbidden_by`, relevant `CAP-*`, `DEC-*`, `anti_specs`, `pending_decisions` / `open_questions`, and referenced schemas/contracts. `--reopen-triggers` exports active `DEC-*` and `HAZ-*` falsifiable `reopen_triggers` (repo-wide or scoped to `--context-for`). Fails closed on unknown targets, path escapes, or invalid spec state.
+- **Always pre-surface `--context-for` by default (never skip on small tasks):** Across `32` matched pairs (`64` runs) of paired `no_sdid` vs. `with_sdid_active` ablation testing, active SDID context significantly improved file-targeting Jaccard (`0.668 → 0.765`, `p = 0.0023`) and recall (`0.722 → 0.813`, `p = 0.0129`), doubled `polyglot_arch` holdout pass rate (`12.5% → 25.0%`), and introduced zero holdout regressions. Always provide `--context-for` to coding agents for solution quality — especially before multi-module, polyglot, or schema-contracted changes — while reminding agents on pure implementation tasks not to author unsolicited new `DEC-*` / `CAP-*` files unless a spec update is part of the task (or else to complete `verification_tests` and `--compile-index`).
 
 ---
 

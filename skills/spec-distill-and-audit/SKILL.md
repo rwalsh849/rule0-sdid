@@ -20,7 +20,7 @@ Execute the Spec-Driven Iterative Development (SDID) two-stroke methodology defi
 ## Step 2 — Distill into the 5-Layer Clean-Room `spec/` (Stroke 2)
 
 1. **Architecture (`spec/architecture/system_graph.json`):** Register nodes (`id`, `name`, `tier`, `purpose`, `depends_on`, `forbidden_deps`, `capabilities`, and optional `module_globs`) as an acyclic dependency DAG. Enforce architectural boundaries both on the graph and on real Python AST imports (`--check-graph-imports` / `spec.enforce_graph_imports: true`), and prevent unmapped modules with `--check-module-coverage` (optionally `--disallow-ambiguous-ownership`) / `spec.enforce_module_coverage: true` and `spec.require_spec_touch_on_new_module: true`.
-2. **Schemas (`spec/schemas/*.schema.json`):** Define strict JSON Schemas (`title`, `type`, `properties`) for all cross-node payloads.
+2. **Schemas (`spec/schemas/*.schema.json`):** Define strict JSON Schemas (`title`, `type`, `properties`, required keys, enum allowlists, and finite numeric bounds) for all cross-node wire payloads, CLI `--json` outputs, config blocks, and boundary dataclasses — and wire `plugins.sdid.runtime_schema_command` + `--check-boundary-schemas` where applicable instead of leaving field names only in prose.
 3. **Capabilities (`spec/capabilities/CAP-*.md`):**
    - Separate physics, fail-closed invariants, and **Abstract Operator Affordances** from any concrete UI framework (React, DOM, CLI flags, Godot nodes).
    - Required frontmatter: `id`, `title`, `status`, `owner_node`, `tier`, `schemas`, `decisions`, `contracts`, `source_issues`, `source_prs`.
@@ -80,7 +80,7 @@ For every touched `CAP-*`, `DEC-*` (especially `anti_specs` and `reopen_triggers
    - Verify `system_graph.json` `module_globs`, `depends_on`, and `forbidden_deps` match actual imports (`--check-graph-imports --strict-undeclared-deps --check-module-coverage`).
    - Verify public APIs, defaults, enums, and allowlists match the spec (`--check-api-drift --base-ref <ref>`), and that no `anti_specs` pattern has crept back into code.
 2. **(b) Design ↔ Tests:**
-   - Attach concrete AST-verified node IDs (`path/to/test_file.py::TestClass::test_method` or `path/to/test_file.py::test_fn`) in `verification_tests` so deleting or renaming a test fails closed with `[SpecMissingVerificationTest]`.
+   - Attach concrete AST-verified node IDs (`path/to/test_file.py::TestClass::test_method` or `path/to/test_file.py::test_fn`) in `verification_tests` so deleting or renaming a test fails closed with `[SpecMissingVerificationTest]`. Target `verification_tests` and `negative_verification_tests` at **public entry points, wire/CLI contracts, schema validators, and observable fail-closed behaviors** rather than unpinned private helper names so clean-room rebuilds and future refactors remain portable.
    - Attach node-level `negative_verification_tests` for every **Fail-Closed Invariant**, **`anti_specs` entry**, and **`HAZ-*` (`status: mitigated`)** — verified via Python AST to contain real rejection assertions (`assertRaises`, `assertRaisesRegex`, `pytest.raises`, `assertFalse`, `assertNotEqual`, `assertNotIn`, non-zero exit/return code checks, or error/violation/deny/block assertions). Happy-path-only tests do NOT satisfy negative parity.
    - *(Note: declarative language-neutral `spec/conformance/` input→expected-output fixtures remain owned by `DEC-008` and are not duplicated here.)*
 3. **(c) Mutation Sanity Check:**
