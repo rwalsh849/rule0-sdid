@@ -25,9 +25,10 @@ pip install "rule0[sdid]"
 # Validate specs and compile deterministic indexes
 sdid spec --repo-root . --check --check-index-fresh
 
-# Inspect Design Development staleness & epistemic maturity
+# Inspect Design Development staleness, epistemic maturity & design-redo scorecard
 sdid spec --repo-root . --stale-decisions
 sdid spec --repo-root . --design-maturity --fail-on-unverified-assumptions
+sdid spec --repo-root . --scorecard --window-days 30
 
 # Verify experiment ledger & split disjointness
 sdid ledger --ledger experiments/ledger.jsonl --verify

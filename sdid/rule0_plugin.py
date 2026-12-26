@@ -1597,6 +1597,38 @@ class SdidPlugin(_Rule0PluginBase):
             config=cfg,
         )
 
+    def on_scorecard(
+        self,
+        repo_root: Path,
+        config: Any,
+        context: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        from sdid._spec_scorecard import build_sdid_scorecard
+        from sdid._spec_yaml import SpecGuardError, resolve_inside_root
+
+        root = Path(repo_root).resolve()
+        cfg = coerce_project_config(config, root)
+        try:
+            spec_dir = resolve_inside_root(cfg.spec.spec_dir, root, field="spec.spec_dir", source="SdidPlugin.on_scorecard")
+        except SpecGuardError as exc:
+            return {"ok": False, "errors": [str(exc)]}
+        if not spec_dir.is_dir():
+            return None
+        raw_win = context.get("window_days", 30)
+        win_days = int(raw_win) if isinstance(raw_win, int) and not isinstance(raw_win, bool) and raw_win >= 1 else 30
+        raw_as_of = context.get("as_of_ts")
+        as_of_ts = int(raw_as_of) if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) else None
+        raw_code_redos = context.get("code_redos")
+        code_redos = raw_code_redos if isinstance(raw_code_redos, Mapping) else None
+        return build_sdid_scorecard(
+            root,
+            spec_dir=cfg.spec.spec_dir,
+            config=cfg,
+            window_days=win_days,
+            as_of_ts=as_of_ts,
+            code_redos=code_redos,
+        )
+
     def resolve_spec_cli(
         self,
         repo_root: Path,

@@ -69,6 +69,10 @@ from sdid._spec_numeric import (
     audit_schema_numeric_bounds_and_units,
     audit_spec_markdown_numeric_units,
 )
+from sdid._spec_scorecard import (
+    build_sdid_scorecard,
+    render_sdid_scorecard_markdown,
+)
 from sdid._spec_validators import (
     CAP_REQUIRED_FRONTMATTER_KEYS as CAP_REQUIRED_FRONTMATTER_KEYS,
     CAP_REQUIRED_HEADINGS as CAP_REQUIRED_HEADINGS,
@@ -973,6 +977,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --diff-external-lock, explicit extractor name (normalized_json, json_schema, xml_dialect, tabular, or custom registered name)",
     )
     add_snapshot_args(parser)
+    parser.add_argument(
+        "--scorecard",
+        action="store_true",
+        help="Emit read-only SDID Design Survival / Design Redos, S0 catches, T_design, and hill-climbing scorecard (human diagnostic only)",
+    )
+    parser.add_argument(
+        "--window-days",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --scorecard, rolling reporting window in days (default: 30)",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return parser
@@ -1039,6 +1055,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--extractor requires --diff-external-lock")
     if args.external_lock is not None and not (args.check_external_locks or args.diff_external_lock is not None):
         parser.error("--external-lock requires --check-external-locks or --diff-external-lock")
+    if args.window_days is not None and not args.scorecard:
+        parser.error("--window-days requires --scorecard")
+    if args.window_days is not None and args.window_days < 1:
+        parser.error("--window-days must be >= 1")
     validate_snapshot_args(parser, args)
 
     if not any(
@@ -1079,6 +1099,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.verify_contract_lock is not None,
             args.check_external_locks,
             args.diff_external_lock is not None,
+            args.scorecard,
         ]
     ):
         parser.error(
@@ -1087,7 +1108,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--check-api-drift, --check-spec-first, --check-accepted-amendments, --check-polyglot-roots, "
             "--check-pending-fragments, --fail-on-pending-fragments, --defrag, "
             "--pending-decisions, --fail-on-blocking-decisions, --elicit-decision, --reopen-triggers, "
-            "--export-assurance-brief, or --context-for"
+            "--export-assurance-brief, --scorecard, or --context-for"
         )
 
     root = Path(args.repo_root).resolve()
@@ -1708,6 +1729,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.scaffold_missing_caps:
         if handle_scaffold_missing_caps_cli(args, root, eff_spec_dir, cfg, json_payload, scaffold_fn=scaffold_missing_caps) != 0:
             exit_code = 1
+
+    if args.scorecard:
+        sc_window = args.window_days if args.window_days is not None else 30
+        try:
+            sc_res = build_sdid_scorecard(
+                root,
+                spec_dir=eff_spec_dir,
+                config=cfg,
+                window_days=sc_window,
+            )
+        except (SpecGuardError, ValueError) as exc:
+            exit_code = 1
+            if args.json:
+                json_payload["scorecard"] = {"ok": False, "errors": [str(exc)]}
+            else:
+                print(f"SPEC VIOLATION: {exc}")
+        else:
+            if args.json:
+                json_payload["scorecard"] = sc_res
+            else:
+                print(render_sdid_scorecard_markdown(sc_res).rstrip())
 
     if args.json:
         json_payload["ok"] = exit_code == 0
