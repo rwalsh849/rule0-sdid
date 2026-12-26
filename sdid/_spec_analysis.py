@@ -1015,8 +1015,13 @@ def build_spec_context_from_validated(
     return ctx_payload
 
 
-def render_context_markdown(ctx: Mapping[str, Any]) -> str:
-    """Render a compact, agent-friendly Markdown summary of a `query_spec_context()` slice."""
+def _render_context_markdown_pass(
+    ctx: Mapping[str, Any],
+    *,
+    compact_decisions: bool = False,
+    trim_non_invariants: bool = False,
+) -> str:
+    """Render one pass of `render_context_markdown` with optional decision/metadata compaction."""
     target_labels = ", ".join(t["target"] for t in ctx.get("targets", ()))
     lines: List[str] = [f"# SDID Context Slice ({target_labels})", ""]
 
@@ -1028,7 +1033,10 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
     for node in nodes:
         globs = ", ".join(node.get("module_globs") or ()) or "-"
         track_suffix = f", `track={node['development_track']}`" if node.get("development_track") else ""
-        lines.append(f"- `{node['id']}` (`{node['tier']}`{track_suffix}) — {node['purpose']} (globs: `{globs}`)")
+        if trim_non_invariants:
+            lines.append(f"- `{node['id']}` (`{node['tier']}`{track_suffix}) — {node['purpose']}")
+        else:
+            lines.append(f"- `{node['id']}` (`{node['tier']}`{track_suffix}) — {node['purpose']} (globs: `{globs}`)")
 
     for label, key in (
         ("Depends On", "depends_on"),
@@ -1038,10 +1046,13 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
     ):
         items = list(neighbors.get(key) or ())
         if items:
-            formatted = ", ".join(
-                f"`{it['id']}`" + (f" (`{', '.join(it['module_globs'])}`)" if it.get("module_globs") else "")
-                for it in items
-            )
+            if trim_non_invariants and key != "forbidden_deps":
+                formatted = ", ".join(f"`{it['id']}`" for it in items)
+            else:
+                formatted = ", ".join(
+                    f"`{it['id']}`" + (f" (`{', '.join(it['module_globs'])}`)" if it.get("module_globs") else "")
+                    for it in items
+                )
             lines.append(f"- **{label}:** {formatted}")
 
     lines.extend(["", "## Capabilities"])
@@ -1052,33 +1063,45 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
         lines.append(
             f"- `{cap['id']}` (`{cap['status']}`) — {cap['title']} (`{cap['path']}`)"
         )
-        if cap.get("schemas"):
-            lines.append(f"  - schemas: {', '.join(f'`{s}`' for s in cap['schemas'])}")
-        if cap.get("contracts"):
-            lines.append(f"  - contracts: {', '.join(f'`{c}`' for c in cap['contracts'])}")
-        if cap.get("body"):
-            lines.extend(["", cap["body"], ""])
+        if not trim_non_invariants:
+            if cap.get("schemas"):
+                lines.append(f"  - schemas: {', '.join(f'`{s}`' for s in cap['schemas'])}")
+            if cap.get("contracts"):
+                lines.append(f"  - contracts: {', '.join(f'`{c}`' for c in cap['contracts'])}")
+            if cap.get("body"):
+                lines.extend(["", cap["body"], ""])
 
     lines.extend(["", "## Decisions"])
     decs = list(ctx.get("decisions") or ())
     if not decs:
         lines.append("- None")
+    compacted_dec_count = 0
     for dec in decs:
-        lines.append(f"- `{dec['id']}` (`{dec['status']}`) — {dec['title']} (`{dec['path']}`)")
-        lines.extend(render_decision_metadata_context_lines(dec))
-        if dec.get("reopen_triggers"):
-            lines.append(f"  - reopen_triggers: {'; '.join(dec['reopen_triggers'])}")
-        if dec.get("evidence_refs"):
-            lines.append(f"  - evidence_refs: {', '.join(dec['evidence_refs'])}")
-        if dec.get("body"):
-            lines.extend(["", dec["body"], ""])
+        status = str(dec.get("status") or "")
+        is_locked_or_closed = status in ("accepted", "superseded", "rejected")
+        if compact_decisions and is_locked_or_closed:
+            compacted_dec_count += 1
+            lines.append(f"- `{dec['id']}` (`{status}`) — {dec['title']} (`{dec['path']}`)")
+            continue
+        lines.append(f"- `{dec['id']}` (`{status}`) — {dec['title']} (`{dec['path']}`)")
+        if not trim_non_invariants:
+            lines.extend(render_decision_metadata_context_lines(dec))
+            if dec.get("reopen_triggers"):
+                lines.append(f"  - reopen_triggers: {'; '.join(dec['reopen_triggers'])}")
+            if dec.get("evidence_refs"):
+                lines.append(f"  - evidence_refs: {', '.join(dec['evidence_refs'])}")
+            if dec.get("body"):
+                lines.extend(["", dec["body"], ""])
+        elif dec.get("reopen_triggers"):
+            lines.append(f"  - reopen_triggers: {'; '.join(dec['reopen_triggers'][:2])}")
 
     lines.extend(["", "## Anti-Specs (Do Not Rebuild)"])
     antis = list(ctx.get("anti_specs") or ())
     if not antis:
         lines.append("- None")
     for anti in antis:
-        lines.append(f"- `{anti['decision_id']}` (`{anti['status']}`): {anti['anti_spec']}")
+        a_status = str(anti.get("status") or "active")
+        lines.append(f"- `{anti['decision_id']}` (`{a_status}`): {anti['anti_spec']}")
 
     lines.extend(["", "## Pending Decisions & Open Questions"])
     pend = list(ctx.get("pending_decisions") or ())
@@ -1110,7 +1133,7 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
                 lines.append(f"  - reopen_triggers: {'; '.join(haz['reopen_triggers'])}")
             if haz.get("tracking_issues"):
                 lines.append(f"  - tracking_issues: {', '.join(haz['tracking_issues'])}")
-            if haz.get("body"):
+            if haz.get("body") and not trim_non_invariants:
                 lines.extend(["", haz["body"], ""])
 
     evals = list(ctx.get("evals") or ())
@@ -1121,12 +1144,13 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
                 f"- `{ev['id']}` (`suite={ev['eval_suite']}`, `kind={ev['eval_kind']}`, `grounding={ev['grounding']}`) "
                 f"— {ev['title']} (`{ev['path']}`)"
             )
-            if ev.get("valid_for"):
-                lines.append(f"  - valid_for: {', '.join(ev['valid_for'])}")
-            if ev.get("invalid_for"):
-                lines.append(f"  - invalid_for: {', '.join(ev['invalid_for'])}")
-            if ev.get("hard_case_slices"):
-                lines.append(f"  - hard_case_slices: {', '.join(ev['hard_case_slices'])}")
+            if not trim_non_invariants:
+                if ev.get("valid_for"):
+                    lines.append(f"  - valid_for: {', '.join(ev['valid_for'])}")
+                if ev.get("invalid_for"):
+                    lines.append(f"  - invalid_for: {', '.join(ev['invalid_for'])}")
+                if ev.get("hard_case_slices"):
+                    lines.append(f"  - hard_case_slices: {', '.join(ev['hard_case_slices'])}")
             if ev.get("anti_specs"):
                 lines.append(f"  - anti_specs: {'; '.join(ev['anti_specs'])}")
 
@@ -1152,7 +1176,39 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
             else:
                 lines.append(f"- Contract `{ctr}`")
 
+    if compact_decisions or trim_non_invariants:
+        lines.extend(
+            [
+                "",
+                f"> Compact context slice ({compacted_dec_count} settled decision(s) summarized to 1-line pointers; "
+                "hazards, anti-specs, pending decisions, forbidden_deps, and contracts pinned verbatim). "
+                "Open individual `DEC-*` files or re-run without `--compact`/`--budget-bytes` for full details.",
+            ]
+        )
+
     return "\n".join(lines)
+
+
+def render_context_markdown(
+    ctx: Mapping[str, Any],
+    *,
+    compact: bool = False,
+    budget_bytes: Optional[int] = None,
+) -> str:
+    """Render a compact, agent-friendly Markdown summary of a `query_spec_context()` slice."""
+    if budget_bytes is not None:
+        if isinstance(budget_bytes, bool) or not isinstance(budget_bytes, int) or budget_bytes < 1024:
+            raise SpecGuardError(f"--budget-bytes must be an integer >= 1024, got {budget_bytes!r}")
+
+    rendered = _render_context_markdown_pass(ctx, compact_decisions=bool(compact), trim_non_invariants=False)
+    if budget_bytes is None or len(rendered.encode("utf-8")) <= budget_bytes:
+        return rendered
+
+    rendered = _render_context_markdown_pass(ctx, compact_decisions=True, trim_non_invariants=False)
+    if len(rendered.encode("utf-8")) <= budget_bytes:
+        return rendered
+
+    return _render_context_markdown_pass(ctx, compact_decisions=True, trim_non_invariants=True)
 
 
 
@@ -1293,10 +1349,216 @@ def audit_unmapped_source_roots_impl(
     return violations
 
 
-def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
+def _clamp_cell(text: str, limit: int) -> str:
+    cleaned = md_cell(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 3)].rstrip() + "..."
+
+
+def _render_compact_spec_index(
+    *,
+    nodes: Sequence[Mapping[str, Any]],
+    schemas: Sequence[Mapping[str, Any]],
+    capabilities: Sequence[Mapping[str, Any]],
+    decisions: Sequence[Mapping[str, Any]],
+    contracts: Sequence[str],
+    anti_specs: Sequence[Mapping[str, Any]],
+    pending_decisions: Sequence[Mapping[str, Any]],
+    hazards_list: Sequence[Mapping[str, Any]],
+    evals_list: Sequence[Mapping[str, Any]],
+    coverage: Mapping[str, Any],
+    has_any_track: bool,
+    full_bytes: int,
+    index_max_bytes: int,
+) -> str:
+    """Render a compact, strictly byte-bounded (`<= index_max_bytes`) `SPEC_INDEX.md` (`#50`)."""
+    dec_by_status: Dict[str, int] = {}
+    for dec in decisions:
+        st = str(dec.get("status") or "unknown")
+        dec_by_status[st] = dec_by_status.get(st, 0) + 1
+    dec_breakdown = ", ".join(f"{k}={dec_by_status[k]}" for k in sorted(dec_by_status)) or "none"
+
+    header_lines: List[str] = [
+        "# Clean-Room Specification Index (Compact)",
+        "",
+        "> Deterministic compiled index generated by `sdid spec --compile-index`. Do not edit by hand.",
+        "> **Agent workflow:** Use `sdid spec --search \"<query>\"` for topic discovery (do not grep across `spec/`). Before editing any file or node, run `sdid spec --context-for <path_or_id>`.",
+        f"> Compact mode active (full index={full_bytes:,} B > cap={index_max_bytes:,} B). Full machine-readable registries live in `spec_graph.json`.",
+        "",
+        "## Corpus Summary & Query Entrypoints",
+        "",
+        "| Registry | Count | Query Command |",
+        "| :--- | ---: | :--- |",
+        f"| System Nodes | {len(nodes)} | `sdid spec --context-for <node_id>` |",
+        f"| Capabilities (`CAP-*`) | {len(capabilities)} | `sdid spec --search \"<topic>\" --search-kind CAP` |",
+        f"| Decisions (`DEC-*`) | {len(decisions)} ({md_cell(dec_breakdown)}) | `sdid spec --search \"<topic>\" --search-kind DEC` |",
+        f"| Anti-Specs (Do Not Rebuild) | {len(anti_specs)} | `sdid spec --search \"<topic>\" --search-kind ANTI` |",
+        f"| Pending Decisions / Open Questions | {len(pending_decisions)} | `sdid spec --pending-decisions` |",
+        f"| Hazards / FMEA (`HAZ-*`) | {len(hazards_list)} | `sdid spec --hazards` / `--search-kind HAZ` |",
+        f"| Contracts (`CONTRACT-*`) | {len(contracts)} | `sdid spec --search \"<topic>\" --search-kind CONTRACT` |",
+        f"| Schemas (`*.schema.json`) | {len(schemas)} | `sdid spec --search \"<topic>\" --search-kind SCHEMA` |",
+        f"| Governed Evals (`EVAL-*`) | {len(evals_list)} | `sdid spec --search \"<topic>\" --search-kind EVAL` |",
+        f"| Reconstructed Issues / PRs | {len(coverage.get('source_issues') or ())} / {len(coverage.get('source_prs') or ())} | `sdid spec --coverage-report` |",
+    ]
+
+    footer_lines: List[str] = [
+        "",
+        "## Deep Registries (`spec_graph.json`)",
+        "",
+        "- Full `Decisions & Reopen Triggers`, `Anti-Spec Registry`, `Schemas`, `Governed Evals`, and `Historical PR / Issue Reconstruction Traceability` are compiled verbatim in `spec_graph.json`.",
+        "- Query any topic without loading the full corpus: `sdid spec --repo-root . --search \"<query>\" [--search-kind DEC|CAP|HAZ|CONTRACT|ANTI|EVAL|NODE|SCHEMA]`.",
+        "- Pull edit-time invariants for a file or node: `sdid spec --repo-root . --context-for <path_or_id> [--compact] [--budget-bytes 16000]`.",
+        "",
+    ]
+
+    def _byte_len(ls: Sequence[str]) -> int:
+        return len(("\n".join(ls) + "\n").encode("utf-8"))
+
+    reserved = _byte_len(header_lines) + _byte_len(footer_lines) + 256
+    remaining = max(0, index_max_bytes - reserved)
+    body_lines: List[str] = []
+
+    def _try_append_section(sec_header: List[str], rows: Sequence[str], overflow_template: str) -> None:
+        nonlocal remaining
+        hdr_cost = _byte_len(sec_header)
+        if remaining < hdr_cost + 80:
+            return
+        body_lines.extend(sec_header)
+        remaining -= hdr_cost
+        added = 0
+        total = len(rows)
+        for idx, row in enumerate(rows):
+            row_cost = len((row + "\n").encode("utf-8"))
+            left = total - idx
+            overflow_line = overflow_template.format(remaining=left)
+            overflow_cost = len((overflow_line + "\n").encode("utf-8")) if left > 1 else 0
+            if row_cost + overflow_cost > remaining:
+                if left > 0 and len((overflow_line + "\n").encode("utf-8")) <= remaining:
+                    body_lines.append(overflow_line)
+                    remaining -= len((overflow_line + "\n").encode("utf-8"))
+                break
+            body_lines.append(row)
+            remaining -= row_cost
+            added += 1
+
+    # 1. System Nodes (compact map)
+    if has_any_track:
+        node_hdr = [
+            "",
+            "## System Nodes",
+            "",
+            "| ID | Tier | Track | Caps | Purpose |",
+            "| :--- | :--- | :--- | ---: | :--- |",
+        ]
+        node_rows = [
+            f"| `{md_cell(n['id'])}` | `{md_cell(n['tier'])}` | `{md_cell(str(n.get('development_track') or 'engineering'))}` | "
+            f"{len(n.get('capabilities') or ())} | {_clamp_cell(str(n.get('purpose') or ''), 110)} |"
+            for n in nodes
+        ]
+        _try_append_section(
+            node_hdr,
+            node_rows,
+            "| `...` | - | - | - | +{remaining} more node(s) — query `sdid spec --search \"<topic>\" --search-kind NODE` |",
+        )
+    else:
+        node_hdr = [
+            "",
+            "## System Nodes",
+            "",
+            "| ID | Tier | Caps | Purpose |",
+            "| :--- | :--- | ---: | :--- |",
+        ]
+        node_rows = [
+            f"| `{md_cell(n['id'])}` | `{md_cell(n['tier'])}` | "
+            f"{len(n.get('capabilities') or ())} | {_clamp_cell(str(n.get('purpose') or ''), 110)} |"
+            for n in nodes
+        ]
+        _try_append_section(
+            node_hdr,
+            node_rows,
+            "| `...` | - | - | +{remaining} more node(s) — query `sdid spec --search \"<topic>\" --search-kind NODE` |",
+        )
+
+    # 2. Hazards / FMEA (pinned safety invariants)
+    if hazards_list:
+        haz_hdr = [
+            "",
+            "## Hazard / FMEA Registry",
+            "",
+            "| ID | Severity | Status | Affected Nodes | Title |",
+            "| :--- | :--- | :--- | :--- | :--- |",
+        ]
+        haz_rows = [
+            f"| `{md_cell(h['id'])}` | `{md_cell(h['severity'])}` | `{md_cell(h['status'])}` | "
+            f"{_clamp_cell(', '.join(h.get('affected_nodes') or ()) or '-', 50)} | "
+            f"{_clamp_cell(str(h.get('title') or ''), 90)} |"
+            for h in hazards_list
+        ]
+        _try_append_section(
+            haz_hdr,
+            haz_rows,
+            "| `...` | - | - | - | +{remaining} more hazard(s) — run `sdid spec --hazards` |",
+        )
+
+    # 3. Pending Decisions & Open Questions (active blockers)
+    if pending_decisions:
+        pend_hdr = [
+            "",
+            "## Pending Decisions & Open Questions",
+            "",
+            "| Decision ID | Kind | Blocking For | Summary |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        pend_rows = [
+            f"| `{md_cell(item['decision_id'])}` | `{md_cell(item['kind'])}` | "
+            f"`{md_cell(item['blocking_for'])}` | {_clamp_cell(str(item.get('summary') or ''), 100)} |"
+            for item in pending_decisions
+        ]
+        _try_append_section(
+            pend_hdr,
+            pend_rows,
+            "| `...` | - | - | +{remaining} more pending item(s) — run `sdid spec --pending-decisions` |",
+        )
+
+    # 4. Capabilities (compact ID -> Owner Node -> Title lookup)
+    if capabilities:
+        cap_hdr = [
+            "",
+            "## Capabilities",
+            "",
+            "| ID | Status | Owner Node | Title |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        cap_rows = [
+            f"| `{md_cell(c['id'])}` | `{md_cell(c['status'])}` | `{md_cell(c['owner_node'])}` | "
+            f"{_clamp_cell(str(c.get('title') or ''), 90)} |"
+            for c in capabilities
+        ]
+        _try_append_section(
+            cap_hdr,
+            cap_rows,
+            "| `...` | - | - | +{remaining} more capability doc(s) — query `sdid spec --search \"<topic>\" --search-kind CAP` |",
+        )
+
+    combined = "\n".join([*header_lines, *body_lines, *footer_lines])
+    return combined if combined.endswith("\n") else combined + "\n"
+
+
+def render_compiled_index(
+    validated: Mapping[str, Any],
+    *,
+    index_mode: str = "full",
+    index_max_bytes: int = 24_000,
+) -> Tuple[str, str]:
     """Deterministically render `(spec_graph.json, SPEC_INDEX.md)` strings from validated spec state."""
     if not validated.get("ok"):
         raise SpecGuardError("Cannot compile index from invalid spec state")
+    mode_norm = str(index_mode or "auto").strip().lower()
+    if mode_norm not in ("auto", "full", "compact"):
+        raise SpecGuardError(f"Invalid index_mode {index_mode!r}; expected 'auto', 'full', or 'compact'")
+    if isinstance(index_max_bytes, bool) or not isinstance(index_max_bytes, int) or index_max_bytes < 2048:
+        raise SpecGuardError(f"Invalid index_max_bytes {index_max_bytes!r}; expected integer >= 2048")
 
     nodes = [validated["nodes"][k] for k in sorted(validated["nodes"])]
     schemas = [validated["schemas"][k] for k in sorted(validated["schemas"])]
@@ -1530,5 +1792,24 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
         )
 
     lines.append("")
-    return graph_json, "\n".join(lines)
+    full_md = "\n".join(lines)
+    full_bytes = len(full_md.encode("utf-8"))
+    if mode_norm == "compact" or (mode_norm == "auto" and full_bytes > index_max_bytes):
+        compact_md = _render_compact_spec_index(
+            nodes=nodes,
+            schemas=schemas,
+            capabilities=capabilities,
+            decisions=decisions,
+            contracts=contracts,
+            anti_specs=anti_specs,
+            pending_decisions=pending_decisions,
+            hazards_list=hazards_list,
+            evals_list=evals_list,
+            coverage=coverage,
+            has_any_track=has_any_track,
+            full_bytes=full_bytes,
+            index_max_bytes=index_max_bytes,
+        )
+        return graph_json, compact_md
+    return graph_json, full_md
 
