@@ -51,6 +51,13 @@ _BREAKING_CONTRACT_MSG_RE = re.compile(
     r"\b(?:breaking|break|revert|remove|narrow|deprecate)\b",
     re.I,
 )
+_SPEC_HYGIENE_RE = re.compile(
+    r"(?:^chore\((?:sdid|spec|docs)\)|annotation\s+only|no\s+policy\b|slim\s+>\s*\d+\s*kb|"
+    r"si[- ]unit\s+(?:equivalence|annotation)|format(?:ting)?\s+only)",
+    re.I,
+)
+_BULLET_BOLD_KEY_RE = re.compile(r"^-\s+\*\*([^*]+?)\*\*")
+_BULLET_CODE_KEY_RE = re.compile(r"^-\s+`([^`]+)`")
 _LIFECYCLE_ONLY_DEC_KEYS: frozenset[str] = frozenset(
     {
         "evidence_refs",
@@ -295,6 +302,7 @@ def _classify_post_acceptance_dec_edit(
     commit_subject: str,
     commit_body: str,
     change_status: str,
+    decs_touched_in_commit: int = 1,
 ) -> str:
     """Classify a post-acceptance `DEC-*` commit into lifecycle_progression, triggered_reopen, or unplanned_redo."""
     msg = f"{commit_subject}\n{commit_body}"
@@ -304,15 +312,26 @@ def _classify_post_acceptance_dec_edit(
     if change_status == "D":
         return "triggered_reopen" if _TRIGGER_CITATION_RE.search(msg) else "unplanned_redo"
 
-    prev_core = _normalize_dec_core(prev_fm, prev_body)
-    curr_core = _normalize_dec_core(curr_fm, curr_body)
+    prev_core_fm, prev_core_body = _normalize_dec_core(prev_fm, prev_body)
+    curr_core_fm, curr_core_body = _normalize_dec_core(curr_fm, curr_body)
 
     # Check if only lifecycle metadata keys changed while status stayed accepted
-    if prev_status in _ACCEPTED_DEC_STATUSES and curr_status in _ACCEPTED_DEC_STATUSES and prev_core == curr_core:
+    if (
+        prev_status in _ACCEPTED_DEC_STATUSES
+        and curr_status in _ACCEPTED_DEC_STATUSES
+        and prev_core_fm == curr_core_fm
+        and prev_core_body == curr_core_body
+    ):
         changed_keys = {
             k for k in (set(prev_fm.keys()) | set(curr_fm.keys())) if prev_fm.get(k) != curr_fm.get(k)
         }
         if not changed_keys or changed_keys.issubset(_LIFECYCLE_ONLY_DEC_KEYS):
+            return "lifecycle_progression"
+
+    # Bulk spec-hygiene or explicit annotation-only chores that keep status accepted and core frontmatter intact
+    if prev_status in _ACCEPTED_DEC_STATUSES and curr_status in _ACCEPTED_DEC_STATUSES and prev_core_fm == curr_core_fm:
+        added_body_lines = "\n".join(set(curr_body.splitlines()) - set(prev_body.splitlines()))
+        if decs_touched_in_commit >= 5 or _SPEC_HYGIENE_RE.search(msg) or _SPEC_HYGIENE_RE.search(added_body_lines):
             return "lifecycle_progression"
 
     # Substantive edit or status reversal after acceptance
@@ -320,7 +339,7 @@ def _classify_post_acceptance_dec_edit(
         return "triggered_reopen"
     if curr_status in _REVERSAL_DEC_STATUSES:
         return "unplanned_redo"
-    if prev_core != curr_core:
+    if (prev_core_fm, prev_core_body) != (curr_core_fm, curr_core_body):
         return "unplanned_redo"
     return "lifecycle_progression"
 
@@ -419,6 +438,11 @@ def _compute_dec_survival_and_blast_radius(
         ts = int(commit["ts"])
         if ts > now_ts:
             continue
+        decs_in_commit = sum(
+            1
+            for _sc, fp in commit["changes"]
+            if Path(fp).name.startswith("DEC-") and Path(fp).name.endswith(".md")
+        )
         for status_code, fpath in commit["changes"]:
             fname = Path(fpath).name
             if not (fname.startswith("DEC-") and fname.endswith(".md")):
@@ -428,6 +452,7 @@ def _compute_dec_survival_and_blast_radius(
                 {
                     "path": fpath,
                     "dec_id": fname[:-3],
+                    "node_ids": set(),
                     "first_seen_ts": ts,
                     "first_provisional_ts": None,
                     "accepted_ts": None,
@@ -448,6 +473,7 @@ def _compute_dec_survival_and_blast_radius(
                         commit_subject=commit["subject"],
                         commit_body=commit["body"],
                         change_status="D",
+                        decs_touched_in_commit=decs_in_commit,
                     )
                     track["post_accept_events"].append(
                         {"sha": sha, "ts": ts, "dt_sec": ts - int(track["accepted_ts"]), "kind": kind}
@@ -471,9 +497,14 @@ def _compute_dec_survival_and_blast_radius(
             fm = parsed.frontmatter
             dec_id = str(fm.get("id") or track["dec_id"]).strip()
             track["dec_id"] = dec_id
-            owner_node = str(fm.get("owner_node") or "").strip()
-            if owner_node:
-                track["owner_node"] = owner_node
+            for nkey in ("owner_node", "owner_nodes", "affected_nodes", "nodes"):
+                nval = fm.get(nkey)
+                if isinstance(nval, str) and nval.strip():
+                    track["node_ids"].add(nval.strip())
+                elif isinstance(nval, list):
+                    for item in nval:
+                        if isinstance(item, str) and item.strip():
+                            track["node_ids"].add(item.strip())
             curr_status = str(fm.get("status") or "").strip().lower()
 
             if curr_status in _PROVISIONAL_STATUSES and track["first_provisional_ts"] is None:
@@ -492,6 +523,7 @@ def _compute_dec_survival_and_blast_radius(
                     commit_subject=commit["subject"],
                     commit_body=commit["body"],
                     change_status=status_code,
+                    decs_touched_in_commit=decs_in_commit,
                 )
                 track["post_accept_events"].append(
                     {"sha": sha, "ts": ts, "dt_sec": ts - int(track["accepted_ts"]), "kind": kind}
@@ -559,7 +591,10 @@ def _compute_dec_survival_and_blast_radius(
     blast_events: List[Dict[str, Any]] = []
     prod_by_sha = {c["sha"]: c for c in prod_commits}
     for track in dec_tracks.values():
-        owner_globs = node_globs_map.get(str(track.get("owner_node") or ""), ())
+        owner_globs_list: List[str] = []
+        for nid in sorted(track.get("node_ids") or ()):
+            owner_globs_list.extend(node_globs_map.get(nid, ()))
+        owner_globs = tuple(dict.fromkeys(owner_globs_list))
         for ev in track["post_accept_events"]:
             if ev["kind"] != "unplanned_redo":
                 continue
@@ -580,20 +615,19 @@ def _compute_dec_survival_and_blast_radius(
                 same_del = int(ev_commit.get("prod_deleted", 0))
 
             followup_del = 0
-            for c in prod_commits:
-                if c["sha"] == ev_sha or not (ev_ts <= int(c["ts"]) <= ev_ts + 72 * 3600):
-                    continue
-                del_map: Mapping[str, int] = c.get("prod_deleted_by_file") or {}
-                if owner_globs:
-                    followup_del += sum(
-                        cnt
-                        for fp, cnt in del_map.items()
-                        if fp in same_files or any(match_module_glob(fp, g) for g in owner_globs)
-                    )
-                elif same_files:
-                    followup_del += sum(cnt for fp, cnt in del_map.items() if fp in same_files)
-                else:
-                    followup_del += int(c["prod_deleted"])
+            if owner_globs or same_files:
+                for c in prod_commits:
+                    if c["sha"] == ev_sha or not (ev_ts <= int(c["ts"]) <= ev_ts + 72 * 3600):
+                        continue
+                    del_map: Mapping[str, int] = c.get("prod_deleted_by_file") or {}
+                    if owner_globs:
+                        followup_del += sum(
+                            cnt
+                            for fp, cnt in del_map.items()
+                            if fp in same_files or any(match_module_glob(fp, g) for g in owner_globs)
+                        )
+                    elif same_files:
+                        followup_del += sum(cnt for fp, cnt in del_map.items() if fp in same_files)
             total_blast = same_del + followup_del
             blast_events.append(
                 {
@@ -689,11 +723,31 @@ def _is_schema_breaking_edit(prev_doc: Mapping[str, Any], curr_doc: Mapping[str,
 
 
 def _extract_contract_obligations(raw_text: str) -> Set[str]:
+    """Extract structural contract obligation keys (headings and named bullet/symbol headers).
+
+    In-place wording or SI-unit clarifications inside an existing bullet keep the same key
+    and do not falsely register as breaking obligation removals.
+    """
     obligations: Set[str] = set()
     for line in raw_text.splitlines():
         s = line.strip()
-        if s.startswith("## ") or s.startswith("- "):
-            obligations.add(s)
+        if s.startswith("## ") or s.startswith("### "):
+            # Strip trailing parenthetical issue/file refs when normalizing section titles
+            norm_h = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip().lower()
+            if norm_h:
+                obligations.add(norm_h)
+            continue
+        m_bold = _BULLET_BOLD_KEY_RE.match(s)
+        if m_bold:
+            key = m_bold.group(1).strip().rstrip(":").strip().lower()
+            if key:
+                obligations.add(f"bullet:{key}")
+            continue
+        m_code = _BULLET_CODE_KEY_RE.match(s)
+        if m_code:
+            key = m_code.group(1).strip().lower()
+            if key:
+                obligations.add(f"sym:{key}")
     return obligations
 
 
@@ -712,6 +766,12 @@ def _compute_contract_and_schema_survival(
             ts = int(commit["ts"])
             if ts > now_ts:
                 continue
+            contracts_in_commit = sum(
+                1
+                for _sc, fp in commit["changes"]
+                if Path(fp).name.startswith("CONTRACT-") and Path(fp).name.endswith(".md")
+            )
+            is_hygiene_commit = contracts_in_commit >= 5 or bool(_SPEC_HYGIENE_RE.search(commit["subject"]))
             for status_code, fpath in commit["changes"]:
                 fname = Path(fpath).name
                 is_schema = sub == "schemas" and fname.endswith(".json")
@@ -747,7 +807,7 @@ def _compute_contract_and_schema_survival(
                     tr["last_state"] = parsed
                 else:
                     obligations = _extract_contract_obligations(raw)
-                    if tr["last_state"] is not None:
+                    if tr["last_state"] is not None and not is_hygiene_commit:
                         removed = tr["last_state"] - obligations
                         if removed or _BREAKING_CONTRACT_MSG_RE.search(commit["subject"]):
                             tr["breaking_events"].append({"sha": sha, "ts": ts, "dt_sec": ts - int(tr["created_ts"])})

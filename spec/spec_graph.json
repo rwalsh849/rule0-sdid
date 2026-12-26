@@ -147,6 +147,7 @@
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_passes_when_merge1_lands_spec_and_merge2_lands_code",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile",
+        "tests/test_scorecard.py::TestSdidDesignScorecard::test_calibration_bulk_hygiene_in_place_contract_clarification_and_affected_nodes_blast",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_contract_schema_survival_system_graph_stability_coupling_and_hill_climbing_yield",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_dec_survival_lifecycle_vs_triggered_vs_unplanned_right_censoring_and_blast_radius",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_four_quadrant_diagnosis_cli_and_sdid_plugin_on_scorecard",

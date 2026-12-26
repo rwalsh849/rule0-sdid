@@ -460,6 +460,91 @@ class TestSdidDesignScorecard(unittest.TestCase):
             # Plugin returns None gracefully when repo has no spec/ directory
             self.assertIsNone(SdidPlugin().on_scorecard(root, None, {"window_days": 30}))
 
+    def test_calibration_bulk_hygiene_in_place_contract_clarification_and_affected_nodes_blast(self) -> None:
+        base_ts = 1_760_000_000
+        day = 86400
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True, timeout=15)
+            _write_minimal_spec_repo(root)
+            (root / "src" / "core.py").write_text("\n".join(f"c{i} = {i}" for i in range(10)) + "\n", encoding="utf-8")
+            (root / "src" / "adapter.py").write_text("\n".join(f"a{i} = {i}" for i in range(10)) + "\n", encoding="utf-8")
+            # Seed 5 accepted DEC-* files (using affected_nodes instead of owner_node) + 1 CONTRACT-*
+            for idx in range(1, 6):
+                (root / "spec" / "decisions" / f"DEC-00{idx}.md").write_text(
+                    "---\n"
+                    f"id: DEC-00{idx}\n"
+                    f"title: Decision {idx}\n"
+                    "status: accepted\n"
+                    "affected_nodes: [core]\n"
+                    "tier: core\n"
+                    "---\n\n"
+                    "## Decision\nLatency cap is 500 ms.\n\n"
+                    "## Rationale\nBounded.\n\n"
+                    "## Consequences\nDeterministic.\n",
+                    encoding="utf-8",
+                )
+            (root / "spec" / "contracts" / "CONTRACT-001-timing.md").write_text(
+                "## Timing Invariants\n- **Watchdog:** timeout is 500 ms.\n",
+                encoding="utf-8",
+            )
+            _git_commit_at(root, "feat: baseline decisions and contract", base_ts)
+
+            # Day 2: Bulk SI-unit annotation chore across all 5 DEC-* + in-place bullet clarification in CONTRACT-*
+            for idx in range(1, 6):
+                (root / "spec" / "decisions" / f"DEC-00{idx}.md").write_text(
+                    "---\n"
+                    f"id: DEC-00{idx}\n"
+                    f"title: Decision {idx}\n"
+                    "status: accepted\n"
+                    "affected_nodes: [core]\n"
+                    "tier: core\n"
+                    "---\n\n"
+                    "## Decision\nLatency cap is 500 ms (0.50 s).\n\n"
+                    "## Rationale\nBounded.\n\n"
+                    "## Consequences\nDeterministic.\n\n"
+                    "*(SI-unit equivalence annotation only — no policy altered.)*\n",
+                    encoding="utf-8",
+                )
+            (root / "spec" / "contracts" / "CONTRACT-001-timing.md").write_text(
+                "## Timing Invariants\n- **Watchdog:** timeout is 500 ms (0.50 s).\n",
+                encoding="utf-8",
+            )
+            _git_commit_at(root, "chore(sdid): add SI-unit annotations", base_ts + 2 * day)
+
+            # Day 4: Genuine unplanned redo of DEC-001 (docs-only) followed 1d later by unrelated adapter.py rewrite
+            (root / "spec" / "decisions" / "DEC-001.md").write_text(
+                "---\n"
+                "id: DEC-001\n"
+                "title: Decision 1\n"
+                "status: accepted\n"
+                "affected_nodes: [core]\n"
+                "tier: core\n"
+                "---\n\n"
+                "## Decision\nCompletely replace policy with async queue.\n\n"
+                "## Rationale\nReversal.\n\n"
+                "## Consequences\nNew architecture.\n",
+                encoding="utf-8",
+            )
+            _git_commit_at(root, "fix: reverse DEC-001 policy", base_ts + 4 * day)
+
+            # Day 5: Unrelated rewrite in adapter.py (NOT in DEC-001's affected_nodes: [core])
+            (root / "src" / "adapter.py").write_text("\n".join(f"b{i} = {i}" for i in range(10)) + "\n", encoding="utf-8")
+            _git_commit_at(root, "refactor: rewrite adapter", base_ts + 5 * day)
+
+            rep = build_sdid_scorecard(root, window_days=30, as_of_ts=base_ts + 12 * day, code_redos={"14d_pct": 5.0})
+            h7 = rep["design_survival"]["horizons"]["7d"]
+            # Only DEC-001 had a genuine unplanned redo (1/5 = 20%); the 4 others stayed clean despite the bulk chore!
+            self.assertEqual(h7["observed_accepted_decisions"], 5)
+            self.assertEqual(h7["unplanned_redo_count"], 1)
+            self.assertEqual(h7["unplanned_redo_pct"], 20.0)
+            # In-place wording clarification in CONTRACT-001 must NOT trigger a breaking contract edit!
+            self.assertEqual(rep["contract_and_schema_survival"]["breaking_edits_in_window"], 0)
+            self.assertEqual(rep["contract_and_schema_survival"]["horizons"]["7d"]["survival_pct"], 100.0)
+            # Blast radius for DEC-001 (affected_nodes=[core]) must exclude unrelated adapter.py deletions -> 0 LOC (Stage-0 catch!)
+            self.assertEqual(rep["design_redo_blast_radius"]["median_blast_radius_loc"], 0.0)
+            self.assertEqual(rep["design_redo_blast_radius"]["stage0_zero_blast_catches"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
