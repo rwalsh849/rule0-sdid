@@ -13,6 +13,18 @@ Pure Python (`>= 3.12`) standard-library toolkit (`dependencies = []`, `0s` star
 - **Append-Only Experiment Ledger & Split-Leakage Guard (`sdid ledger`, `sdid split-audit`):** Hash-chained JSONL ledger, golden checkpoint vault verification, `env_provenance`, P/R/F1 consistency, and train/val/test group disjointness verification.
 - **Seamless `rule0` Interoperability:** Zero hard dependency on `rule0`; automatically registers `[project.entry-points."rule0.plugins"]` (`sdid = "sdid.rule0_plugin:create_plugin"`) when both packages are installed, and supports zero-install Git submodule loading via `rule0.plugin_modules: [".sdid/sdid/rule0_plugin.py"]`.
 
+## Why Mechanical Specs vs. a Static `DESIGN.md`?
+
+Any fresh design doc helps agents find files faster — **until it rots or leaves contracts in prose**. In a [`64`-run (`32`-pair, `0`-leak) causal ablation](https://github.com/rwalsh849/rule0-poweruser/blob/main/benchmarks/reports/sdid_ablation_v1_report.md) (reproducible via [`benchmarks/sdid_ablation.py`](https://github.com/rwalsh849/rule0-poweruser/blob/main/benchmarks/sdid_ablation.py) in `rwalsh849/rule0-poweruser`), active `sdid` showed five concrete advantages over static prose alone:
+
+- **Executable Contracts Beat Prose:** On schema-contracted API work verified via `spec/schemas/*.schema.json` + `--check-boundary-schemas`, holdout pass rate tripled (`25% → 75%`) while cutting BCU `-31.6%` and wall time `-37.5%`, whereas prose-only key descriptions still suffered naming divergence.
+- **Anti-Rot Longevity:** Across `4` mature repositories, mechanically checked `spec/` (`--check-index-fresh`, `--check-graph-imports`, `--check-module-coverage`, `--check-api-drift`) lifted file-targeting Jaccard (`+14.5%`, `p = 0.0023`) and recall (`+12.6%`, `p = 0.0129`) on every task with **`0` holdout regressions**.
+- **Surgical Graph Slicing (`--context-for`):** Deterministically injects only the owning node, `forbidden_deps`, `HAZ-*`, `anti_specs`, and linked schemas in `0s` — avoiding the context bloat that degrades lower-headroom models on monolithic docs.
+- **Mechanical Verification Catch:** `sdid spec --check` actively flags unlinked `verification_tests` (`[SpecMissingVerificationTest]`), import-boundary violations, and API drift at commit time instead of silently accepting architectural drift.
+- **Explicit Negative Memory (`anti_specs` & `HAZ-*`):** Encodes what previously broke in production and must not be rebuilt (e.g. host memory/cgroup safety invariants), not just what currently exists.
+
+*(Note: the `64`-run study compared `no_sdid` vs. `with_sdid_active`; a follow-up 3-arm benchmark explicitly adding a static `prose_design_doc_only` arm is tracked in [`rwalsh849/rule0-poweruser#9`](https://github.com/rwalsh849/rule0-poweruser/issues/9).)*
+
 ## Quick Start
 
 ```bash
