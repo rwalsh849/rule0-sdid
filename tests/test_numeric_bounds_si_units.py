@@ -387,6 +387,109 @@ class TestNumericBoundsAndSIUnits(unittest.TestCase):
                 drift_viols,
             )
 
+    def test_issue_53_markdown_false_positives_si_suffixes_derived_units_and_ratchet(self) -> None:
+        """Issue #53: hex/prose/math filters, SI-suffixed params, expanded VALID_SI_UNITS, and markdown ratchet."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_robotics_repo(
+                root,
+                enforce_bounds=True,
+                enforce_units=True,
+                schema_props={
+                    "tx_power": {"type": "number", "minimum": -40.0, "maximum": 30.0, "x-si-unit": "dBm"},
+                    "solar_irradiance": {"type": "number", "minimum": 0.0, "maximum": 1400.0, "x-si-unit": "W/m^2"},
+                    "laser_fluence": {"type": "number", "minimum": 0.0, "maximum": 100.0, "x-si-unit": "J/m^2"},
+                    "path_curvature": {"type": "number", "minimum": 0.0, "maximum": 10.0, "x-si-unit": "1/m"},
+                    "ground_sample_dist": {"type": "number", "minimum": 0.001, "maximum": 5.0, "x-si-unit": "m/px"},
+                    "ring_buffer_kb": {"type": "integer", "minimum": 1, "maximum": 1024, "x-si-unit": "KB"},
+                    "cache_cap": {"type": "integer", "minimum": 1, "maximum": 4096, "x-si-unit": "MiB"},
+                    "disk_quota": {"type": "integer", "minimum": 1, "maximum": 512, "x-si-unit": "GB"},
+                },
+                cap_body_extra=(
+                    "Digest: `sha256 = 0c88362b62b1bc82` and hex `mask_hex = 0x1a2b3c4d`.\n"
+                    "Condition: `fallback_val = 0 if degraded else 1` and `retry_opt = 2 or 3`.\n"
+                    "Algebra: `poly_y = 2ax` and `noise_sigma = 3*mu` and `scaled_z = 4 * delta`.\n"
+                    "SI-suffixed params: `lookahead_m = 1.5`, `max_decel_mps2 = 3.5`, "
+                    "`reaction_time_s = 0.35`, `target_speed_mps = 1.6`, `sample_rate_hz = 20`, "
+                    "`tx_gain_dbm = 14.0`, `img_width_px = 1920`, `error_rate_pct = 1.5`, `retry_count = 3`.\n"
+                    "Expanded derived units: `tx_power = 20 dBm`, `flux = 800 W/m^2`, `fluence = 1.2 J/m^2`, "
+                    "`curvature = 0.25 1/m`, `gsd = 0.05 m/px`, `buf = 64 KiB`, `ram = 2 GiB`, `log = 10 MB`.\n"
+                ),
+            )
+            res_clean = validate_spec(root)
+            self.assertTrue(res_clean["ok"], res_clean["errors"])
+
+            # Negative: unrecognized unit on SI-suffixed param MUST still fail closed
+            dec_hdr = (
+                "---\nid: DEC-010\ntitle: Legacy Thresholds\nstatus: accepted\n"
+                "affected_nodes: [motion_ctrl]\ncapabilities: []\n"
+                "evidence_refs: [unit_test]\nreopen_triggers: ['Legacy threshold changes']\n"
+                "anti_specs: ['Never drop unit checks on edited lines']\n"
+                "source_issues: []\nsource_prs: []\n---\n\n"
+            )
+            dec_path = root / "spec" / "decisions" / "DEC-010.md"
+            dec_path.write_text(
+                dec_hdr
+                + "## Context & Evidence\nHistorical accepted decision.\n\n"
+                "## Decision\n"
+                "Legacy bare `legacy_threshold = 42`.\n"
+                "Bad unit on suffixed param `lookahead_m = 1.5 furlongs`.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            res_fail = validate_spec(root)
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(any("legacy_threshold" in e for e in res_fail["errors"]), res_fail["errors"])
+            self.assertTrue(any("furlongs" in e for e in res_fail["errors"]), res_fail["errors"])
+
+            # Brownfield markdown ratchet allows grandfathered DEC-010#legacy_threshold while still rejecting lookahead_m=1.5 furlongs
+            dec_path.write_text(
+                dec_hdr
+                + "## Context & Evidence\nHistorical accepted decision.\n\n"
+                "## Decision\n"
+                "Legacy bare `legacy_threshold = 42`.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "numeric_ratchet.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "bounds_allowlist": [],
+                        "units_allowlist": ["spec/decisions/DEC-010.md#legacy_threshold"],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            cfg_path = root / ".agents" / "sdid.json"
+            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_doc["spec"]["numeric_audit_ratchet"] = "spec/numeric_ratchet.json"
+            cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+
+            self.assertTrue(validate_spec(root)["ok"], validate_spec(root)["errors"])
+            self.assertTrue(compile_index(root)["ok"])
+            _git_init_and_commit(root, "chore: baseline with ratcheted legacy markdown threshold")
+
+            # Editing the ratcheted markdown line in a PR diff strips its ratchet exemption fail-closed!
+            subprocess.run(["git", "-C", str(root), "checkout", "-b", "feat/edit-dec"], check=True, capture_output=True)
+            dec_path.write_text(
+                dec_hdr
+                + "## Context & Evidence\nHistorical accepted decision.\n\n"
+                "## Decision\n"
+                "Legacy bare `legacy_threshold = 99`.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(compile_index(root)["ok"])
+            _git_commit_all(root, "docs(spec): modify ratcheted threshold line without adding unit")
+
+            drift_viols = audit_spec_api_drift(root, base_ref="main")
+            self.assertTrue(
+                any("[SpecLiteralSIUnit]" in v and "legacy_threshold" in v for v in drift_viols),
+                drift_viols,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

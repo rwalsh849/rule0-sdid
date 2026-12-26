@@ -8,6 +8,7 @@ repositories requiring fail-closed numeric bounds and explicit SI units across s
 
 from __future__ import annotations
 
+import difflib
 import json
 import math
 from pathlib import Path
@@ -48,9 +49,23 @@ VALID_SI_UNITS: frozenset[str] = frozenset(
         "T",
         "lm",
         "lx",
-        # Digital / image / signal units
+        # RF / optical / physics derived units
+        "dBm",
+        "W/m^2",
+        "J/m^2",
+        "1/m",
+        "m/px",
+        # Digital / image / signal / storage units
         "px",
         "B",
+        "KB",
+        "MB",
+        "GB",
+        "TB",
+        "KiB",
+        "MiB",
+        "GiB",
+        "TiB",
         "B/s",
         "bps",
         "dB",
@@ -98,7 +113,89 @@ _UNIT_KEYS: Tuple[str, ...] = ("x-si-unit", "unit", "x-si-equivalent")
 # High-precision pattern for explicit `param_name = <number>` declarations in spec markdown
 # (e.g. `timeout = 0.5`, `max_velocity = 12.0 m/s`) that avoids false positives on prose/versions/dates.
 _MD_ASSIGN_RE = re.compile(
-    r"(?:`|\b)([a-z][a-z0-9_]{2,})\s*=\s*([+-]?(?:\d+\.\d+|\d+)(?:[eE][+-]?\d+)?)(?:\s*([A-Za-z%/^0-9*]+))?(?:`|\b)"
+    r"(?:`|\b)([a-z][a-z0-9_]{2,})\s*=\s*([+-]?(?:\d+\.\d+|\d+)(?:[eE][+-]?\d+)?)(?:(\s*)([A-Za-z%/^0-9*]+))?(?:`|\b)"
+)
+_HEX_LITERAL_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
+_HEX_DIGITS_RE = re.compile(r"^[0-9a-fA-F]{6,}$")
+_ALGEBRAIC_VAR_RE = re.compile(r"^[a-z]{1,3}$")
+_PROSE_CONTROL_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "if",
+        "else",
+        "elif",
+        "and",
+        "or",
+        "not",
+        "to",
+        "for",
+        "in",
+        "per",
+        "of",
+        "is",
+        "as",
+        "by",
+        "vs",
+        "when",
+        "where",
+        "with",
+        "from",
+        "then",
+        "than",
+        "while",
+        "until",
+        "unless",
+        "only",
+    }
+)
+# Unambiguous SI / physical / computing parameter name suffixes (longest-first).
+_SI_PARAM_SUFFIXES: Tuple[str, ...] = (
+    "_radps2",
+    "_radps",
+    "_degps",
+    "_mps2",
+    "_degc",
+    "_count",
+    "_ratio",
+    "_bytes",
+    "_mps",
+    "_dbm",
+    "_khz",
+    "_mhz",
+    "_ghz",
+    "_rad",
+    "_deg",
+    "_pct",
+    "_kib",
+    "_mib",
+    "_gib",
+    "_tib",
+    "_bps",
+    "_hz",
+    "_ms",
+    "_us",
+    "_ns",
+    "_kg",
+    "_km",
+    "_cm",
+    "_mm",
+    "_px",
+    "_kb",
+    "_mb",
+    "_gb",
+    "_tb",
+    "_db",
+    "_pa",
+    "_nm",
+    "_lm",
+    "_lx",
+    "_m",
+    "_s",
+    "_v",
+    "_a",
+    "_w",
+    "_j",
+    "_n",
+    "_k",
 )
 _EXEMPT_MD_PARAM_NAMES: frozenset[str] = frozenset(
     {
@@ -199,18 +296,26 @@ def load_numeric_audit_ratchet(
     try:
         rp = resolve_inside_root(str(ratchet_rel), root, field="spec.numeric_audit_ratchet", source="config")
     except SpecGuardError as exc:
-        errors.append(f"[SpecNumericRatchet] {exc}")
+        msg = f"[SpecNumericRatchet] {exc}"
+        if msg not in errors:
+            errors.append(msg)
         return set(), set()
     if not rp.is_file():
-        errors.append(f"[SpecNumericRatchet] Configured ratchet baseline file does not exist: {ratchet_rel!r}")
+        msg = f"[SpecNumericRatchet] Configured ratchet baseline file does not exist: {ratchet_rel!r}"
+        if msg not in errors:
+            errors.append(msg)
         return set(), set()
     try:
         data = json.loads(rp.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        errors.append(f"[SpecNumericRatchet] Failed parsing ratchet file {ratchet_rel!r}: {exc}")
+        msg = f"[SpecNumericRatchet] Failed parsing ratchet file {ratchet_rel!r}: {exc}"
+        if msg not in errors:
+            errors.append(msg)
         return set(), set()
     if not isinstance(data, dict):
-        errors.append(f"[SpecNumericRatchet] Ratchet file {ratchet_rel!r} must contain a JSON object")
+        msg = f"[SpecNumericRatchet] Ratchet file {ratchet_rel!r} must contain a JSON object"
+        if msg not in errors:
+            errors.append(msg)
         return set(), set()
 
     bounds_allow: Set[str] = set()
@@ -218,9 +323,9 @@ def load_numeric_audit_ratchet(
     for field_name, target_set in (("bounds_allowlist", bounds_allow), ("units_allowlist", units_allow)):
         raw_list = data.get(field_name, [])
         if not isinstance(raw_list, list) or not all(isinstance(x, str) and x.strip() for x in raw_list):
-            errors.append(
-                f"[SpecNumericRatchet] {ratchet_rel!r} field {field_name!r} must be a list of non-empty strings"
-            )
+            msg = f"[SpecNumericRatchet] {ratchet_rel!r} field {field_name!r} must be a list of non-empty strings"
+            if msg not in errors:
+                errors.append(msg)
             continue
         target_set.update(x.strip() for x in raw_list)
     return bounds_allow, units_allow
@@ -390,6 +495,65 @@ def audit_schema_numeric_bounds_and_units(
     }
 
 
+def _param_has_si_unit_suffix(param_name: str) -> bool:
+    """Return True when `param_name` ends with an unambiguous SI/physical/computing unit suffix."""
+    low = param_name.lower()
+    return any(low.endswith(sfx) for sfx in _SI_PARAM_SUFFIXES)
+
+
+_ALGEBRAIC_REST_RE = re.compile(r"^\s*\*\s*[A-Za-z_0-9(]")
+
+
+def _should_ignore_md_numeric_match(
+    num_str: str,
+    sep_ws: str,
+    trailing_unit: Optional[str],
+    rest_of_line: str = "",
+) -> bool:
+    """Filter hex/SHA digests, inline prose/control keywords, and algebraic expressions (`rule0-sdid#53`)."""
+    if not trailing_unit:
+        if rest_of_line and _ALGEBRAIC_REST_RE.match(rest_of_line):
+            return True
+        return False
+    if trailing_unit in VALID_SI_UNITS or trailing_unit in LEGACY_NON_SI_UNITS:
+        return False
+    # Algebraic multiplication (e.g. `sigma = 3*mu`, `sigma = 3 * mu`)
+    if trailing_unit.startswith("*"):
+        return True
+    # Inline prose / control keywords (e.g. `x = 0 if ...`, `count = 1 or 2`)
+    if sep_ws and trailing_unit.lower() in _PROSE_CONTROL_KEYWORDS:
+        return True
+    if not sep_ws:
+        combined = f"{num_str}{trailing_unit}"
+        # Hex literals (`0x1a2b3c`) or >=6-char hex/SHA digests starting with digits (`0c88362b...`)
+        if _HEX_LITERAL_RE.fullmatch(combined):
+            return True
+        if _HEX_DIGITS_RE.fullmatch(combined) and any(ch in "abcdefABCDEF" for ch in combined):
+            return True
+        # Compact algebraic coefficient * variable (e.g. `y = 2ax`, `k = 3n`)
+        if _ALGEBRAIC_VAR_RE.fullmatch(trailing_unit):
+            return True
+    return False
+
+
+def _is_md_literal_ratcheted(
+    rel: str,
+    line_no: int,
+    param_name: str,
+    units_allow: Set[str],
+    strict_lines: Optional[Set[int]] = None,
+) -> bool:
+    if not units_allow:
+        return False
+    if strict_lines is not None and line_no in strict_lines:
+        return False
+    return (
+        f"{rel}#{param_name}" in units_allow
+        or f"{rel}:{line_no}#{param_name}" in units_allow
+        or f"{rel}#*" in units_allow
+    )
+
+
 def audit_spec_markdown_numeric_units(
     spec_path: Path,
     repo_root: Path,
@@ -398,6 +562,9 @@ def audit_spec_markdown_numeric_units(
     errors: List[str],
     *,
     enforce_units: Optional[bool] = None,
+    units_allowlist: Optional[Set[str]] = None,
+    strict_lines_by_file: Optional[Mapping[str, Set[int]]] = None,
+    only_strict_lines: bool = False,
 ) -> int:
     """Audit explicit `param = <number>` threshold literals in `spec/` Markdown docs for SI units."""
     do_units = (
@@ -407,6 +574,12 @@ def audit_spec_markdown_numeric_units(
     )
     if not do_units:
         return 0
+
+    if units_allowlist is not None:
+        units_allow = set(units_allowlist)
+    else:
+        ratchet_rel = getattr(cfg.spec, "numeric_audit_ratchet", None)
+        _bounds_allow, units_allow = load_numeric_audit_ratchet(repo_root, ratchet_rel, errors)
 
     checked_docs = 0
     doc_globs = (
@@ -423,6 +596,9 @@ def audit_spec_markdown_numeric_units(
                 resolved_fp, rel = ensure_path_inside_root(fp, repo_root, source=f"{spec_rel}/{subdir}/{fp.name}")
                 raw_text = resolved_fp.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError, SpecGuardError):
+                continue
+            strict_lines = strict_lines_by_file.get(rel) if strict_lines_by_file is not None else None
+            if only_strict_lines and not strict_lines:
                 continue
             checked_docs += 1
 
@@ -443,16 +619,29 @@ def audit_spec_markdown_numeric_units(
                     continue
                 if in_fence or _UNIT_EXEMPT_MARKER_RE.search(line):
                     continue
+                if only_strict_lines and (strict_lines is None or idx not in strict_lines):
+                    continue
                 for m in _MD_ASSIGN_RE.finditer(line):
-                    param_name, num_str, trailing_unit = m.group(1), m.group(2), m.group(3)
+                    param_name = m.group(1)
+                    num_str = m.group(2)
+                    sep_ws = m.group(3) or ""
+                    trailing_unit = m.group(4)
                     if param_name in _EXEMPT_MD_PARAM_NAMES:
                         continue
+                    if _should_ignore_md_numeric_match(num_str, sep_ws, trailing_unit, line[m.end() :]):
+                        continue
                     if not trailing_unit:
+                        if _param_has_si_unit_suffix(param_name):
+                            continue
+                        if _is_md_literal_ratcheted(rel, idx, param_name, units_allow, strict_lines=strict_lines):
+                            continue
                         errors.append(
                             f"[SpecLiteralSIUnit] {rel}:{idx}: numeric threshold `{param_name} = {num_str}` "
                             "is missing an explicit SI unit (e.g. 's', 'm/s', 'Hz', 'count', or mark with 'sdid-unit-ok')"
                         )
                     elif trailing_unit not in VALID_SI_UNITS and trailing_unit not in LEGACY_NON_SI_UNITS:
+                        if _is_md_literal_ratcheted(rel, idx, param_name, units_allow, strict_lines=strict_lines):
+                            continue
                         errors.append(
                             f"[SpecLiteralSIUnit] {rel}:{idx}: numeric threshold `{param_name} = {num_str} {trailing_unit}` "
                             f"uses unrecognized unit {trailing_unit!r}"
@@ -530,6 +719,43 @@ def audit_schema_bounds_api_drift(
             violations,
             strict_keys=modified_strict_keys,
         )
+
+    # Newly added or modified spec Markdown lines also cannot hide behind brownfield units_allowlist!
+    if do_units:
+        md_prefixes = (
+            f"{spec_rel}/capabilities/",
+            f"{spec_rel}/decisions/",
+            f"{spec_rel}/contracts/",
+        )
+        strict_md_lines: Dict[str, Set[int]] = {}
+        for status, old_p, new_p in diff_entries:
+            if status == "D" or not new_p.endswith(".md") or not new_p.startswith(md_prefixes):
+                continue
+            new_md = git_show_fn(root, "HEAD", new_p)
+            if new_md is None:
+                continue
+            old_md = git_show_fn(root, merge_base, old_p) if old_p is not None else ""
+            old_lines = (old_md or "").splitlines()
+            new_lines = new_md.splitlines()
+            changed_nums: Set[int] = set()
+            sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+            for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+                if tag in ("insert", "replace"):
+                    changed_nums.update(range(j1 + 1, j2 + 1))
+            if changed_nums:
+                strict_md_lines[new_p] = changed_nums
+        if strict_md_lines:
+            spec_path = (root / spec_rel).resolve()
+            audit_spec_markdown_numeric_units(
+                spec_path,
+                root,
+                spec_rel,
+                cfg,
+                violations,
+                enforce_units=True,
+                strict_lines_by_file=strict_md_lines,
+                only_strict_lines=True,
+            )
 
     if not changed_bound_keys or has_valid_ack:
         return violations
