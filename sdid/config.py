@@ -40,6 +40,8 @@ DEFAULT_SKIP_DIRS: Tuple[str, ...] = (
 DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS: Tuple[str, ...] = ("**/__init__.py",)
 DEFAULT_SPEC_SOURCE_EXTENSIONS: Tuple[str, ...] = (".py",)
 VALID_SPEC_WORKFLOW_MODES: Tuple[str, ...] = ("iterative", "spec_first")
+VALID_SPEC_INDEX_MODES: Tuple[str, ...] = ("auto", "full", "compact")
+DEFAULT_SPEC_INDEX_MAX_BYTES: int = 24_000
 
 
 class ConfigError(ValueError):
@@ -210,6 +212,8 @@ class SpecConfig:
     enforce_logic_first_decisions: bool = False
     raw_ingest_modules: Tuple[str, ...] = ()
     authoritative_domain_layers: Tuple[str, ...] = ()
+    index_mode: str = "full"
+    index_max_bytes: int = DEFAULT_SPEC_INDEX_MAX_BYTES
 
 
 @dataclass(frozen=True)
@@ -286,6 +290,8 @@ _KNOWN_SPEC_KEYS = frozenset(
         "enforce_logic_first_decisions",
         "raw_ingest_modules",
         "authoritative_domain_layers",
+        "index_mode",
+        "index_max_bytes",
     }
 )
 
@@ -533,6 +539,20 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         enforce_pre_edit_context = _require_bool(
             raw["enforce_pre_edit_context"], "spec.enforce_pre_edit_context"
         )
+    index_mode = (
+        _require_str(raw["index_mode"], "spec.index_mode")
+        if "index_mode" in raw
+        else defaults.index_mode
+    )
+    if index_mode not in VALID_SPEC_INDEX_MODES:
+        raise ConfigError(
+            f"Config field 'spec.index_mode' must be one of {VALID_SPEC_INDEX_MODES}, got {index_mode!r}"
+        )
+    index_max_bytes = (
+        _require_int(raw["index_max_bytes"], "spec.index_max_bytes", minimum=2048)
+        if "index_max_bytes" in raw
+        else defaults.index_max_bytes
+    )
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -619,6 +639,8 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         )
         if "authoritative_domain_layers" in raw
         else defaults.authoritative_domain_layers,
+        index_mode=index_mode,
+        index_max_bytes=index_max_bytes,
     )
 
 

@@ -606,6 +606,49 @@ def advise_leaf_spec_doc_bloat(
     }
 
 
+def advise_spec_index_bloat(
+    repo_root: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    threshold_bytes: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return a read-only `--advise` recommendation when `SPEC_INDEX.md` exceeds `index_max_bytes` (`#50`)."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_threshold = int(cfg.spec.index_max_bytes) if threshold_bytes is None else threshold_bytes
+    if isinstance(eff_threshold, bool) or not isinstance(eff_threshold, int) or eff_threshold <= 0:
+        raise ValueError(f"threshold_bytes must be a positive integer, got {eff_threshold!r}")
+
+    spec_dir = resolve_inside_root(cfg.spec.spec_dir, root, field="spec_dir", source="advise_spec_index_bloat")
+    index_path = spec_dir / "SPEC_INDEX.md"
+    if index_path.is_symlink() or not index_path.is_file():
+        return None
+    resolved_idx = index_path.resolve()
+    try:
+        rel_posix = resolved_idx.relative_to(root).as_posix()
+    except ValueError:
+        return None
+    try:
+        size_bytes = int(resolved_idx.stat().st_size)
+    except OSError:
+        return None
+    if size_bytes <= eff_threshold:
+        return None
+    return {
+        "id": "sdid_spec_index_bloat",
+        "level": 2,
+        "reason": f"{rel_posix} is {size_bytes:,} bytes (exceeds {eff_threshold:,}-byte compact target).",
+        "suggestion": (
+            "Opt into `spec.index_mode: \"auto\"` (or `\"compact\"`) in `.agents/sdid.json` / `plugins.sdid`, "
+            "recompile with `sdid spec --compile-index`, and use `sdid spec --search \"<query>\"` for "
+            "cold-start topic discovery before `--context-for <path_or_id>`."
+        ),
+        "threshold_bytes": eff_threshold,
+        "file": rel_posix,
+        "bytes": size_bytes,
+    }
+
+
 def _is_pre_edit_context_enforced(config: ProjectConfig) -> bool:
     explicit = config.spec.enforce_pre_edit_context
     if explicit is not None:
@@ -982,7 +1025,8 @@ def evaluate_pre_edit_context_gate(
     summary = _format_pre_edit_context_summary(ctx)
     return (
         f"[SpecPreEditContext] Loaded SDID context for {', '.join(mapped)} "
-        f"(session receipt recorded; review invariants and retry):\n{summary}"
+        f"(session receipt recorded; review invariants and retry):\n{summary}\n"
+        "- Tip: for cold-start topic discovery across `spec/`, run `sdid spec --search \"<query>\"` instead of reading full `SPEC_INDEX.md`."
     )
 
 
@@ -1313,6 +1357,9 @@ class SdidPlugin(_Rule0PluginBase):
         leaf_bloat_rec = advise_leaf_spec_doc_bloat(root, config)
         if leaf_bloat_rec is not None:
             recommendations.append(leaf_bloat_rec)
+        index_bloat_rec = advise_spec_index_bloat(root, config)
+        if index_bloat_rec is not None:
+            recommendations.append(index_bloat_rec)
         unspecd_rec = build_spec_first_unspecd_advice(root, config)
         if unspecd_rec is not None:
             recommendations.append(unspecd_rec)

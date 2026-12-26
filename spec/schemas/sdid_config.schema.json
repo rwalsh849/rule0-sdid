@@ -23,7 +23,9 @@
         "external_contracts_lock": { "type": ["string", "null"] },
         "enforce_logic_first_decisions": { "type": "boolean" },
         "raw_ingest_modules": { "type": "array", "items": { "type": "string" } },
-        "authoritative_domain_layers": { "type": "array", "items": { "type": "string" } }
+        "authoritative_domain_layers": { "type": "array", "items": { "type": "string" } },
+        "index_mode": { "type": "string", "enum": ["auto", "full", "compact"] },
+        "index_max_bytes": { "type": "integer", "minimum": 2048 }
       }
     },
     "ledger": {
