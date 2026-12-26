@@ -73,6 +73,11 @@ from sdid._spec_scorecard import (
     build_sdid_scorecard,
     render_sdid_scorecard_markdown,
 )
+from sdid._spec_search import (
+    VALID_SEARCH_KINDS as VALID_SEARCH_KINDS,
+    render_search_markdown,
+    search_spec_corpus,
+)
 from sdid._spec_validators import (
     CAP_REQUIRED_FRONTMATTER_KEYS as CAP_REQUIRED_FRONTMATTER_KEYS,
     CAP_REQUIRED_HEADINGS as CAP_REQUIRED_HEADINGS,
@@ -303,23 +308,35 @@ def compile_index(
     ledger_paths: Sequence[Path | str] = (),
     verify_ledger: bool = False,
     config: Optional[ProjectConfig] = None,
+    index_mode: Optional[str] = None,
+    index_max_bytes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Validate `spec/` and deterministically write `spec/spec_graph.json` and `spec/SPEC_INDEX.md`."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
     validated = validate_spec(
-        repo_root,
+        root,
         spec_dir=spec_dir,
         hazards_dir=hazards_dir,
         ledger_path=ledger_path,
         ledger_paths=ledger_paths,
         verify_ledger=verify_ledger,
-        config=config,
+        config=cfg,
     )
     if not validated["ok"]:
         return {"ok": False, "errors": validated["errors"], "written": []}
 
-    root = Path(repo_root).resolve()
+    eff_index_mode = index_mode if index_mode is not None else cfg.spec.index_mode
+    eff_index_max_bytes = index_max_bytes if index_max_bytes is not None else cfg.spec.index_max_bytes
     spec_path = root / validated["spec_dir"]
-    graph_json, index_md = render_compiled_index(validated)
+    try:
+        graph_json, index_md = render_compiled_index(
+            validated,
+            index_mode=eff_index_mode,
+            index_max_bytes=eff_index_max_bytes,
+        )
+    except SpecGuardError as exc:
+        return {"ok": False, "errors": [f"[CompileIndex] {exc}"], "written": []}
     try:
         graph_out, graph_rel = _ensure_path_inside_root(
             spec_path / "spec_graph.json", root, source=f"{validated['spec_dir']}/spec_graph.json"
@@ -360,24 +377,36 @@ def check_index_fresh(
     verify_ledger: bool = False,
     config: Optional[ProjectConfig] = None,
     use_cache: bool = True,
+    index_mode: Optional[str] = None,
+    index_max_bytes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Fail closed if `spec/spec_graph.json` or `spec/SPEC_INDEX.md` is missing or stale."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
     validated = validate_spec(
-        repo_root,
+        root,
         spec_dir=spec_dir,
         hazards_dir=hazards_dir,
         ledger_path=ledger_path,
         ledger_paths=ledger_paths,
         verify_ledger=verify_ledger,
-        config=config,
+        config=cfg,
         use_cache=use_cache,
     )
     if not validated["ok"]:
         return {"ok": False, "errors": validated["errors"], "stale_files": []}
 
-    root = Path(repo_root).resolve()
+    eff_index_mode = index_mode if index_mode is not None else cfg.spec.index_mode
+    eff_index_max_bytes = index_max_bytes if index_max_bytes is not None else cfg.spec.index_max_bytes
     spec_path = root / validated["spec_dir"]
-    expected_json, expected_md = render_compiled_index(validated)
+    try:
+        expected_json, expected_md = render_compiled_index(
+            validated,
+            index_mode=eff_index_mode,
+            index_max_bytes=eff_index_max_bytes,
+        )
+    except SpecGuardError as exc:
+        return {"ok": False, "errors": [f"[IndexFreshness] {exc}"], "stale_files": []}
 
     errors: List[str] = []
     stale: List[str] = []
@@ -767,6 +796,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compile-index", action="store_true", help="Write spec_graph.json and SPEC_INDEX.md")
     parser.add_argument("--check-index-fresh", action="store_true", help="Verify compiled index files match spec/")
     parser.add_argument(
+        "--index-mode",
+        choices=("auto", "full", "compact"),
+        default=None,
+        help="Override spec.index_mode for --compile-index / --check-index-fresh (auto compacts SPEC_INDEX.md when > spec.index_max_bytes)",
+    )
+    parser.add_argument(
         "--ledger-path",
         action="append",
         default=[],
@@ -824,6 +859,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Render a structured 3-question human-alignment elicitation card for a pending_decision ADR or DEC-* with open_questions",
     )
     parser.add_argument(
+        "--search",
+        type=str,
+        default=None,
+        metavar="QUERY",
+        help="Pure-stdlib BM25F lexical search over SDID specs for cold-start topic discovery (chains into --context-for)",
+    )
+    parser.add_argument(
+        "--search-kind",
+        action="append",
+        default=[],
+        metavar="KIND",
+        help="Filter --search by artifact kind (repeatable or comma-separated: NODE, CAP, DEC, HAZ, CONTRACT, EVAL, ANTI, SCHEMA)",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=8,
+        help="Maximum ranked matches returned by --search (default: 8)",
+    )
+    parser.add_argument(
         "--context-for",
         action="append",
         default=[],
@@ -834,6 +889,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-bodies",
         action="store_true",
         help="With --context-for, also inline Markdown bodies of matched CAP-* and DEC-* files",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="With --context-for, compress settled DEC-* entries to 1-line pointers while pinning hazards, anti-specs, pending decisions, and contracts verbatim",
+    )
+    parser.add_argument(
+        "--budget-bytes",
+        type=int,
+        default=None,
+        help="With --context-for, auto-compact hub-node output when rendered UTF-8 bytes exceed N (integer >= 1024; invariants stay pinned)",
     )
     parser.add_argument(
         "--reopen-triggers",
@@ -1059,6 +1125,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--window-days requires --scorecard")
     if args.window_days is not None and args.window_days < 1:
         parser.error("--window-days must be >= 1")
+    if args.top_k < 1:
+        parser.error("--top-k must be >= 1")
+    if args.budget_bytes is not None and args.budget_bytes < 1024:
+        parser.error("--budget-bytes must be >= 1024")
     validate_snapshot_args(parser, args)
 
     if not any(
@@ -1085,6 +1155,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.verify_spec_version,
             args.export_snapshot,
             args.verify_snapshot_ledger is not None,
+            args.search is not None,
             bool(args.context_for),
             args.reopen_triggers,
             args.stale_decisions,
@@ -1366,6 +1437,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ledger_paths=args.ledger_path,
             verify_ledger=args.verify_ledger,
             config=cfg,
+            index_mode=args.index_mode,
         )
         if not comp["ok"]:
             exit_code = 1
@@ -1387,6 +1459,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             verify_ledger=args.verify_ledger,
             config=cfg,
             use_cache=not args.no_cache,
+            index_mode=args.index_mode,
         )
         if not fresh["ok"]:
             exit_code = 1
@@ -1542,6 +1615,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for err in rt_res["errors"]:
                 print(f"SPEC VIOLATION: {err}")
 
+    if args.search is not None:
+        sr_res = search_spec_corpus(
+            root,
+            args.search,
+            kinds=args.search_kind,
+            top_k=args.top_k,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            config=cfg,
+            validate_spec_fn=validate_spec,
+            use_cache=not args.no_cache,
+        )
+        if not sr_res["ok"]:
+            exit_code = 1
+        if args.json:
+            json_payload["search"] = sr_res
+        elif sr_res["ok"]:
+            print(render_search_markdown(sr_res))
+        else:
+            for err in sr_res["errors"]:
+                print(f"SPEC VIOLATION: {err}")
+
     if args.context_for and not args.reopen_triggers:
         ctx = query_spec_context(
             root,
@@ -1559,10 +1654,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             eff_haz_dir = args.hazards_dir if args.hazards_dir is not None else cfg.spec.hazards_dir
             _record_cli_context_receipts(root, ctx, spec_dir=eff_spec_dir, hazards_dir=eff_haz_dir)
         if args.json:
+            if ctx["ok"] and (args.compact or args.budget_bytes is not None):
+                rendered_md = render_context_markdown(ctx, compact=args.compact, budget_bytes=args.budget_bytes)
+                ctx = dict(
+                    ctx,
+                    compact=bool(args.compact),
+                    budget_bytes=args.budget_bytes,
+                    rendered_bytes=len(rendered_md.encode("utf-8")),
+                    rendered_markdown=rendered_md,
+                )
             json_payload["context_for"] = ctx
         else:
             if ctx["ok"]:
-                print(render_context_markdown(ctx))
+                print(render_context_markdown(ctx, compact=args.compact, budget_bytes=args.budget_bytes))
             else:
                 for err in ctx["errors"]:
                     print(f"SPEC VIOLATION: {err}")

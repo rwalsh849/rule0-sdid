@@ -44,8 +44,10 @@ python3 <rule0>/rule0/spec.py --repo-root . --check --verify-ledger
 python3 <rule0>/rule0/spec.py --repo-root . --compile-index --verify-ledger
 python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger --check-graph-imports --check-module-coverage --pending-decisions
 python3 <rule0>/rule0/spec.py --repo-root . --coverage-report --json
+# Cold-start topic discovery (before you know which file or node owns a topic — never grep across spec/ or read full SPEC_INDEX.md):
+sdid spec --repo-root . --search "<query>" [--search-kind DEC|CAP|HAZ|CONTRACT|ANTI|EVAL] [--top-k 8] [--json]
 # Surgical pre-edit context slice (only owning node, CAP-*, DEC-*, anti_specs, open_questions & forbidden_deps):
-python3 <rule0>/rule0/spec.py --repo-root . --context-for <path_or_id> [--include-bodies] [--json]
+sdid spec --repo-root . --context-for <path_or_id> [--compact] [--budget-bytes 16000] [--include-bodies] [--json]
 ```
 
 *(Configure `spec.spec_dir`, `spec.ledger_paths` — exact paths or globs — `spec.enforce_graph_imports`, `spec.enforce_module_coverage`, `spec.enforce_unique_module_ownership`, `spec.module_coverage_ignore_globs`, and `spec.require_spec_touch_on_new_module` in `.agents/rule0.json`, or pass repeatable `--ledger-path` flags directly; omit `--verify-ledger` only if the repository has no experiment ledger yet and omit `--check-module-coverage` only if brownfield nodes have not yet finished `module_globs` registration.)* Fix all validation errors fail-closed before proceeding.
