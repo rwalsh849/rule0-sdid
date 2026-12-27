@@ -25,7 +25,7 @@ from sdid._spec_yaml import (
     resolve_inside_root,
     validate_tracking_issue,
 )
-from sdid.config import ProjectConfig, SpecConfig, load_config
+from sdid.config import ProjectConfig, SpecConfig, load_config, strip_leading_dot_slash
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SDID_ACK_FILENAME = ".sdid_ack.json"
@@ -150,7 +150,7 @@ def compute_merge_base_diff_sha256(
         "--",
         ".",
     ]
-    for rel in sorted({r.replace("\\", "/").lstrip("./") for r in exclude_relpaths if r}):
+    for rel in sorted({strip_leading_dot_slash(r) for r in exclude_relpaths if r}):
         cmd.append(f":(exclude){rel}")
     try:
         proc = subprocess.run(cmd, capture_output=True, check=False, timeout=30.0)

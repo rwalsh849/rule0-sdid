@@ -15,6 +15,8 @@
     "check_hardcoded_paths_in_src": true,
     "check_runtime_airgap": true,
     "check_subprocess_timeout": true,
+    "check_unsafe_path_strip": true,
+    "cold_audit_policy": "advise",
     "max_module_lines": 2200
   },
   "spec": {
@@ -31,6 +33,7 @@
     "max_test_seconds": 6.0,
     "check_sleep_calls": true,
     "max_sleep_seconds": 0.2,
-    "max_subprocesses_per_test": 12
+    "max_subprocesses_per_test": 12,
+    "mutation_workers": 4
   }
 }

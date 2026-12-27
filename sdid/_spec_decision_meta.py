@@ -72,6 +72,13 @@ _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _GIT_REF_CHECK_TIMEOUT_S = 10.0
 
 
+def _strip_leading_dot_slash(raw: str) -> str:
+    norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _find_gitignored_untracked_relpaths(repo_root: Path, rel_paths: Sequence[str]) -> Set[str]:
     """Return subset of `rel_paths` that match `.gitignore` and are not tracked in Git.
 
@@ -82,7 +89,7 @@ def _find_gitignored_untracked_relpaths(repo_root: Path, rel_paths: Sequence[str
     root = Path(repo_root).resolve()
     if not (root / ".git").exists():
         return set()
-    unique_paths = sorted({p.replace("\\", "/").lstrip("./") for p in rel_paths if p})
+    unique_paths = sorted({_strip_leading_dot_slash(p) for p in rel_paths if p})
     if not unique_paths:
         return set()
     stdin_payload = ("\x00".join(unique_paths) + "\x00").encode("utf-8")
@@ -104,7 +111,7 @@ def _find_gitignored_untracked_relpaths(repo_root: Path, rel_paths: Sequence[str
         sys.stderr.write(f"WARNING: git check-ignore exited {ign_proc.returncode} in {root}: {detail}\n")
         return set()
     ignored = {
-        tok.decode("utf-8", errors="replace").replace("\\", "/").lstrip("./")
+        _strip_leading_dot_slash(tok.decode("utf-8", errors="replace"))
         for tok in ign_proc.stdout.split(b"\x00")
         if tok
     }
@@ -123,7 +130,7 @@ def _find_gitignored_untracked_relpaths(repo_root: Path, rel_paths: Sequence[str
     if ls_proc.returncode != 0:
         return ignored
     tracked = {
-        tok.decode("utf-8", errors="replace").replace("\\", "/").lstrip("./")
+        _strip_leading_dot_slash(tok.decode("utf-8", errors="replace"))
         for tok in ls_proc.stdout.split(b"\x00")
         if tok
     }
@@ -193,7 +200,7 @@ def validate_decision_evidence_refs(
                 try:
                     canon_rel = resolved.relative_to(root_path).as_posix()
                 except ValueError:
-                    canon_rel = rel_target.replace("\\", "/").lstrip("./")
+                    canon_rel = _strip_leading_dot_slash(rel_target)
                 existing_file_refs.append((ref, prefix, canon_rel))
         elif ref.startswith(NON_EMPIRICAL_EVIDENCE_PREFIXES):
             prefix, raw_val = ref.split(":", 1)
