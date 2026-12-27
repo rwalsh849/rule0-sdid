@@ -108,6 +108,7 @@
       ],
       "id": "CAP-002",
       "negative_verification_tests": [
+        "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_requires_fp_error_audit_fail_closed_and_holdout_leak_guard",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_gitignored_untracked_evidence_ref_fails_closed_while_tracked_passes",
@@ -131,13 +132,18 @@
         "rwalsh849/rule0-sdid#37",
         "rwalsh849/rule0-sdid#39",
         "rwalsh849/rule0-sdid#46",
-        "rwalsh849/rule0-sdid#50"
+        "rwalsh849/rule0-sdid#50",
+        "rwalsh849/rule0-sdid#59",
+        "rwalsh849/rule0-sdid#60"
       ],
       "source_prs": [],
       "status": "implemented",
       "tier": "domain",
       "title": "Twin-Loop SDID Validation, Design Development Primitives & Rule0Plugin Adapter",
       "verification_tests": [
+        "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_ml_unmined_fp_gap_and_missing_section7_gates_and_capacity_wall_suppression",
+        "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_numeric_ratchet_burndown_and_empty_suppression",
+        "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_unmapped_sibling_modules_and_wildcard_suppression",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_eval_contract_goal_gap_staleness_and_design_maturity_end_to_end",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_dir_import_leak_guard_dual_profile",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_to_production_distillation_goal_gap_gate",
@@ -267,7 +273,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 14,
+    "issue_count": 16,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -351,6 +357,18 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-sdid#59": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#60": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-sdid#8": {
         "capabilities": [
           "CAP-004"
@@ -376,6 +394,8 @@
       "rwalsh849/rule0-sdid#4",
       "rwalsh849/rule0-sdid#46",
       "rwalsh849/rule0-sdid#50",
+      "rwalsh849/rule0-sdid#59",
+      "rwalsh849/rule0-sdid#60",
       "rwalsh849/rule0-sdid#8"
     ],
     "source_prs": []
