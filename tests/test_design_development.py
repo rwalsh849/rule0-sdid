@@ -866,6 +866,152 @@ class TestTwinLoopDesignDevelopment(unittest.TestCase):
                 grad,
             )
 
+    def test_intra_node_engineering_refactor_passes_while_probe_distillation_fails_closed_issue_78(self) -> None:
+        """Pure intra-node split in an engineering-track node with zero probe_dirs changes passes;
+        distilling/co-modifying probe_dirs fails closed with [SpecDistillationGoalGap] (#78).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=True)
+
+            # Configure an engineering-track node owning a capability with a legitimate
+            # hardware-/field-pending provisional decision (`needs_data`, `best_so_far.status: unverified`).
+            (root / "src" / "app_runtime.py").write_text(
+                "def _helper(val: int) -> int:\n    return val + 1\n\n"
+                "def run_app(val: int) -> int:\n    return _helper(val)\n",
+                encoding="utf-8",
+            )
+            graph_path = root / "spec" / "architecture" / "system_graph.json"
+            graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            graph["nodes"].append(
+                {
+                    "id": "app_runtime",
+                    "name": "App Runtime",
+                    "tier": "service",
+                    "development_track": "engineering",
+                    "purpose": "Runtime coordinator with a pending field-capture decision.",
+                    "depends_on": [],
+                    "forbidden_deps": [],
+                    "capabilities": ["CAP-003"],
+                    "module_globs": ["src/app_runtime.py"],
+                }
+            )
+            graph_path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+
+            (root / "spec" / "capabilities" / "CAP-003.md").write_text(
+                "---\n"
+                "id: CAP-003\n"
+                "title: App Runtime\n"
+                "status: active\n"
+                "owner_node: app_runtime\n"
+                "tier: service\n"
+                "schemas: []\n"
+                "decisions: [DEC-004]\n"
+                "contracts: []\n"
+                "source_issues: [78]\n"
+                "source_prs: []\n"
+                "---\n\n"
+                "## Purpose & Behavior\nCoordinates runtime execution.\n\n"
+                "## Fail-Closed Invariants\n- Rejects invalid inputs.\n\n"
+                "## Abstract Operator Affordances\n- `run_app(val)`.\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "decisions" / "DEC-004.md").write_text(
+                "---\n"
+                "id: DEC-004\n"
+                "title: Field Calibration Threshold\n"
+                "status: provisional\n"
+                "resolution_mode: needs_data\n"
+                "capabilities: [CAP-003]\n"
+                "evidence_refs: [issue:78]\n"
+                "reopen_triggers:\n"
+                "  - 'Field calibration dataset is captured'\n"
+                "anti_specs:\n"
+                "  - 'Never ship uncalibrated field constants'\n"
+                "project_goals:\n"
+                "  - 'recall_at_10 >= 0.85'\n"
+                "best_so_far:\n"
+                "  status: unverified\n"
+                "  notes: 'Awaiting hardware capture'\n"
+                "source_issues: [78]\n"
+                "source_prs: []\n"
+                "---\n\n"
+                "## Context & Evidence\nAwaiting field hardware capture.\n\n"
+                "## Decision\nProvisional until field capture completes.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\n- Never ship uncalibrated field constants.\n",
+                encoding="utf-8",
+            )
+            cfg_path = root / ".agents" / "sdid.json"
+            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_doc["spec"]["workflow_mode"] = "spec_first"
+            cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+            self.assertTrue(compile_index(root)["ok"])
+            _git_init_and_commit(root, "chore: baseline engineering node with needs_data provisional DEC-004")
+
+            # 1. Positive case: pure intra-node split (zero probe_dirs changes) passes all distillation & spec-first gates
+            subprocess.run(["git", "-C", str(root), "checkout", "-b", "refactor/split-app-runtime"], check=True, capture_output=True)
+            (root / "src" / "app_helpers.py").write_text(
+                "def helper(val: int) -> int:\n    return val + 1\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "app_runtime.py").write_text(
+                "from src.app_helpers import helper\n\n"
+                "def run_app(val: int) -> int:\n    return helper(val)\n",
+                encoding="utf-8",
+            )
+            for node in graph["nodes"]:
+                if node["id"] == "app_runtime":
+                    node["module_globs"] = ["src/app_runtime.py", "src/app_helpers.py"]
+            graph_path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+            self.assertTrue(compile_index(root)["ok"])
+            _git_commit_all(root, "refactor: split pure helper out of app_runtime without touching probe_dirs")
+
+            cfg = load_config(root)
+            validated = validate_spec(root)
+            self.assertTrue(validated["ok"], validated["errors"])
+
+            direct_ok = audit_probe_to_production_distillation(
+                root,
+                validated,
+                cfg,
+                diff_entries=[("M", "src/app_runtime.py", "src/app_runtime.py"), ("A", None, "src/app_helpers.py")],
+            )
+            self.assertEqual(direct_ok, [], direct_ok)
+            amend_ok = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertTrue(amend_ok["ok"], amend_ok["errors"])
+            sf_ok = audit_spec_first_diff(root, base_ref="main")
+            self.assertEqual(sf_ok, [], sf_ok)
+
+            # 2. Negative case A: moving/distilling directly from probe_dirs into strict_src_dirs fails closed
+            move_fail = audit_probe_to_production_distillation(
+                root,
+                validated,
+                cfg,
+                diff_entries=[("R100", "probes/sweep_thresholds.py", "src/app_helpers.py")],
+            )
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-004" in e and "unverified" in e for e in move_fail),
+                move_fail,
+            )
+
+            # 3. Negative case B: co-modifying probe_dirs alongside adding a new strict_src_dirs module fails closed
+            (root / "probes" / "sweep_thresholds.py").write_text(
+                "# modified probe\nSCORE = 0.5\n",
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "feat: co-modify probe alongside new engineering module")
+            amend_fail = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertFalse(amend_fail["ok"])
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-004" in e and "unverified" in e for e in amend_fail["errors"]),
+                amend_fail["errors"],
+            )
+            sf_fail = audit_spec_first_diff(root, base_ref="main")
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-004" in e for e in sf_fail),
+                sf_fail,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
