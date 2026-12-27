@@ -35,6 +35,7 @@ from sdid._spec_gaps import (
     advise_prose_code_ref_hygiene,
     advise_spec_backfill_gaps,
     evaluate_read_before_spec_hook,
+    record_spec_command_lookup_from_hook,
 )
 from sdid._spec_parity import parse_test_ref
 from sdid._spec_pr_backstop import audit_spec_first_pr_backstop, resolve_spec_first_diff_base
@@ -1320,6 +1321,10 @@ class SdidPlugin(_Rule0PluginBase):
                 cmd_worktree=cmd_wt,
             )
         config = coerce_project_config(config, hook_root)
+        try:
+            record_spec_command_lookup_from_hook(payload, hook_root=hook_root, config=config)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"WARNING: sdid spec-command lookup stamp skipped: {exc}\n")
         issue_targets = payload.get("_rule0_issue_create_targets")
         targets_seq: Sequence[str] = issue_targets if isinstance(issue_targets, (list, tuple)) else ()
         reason = evaluate_pre_edit_context_gate(

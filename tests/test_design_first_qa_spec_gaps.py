@@ -279,7 +279,7 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
             )
 
             # Also verify SdidPlugin.on_read_tool_use & on_pre_tool_use read passthrough never block
-            # (First confirm recent CLI --search suppresses live read hook, then clear CLI lookup state to verify fresh-session advisory)
+            # (Unrelated CLI search without --session-id does NOT leak across sessions!)
             payload_plugin = {
                 "hookEventName": "PreToolUse",
                 "conversationId": "conv-plugin-check",
@@ -288,8 +288,6 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
                 "_rule0_repo_root": str(root),
                 "_rule0_cmd_worktree": str(root),
             }
-            self.assertIsNone(plugin.on_read_tool_use(root, cfg, payload_plugin))
-            (root / ".git" / "rule0_spec_lookup_cli.json").unlink(missing_ok=True)
             plugin_res = plugin.on_read_tool_use(root, cfg, payload_plugin)
             self.assertIsNotNone(plugin_res)
             assert plugin_res is not None
@@ -489,12 +487,16 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
             self.assertEqual(len(miss_events), 1)
             self.assertEqual(miss_events[0]["node_id"], "auth_core")
 
-            # P1 #1: CLI --search suppresses subsequent read-before-spec hook in real conversationId sessions (within TTL)
-            # and expires cleanly once outside TTL!
+            # P1 #1 (clean per-session fix, zero TTL file):
+            # (a) CLI --search --session-id suppresses ONLY that exact session (never another parallel tab!)
             now_live = datetime.now(timezone.utc)
-            payload_session = {
+            rc_sid, _osid, esid = _run_spec_cli(
+                ["--repo-root", str(root), "--search", "token verification", "--session-id", "sess-tab-a", "--json"]
+            )
+            self.assertEqual(rc_sid, 0, esid)
+            payload_tab_a = {
                 "hookEventName": "PreToolUse",
-                "conversationId": "real-claude-session-99",
+                "conversationId": "sess-tab-a",
                 "toolCall": {"name": "Read", "args": {"file_path": str(root / "src" / "auth.py")}},
                 "_rule0_hook_root": str(root),
                 "_rule0_repo_root": str(root),
@@ -502,30 +504,103 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
             }
             self.assertIsNone(
                 evaluate_read_before_spec_hook(
-                    payload_session,
+                    payload_tab_a, repo_root=root, hook_root=root, config=cfg, cmd_worktree=root, now=now_live
+                )
+            )
+            # Parallel tab B is completely unaffected (strict per-session isolation!)
+            payload_tab_b = {**payload_tab_a, "conversationId": "sess-tab-b"}
+            adv_tab_b = evaluate_read_before_spec_hook(
+                payload_tab_b, repo_root=root, hook_root=root, config=cfg, cmd_worktree=root, now=now_live
+            )
+            self.assertIsNotNone(adv_tab_b)
+            assert adv_tab_b is not None
+            self.assertEqual(adv_tab_b["decision"], "allow")
+
+            # (b) PreToolUse on Bash/run_command running `sdid spec --search` stamps that exact Claude Code / Antigravity session!
+            plugin_inst = SdidPlugin()
+            plugin_inst.on_pre_tool_use(
+                root,
+                cfg,
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "sess-claude-bash",
+                    "toolCall": {
+                        "name": "Bash",
+                        "args": {"CommandLine": "sdid spec --repo-root . --search 'token verification'"},
+                    },
+                    "_rule0_hook_root": str(root),
+                    "_rule0_repo_root": str(root),
+                    "_rule0_cmd_worktree": str(root),
+                },
+            )
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {**payload_tab_a, "conversationId": "sess-claude-bash"},
                     repo_root=root,
                     hook_root=root,
                     config=cfg,
                     cmd_worktree=root,
-                    now=now_live + timedelta(seconds=60),
+                    now=now_live,
                 )
             )
-            # After CLI TTL (1800s) expires, a fresh session gets advised again
-            adv_expired = evaluate_read_before_spec_hook(
-                payload_session,
-                repo_root=root,
-                hook_root=root,
-                config=cfg,
-                cmd_worktree=root,
-                now=now_live + timedelta(seconds=3600),
+
+            # (c) Direct Read into `spec/` marks that exact session as having consulted `spec/`!
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "sess-direct-spec-read",
+                        "toolCall": {"name": "Read", "args": {"file_path": str(root / "spec" / "capabilities" / "CAP-001.md")}},
+                        "_rule0_hook_root": str(root),
+                        "_rule0_repo_root": str(root),
+                        "_rule0_cmd_worktree": str(root),
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                    now=now_live,
+                )
             )
-            self.assertIsNotNone(adv_expired)
-            assert adv_expired is not None
-            self.assertEqual(adv_expired["decision"], "allow")
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {**payload_tab_a, "conversationId": "sess-direct-spec-read"},
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                    now=now_live,
+                )
+            )
+
+            # (d) Antigravity env var ANTIGRAVITY_CONVERSATION_ID is picked up automatically by CLI `--search`
+            import os
+            prev_agy = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "sess-agy-env"
+            try:
+                rc_env, _oenv, eenv = _run_spec_cli(
+                    ["--repo-root", str(root), "--search", "token verification", "--json"]
+                )
+                self.assertEqual(rc_env, 0, eenv)
+            finally:
+                if prev_agy is None:
+                    os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+                else:
+                    os.environ["ANTIGRAVITY_CONVERSATION_ID"] = prev_agy
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {**payload_tab_a, "conversationId": "sess-agy-env"},
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                    now=now_live,
+                )
+            )
 
             # P1 #4: Embedded NUL in artifactDirectoryPath & invalid plugins.sdid stay strictly non-blocking
             bad_nul_payload = {
-                **payload_session,
+                **payload_tab_a,
                 "conversationId": "conv-nul",
                 "artifactDirectoryPath": "/tmp/bad\x00dir",
             }
@@ -546,7 +621,7 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
 
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                res_bad_cfg = SdidPlugin().on_read_tool_use(root, _BadPluginConfig(), payload_session)
+                res_bad_cfg = SdidPlugin().on_read_tool_use(root, _BadPluginConfig(), payload_tab_a)
             self.assertIsNone(res_bad_cfg)
             self.assertIn("WARNING:", err_buf.getvalue())
 
