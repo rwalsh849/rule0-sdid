@@ -369,7 +369,14 @@ class TestPreEditContextReceipts(unittest.TestCase):
             self.assertIsNone(_gate("src/shared/bridge.py", "conv-multi", art_dir))
             self.assertIsNone(_gate("src/b/one.py", "conv-multi", art_dir))
 
-            # 2. Unmapped file under strict_src_dirs ALWAYS fails closed with [SpecUnmappedTarget]
+            # 2. Unmapped file under strict_src_dirs ALWAYS fails closed with [SpecUnmappedTarget],
+            # even if a stale/poisoned receipt explicitly lists the unmapped path
+            fp = compute_spec_fingerprint(root, spec_dir="spec", hazards_dir=None)
+            merge_and_save_context_receipts(
+                art_dir / "scratch" / "rule0_context_receipts.json",
+                fp,
+                paths=["src/orphan.py"],
+            )
             for _ in range(2):
                 unmapped = _gate("src/orphan.py", "conv-multi", art_dir)
                 self.assertIsNotNone(unmapped)
@@ -387,7 +394,6 @@ class TestPreEditContextReceipts(unittest.TestCase):
             self.assertIn("[SpecPreEditContext]", partial_deny)
 
             # 4. Legacy v1 receipt (paths only, no nodes key) loads cleanly for that path & still gates siblings
-            fp = compute_spec_fingerprint(root, spec_dir="spec", hazards_dir=None)
             legacy_art = Path(tmp) / "legacy_art"
             legacy_receipt = legacy_art / "scratch" / "rule0_context_receipts.json"
             _write_file(
@@ -412,7 +418,7 @@ class TestPreEditContextReceipts(unittest.TestCase):
             self.assertIn("src/a/one.py", repaired_paths)
             self.assertIn("node_a", repaired_nodes)
 
-            # 6. Symlinked context receipt file fails closed on POSIX
+            # 6. Symlinked context receipt file and symlinked lockfile fail closed on POSIX
             if os.name != "nt":
                 sym_art = Path(tmp) / "sym_art"
                 (sym_art / "scratch").mkdir(parents=True, exist_ok=True)
@@ -428,6 +434,14 @@ class TestPreEditContextReceipts(unittest.TestCase):
                 # Direct merge helper must also refuse symlink target without mutating decoy
                 merge_and_save_context_receipts(sym_receipt, fp, paths=["src/a/one.py"], nodes=["node_a"])
                 self.assertEqual(decoy.read_text(encoding="utf-8"), "{}")
+
+                # Symlinked .lock file refuses unlocked write without creating receipt
+                lock_sym_dir = Path(tmp) / "lock_sym_art" / "scratch"
+                lock_sym_dir.mkdir(parents=True, exist_ok=True)
+                lock_sym_receipt = lock_sym_dir / "rule0_context_receipts.json"
+                os.symlink(decoy, lock_sym_dir / "rule0_context_receipts.json.lock")
+                merge_and_save_context_receipts(lock_sym_receipt, fp, paths=["src/a/one.py"], nodes=["node_a"])
+                self.assertFalse(lock_sym_receipt.exists())
 
 
 if __name__ == "__main__":

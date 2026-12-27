@@ -957,6 +957,16 @@ def evaluate_pre_edit_context_gate(
     if not scoped_targets:
         return None
 
+    # Fail closed on unmapped targets BEFORE consulting any receipt cache so a stale/poisoned
+    # path receipt can never bypass [SpecUnmappedTarget].
+    unmapped = [rel for rel, matched_nodes in scoped_targets if not matched_nodes]
+    if unmapped:
+        return (
+            f"[SpecUnmappedTarget] Target(s) {', '.join(unmapped)} match 0 nodes in "
+            f"{spec_rel}/architecture/system_graph.json. Map each production module in system_graph.json "
+            "(and land its Stage-1 spec in spec_first mode) before editing."
+        )
+
     conv_id = str(payload.get("conversationId") or "").strip()
     artifact_dir = payload.get("artifactDirectoryPath")
     try:
@@ -973,14 +983,14 @@ def evaluate_pre_edit_context_gate(
         cli_paths, cli_nodes = load_context_receipts(common_git / "rule0_context_receipts_cli.json", fingerprint)
 
     def _is_target_cached(rel: str, matched_nodes: Tuple[str, ...]) -> bool:
+        if not matched_nodes:
+            return False
         if session_paths.get(rel) == fingerprint or cli_paths.get(rel) == fingerprint:
             return True
-        if matched_nodes and all(
+        return all(
             session_nodes.get(nid) == fingerprint or cli_nodes.get(nid) == fingerprint
             for nid in matched_nodes
-        ):
-            return True
-        return False
+        )
 
     uncached: List[Tuple[str, Tuple[str, ...]]] = [
         (rel, matched_nodes)
@@ -989,14 +999,6 @@ def evaluate_pre_edit_context_gate(
     ]
     if not uncached:
         return None
-
-    unmapped = [rel for rel, matched_nodes in uncached if not matched_nodes]
-    if unmapped:
-        return (
-            f"[SpecUnmappedTarget] Target(s) {', '.join(unmapped)} match 0 nodes in "
-            f"{spec_rel}/architecture/system_graph.json. Map each production module in system_graph.json "
-            "(and land its Stage-1 spec in spec_first mode) before editing."
-        )
 
     mapped = [rel for rel, _matched_nodes in uncached]
     mapped_nodes = sorted({nid for _rel, mnodes in uncached for nid in mnodes})

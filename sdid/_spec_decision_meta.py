@@ -12,9 +12,11 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import uuid
 
@@ -743,12 +745,11 @@ def _is_symlink_or_junction(path: Path) -> bool:
 
 @contextmanager
 def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
-    """Best-effort cross-platform advisory lock around read-merge-write of context receipts."""
-    if _fcntl is None and _msvcrt is None:
-        yield
-        return
+    """Cross-platform advisory lock around read/merge/write of context receipts."""
     lock_path = receipt_path.with_name(f"{receipt_path.name}.lock")
-    if _is_symlink_or_junction(lock_path):
+    if _is_symlink_or_junction(lock_path) or _is_symlink_or_junction(receipt_path.parent):
+        raise OSError(f"Refusing symlinked context receipt lock path: {lock_path}")
+    if _fcntl is None and _msvcrt is None:
         yield
         return
     fd: Optional[int] = None
@@ -765,11 +766,13 @@ def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
             locked_windows = True
     except OSError:
         if fd is not None:
+            close_fd = fd
+            fd = None
             try:
-                os.close(fd)
+                os.close(close_fd)
             except OSError:
                 pass
-            fd = None
+        raise
     try:
         yield
     finally:
@@ -785,21 +788,37 @@ def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
                     _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
+            close_fd = fd
+            fd = None
             try:
-                os.close(fd)
+                os.close(close_fd)
             except OSError:
                 pass
 
 
-def load_context_receipts(
+def _load_context_receipts_unlocked(
     receipt_path: Path,
     expected_fingerprint: str,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Load `(paths_map, nodes_map)` from a context receipt file for `expected_fingerprint`."""
-    if not receipt_path.is_file() or _is_symlink_or_junction(receipt_path):
+    """Read `(paths_map, nodes_map)` without acquiring the advisory lock (caller holds lock or read-only)."""
+    if _is_symlink_or_junction(receipt_path) or _is_symlink_or_junction(receipt_path.parent):
+        return {}, {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(receipt_path), flags)
+    except FileNotFoundError:
+        return {}, {}
+    except OSError as exc:
+        sys.stderr.write(f"WARNING: ignoring unreadable context receipt {receipt_path}: {exc}\n")
         return {}, {}
     try:
-        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return {}, {}
+        with os.fdopen(fd, "rb") as fh:
+            raw_bytes = fh.read()
+        doc = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"WARNING: ignoring corrupt context receipt {receipt_path}: {exc}\n")
         return {}, {}
@@ -818,6 +837,23 @@ def load_context_receipts(
             if isinstance(k, str) and k.strip() and isinstance(v, str) and v == expected_fingerprint:
                 nodes_out[k.strip()] = v
     return paths_out, nodes_out
+
+
+def load_context_receipts(
+    receipt_path: Path,
+    expected_fingerprint: str,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Load `(paths_map, nodes_map)` from a context receipt file for `expected_fingerprint`."""
+    if _is_symlink_or_junction(receipt_path) or _is_symlink_or_junction(receipt_path.parent):
+        return {}, {}
+    if not receipt_path.exists():
+        return {}, {}
+    try:
+        with _lock_receipt_file(receipt_path):
+            return _load_context_receipts_unlocked(receipt_path, expected_fingerprint)
+    except OSError as exc:
+        sys.stderr.write(f"WARNING: ignoring unreadable context receipt {receipt_path}: {exc}\n")
+        return {}, {}
 
 
 def merge_and_save_context_receipts(
@@ -839,7 +875,7 @@ def merge_and_save_context_receipts(
         with _lock_receipt_file(receipt_path):
             if _is_symlink_or_junction(receipt_path):
                 return
-            paths_map, nodes_map = load_context_receipts(receipt_path, fingerprint)
+            paths_map, nodes_map = _load_context_receipts_unlocked(receipt_path, fingerprint)
             for p in norm_paths:
                 paths_map[p] = fingerprint
             for n in norm_nodes:
@@ -854,23 +890,30 @@ def merge_and_save_context_receipts(
             tmp = receipt_path.with_name(
                 f"{receipt_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
             )
-            fd: Optional[int] = None
             try:
-                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                flags = (
+                    os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_WRONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_BINARY", 0)
+                )
                 fd = os.open(str(tmp), flags, 0o600)
-                os.write(fd, payload)
-                os.close(fd)
-                fd = None
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+                    fh.flush()
                 if _is_symlink_or_junction(receipt_path):
                     tmp.unlink(missing_ok=True)
                     return
-                os.replace(tmp, receipt_path)
-            except BaseException:
-                if fd is not None:
+                for attempt in range(5):
                     try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                        os.replace(tmp, receipt_path)
+                        break
+                    except PermissionError:
+                        if attempt >= 4:
+                            raise
+                        time.sleep(0.01 * (attempt + 1))
+            except BaseException:
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
@@ -933,11 +976,13 @@ def record_cli_context_receipts(
     for entry in ctx.get("targets") or ():
         if not isinstance(entry, Mapping):
             continue
-        norm = entry.get("normalized") or entry.get("target")
-        if isinstance(norm, str) and norm.strip():
-            cli_paths.append(norm.strip().replace("\\", "/"))
-        # Only cache full-node receipts when the query actually loaded the node's full capability/invariant slice.
-        if entry.get("matched_by") in ("node_id", "module_glob"):
+        matched_by = entry.get("matched_by")
+        # Only cache paths/nodes when the query resolved a mapped module or full node slice.
+        if matched_by == "module_glob":
+            norm = entry.get("normalized") or entry.get("target")
+            if isinstance(norm, str) and norm.strip():
+                cli_paths.append(norm.strip().replace("\\", "/"))
+        if matched_by in ("node_id", "module_glob"):
             for nid in entry.get("matches") or ():
                 if isinstance(nid, str) and nid.strip():
                     cli_nodes.append(nid.strip())
