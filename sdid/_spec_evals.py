@@ -2055,7 +2055,7 @@ def audit_probe_to_production_distillation(
     *,
     diff_entries: Sequence[Tuple[str, Optional[str], str]],
 ) -> List[str]:
-    """Fail closed with `[SpecDistillationGoalGap]` when new `strict_src_dirs` modules land while linked `EVAL-*`/`project_goals` are unmet or unverified."""
+    """Fail closed with `[SpecDistillationGoalGap]` when probe-related `strict_src_dirs` modules land while linked `EVAL-*`/`project_goals` are unmet or unverified."""
     probe_dirs = tuple(getattr(cfg.spec, "probe_dirs", ()))
     strict_prefixes = tuple(str(d).replace("\\", "/").strip("/") for d in cfg.rule0.strict_src_dirs if str(d).strip())
     source_exts = {ext.lower() for ext in cfg.spec.source_extensions}
@@ -2116,15 +2116,13 @@ def audit_probe_to_production_distillation(
     violations: List[str] = list(ledger_errors)
     checked_pairs: Set[Tuple[str, str]] = set()
     for rel_p, probe_related in candidate_new_modules:
+        # Gate only probe-to-production distillation (`from_probe` or `diff_touches_probe`, #78).
+        if not probe_related:
+            continue
         owning_nodes = sorted(
             nid for nid, globs in node_globs.items() if any(match_module_glob(rel_p, g) for g in globs)
         )
         for nid in owning_nodes:
-            track = str(nodes_by_id[nid].get("development_track") or "engineering").strip()
-            # Gate engineering-track nodes whenever probe_dirs or DD goals are active,
-            # and gate research-track nodes whenever the diff directly distills/co-modifies probe_dirs.
-            if track == "research" and not probe_related:
-                continue
             _caps, owned_decs = _node_owned_caps_and_decs(nid, nodes_by_id, caps_by_id, decs_by_id)
             for did in owned_decs:
                 if (rel_p, did) in checked_pairs:
