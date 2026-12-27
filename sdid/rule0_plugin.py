@@ -24,6 +24,11 @@ _SDID_PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
 if _SDID_PACKAGE_PARENT not in sys.path:
     sys.path.insert(0, _SDID_PACKAGE_PARENT)
 
+from sdid._spec_advise import (
+    advise_ml_eval_gates_and_fp_gaps,
+    advise_numeric_ratchet_burndown,
+    advise_unmapped_sibling_modules,
+)
 from sdid._spec_brownfield import build_spec_first_unspecd_advice
 from sdid._spec_parity import parse_test_ref
 from sdid._spec_pr_backstop import audit_spec_first_pr_backstop, resolve_spec_first_diff_base
@@ -1363,6 +1368,12 @@ class SdidPlugin(_Rule0PluginBase):
         unspecd_rec = build_spec_first_unspecd_advice(root, config)
         if unspecd_rec is not None:
             recommendations.append(unspecd_rec)
+        ratchet_rec = advise_numeric_ratchet_burndown(root, config)
+        if ratchet_rec is not None:
+            recommendations.append(ratchet_rec)
+        sibling_rec = advise_unmapped_sibling_modules(root, config)
+        if sibling_rec is not None:
+            recommendations.append(sibling_rec)
 
         discovered_ledgers = discover_ledger_files(root, config)
         if discovered_ledgers:
@@ -1441,6 +1452,14 @@ class SdidPlugin(_Rule0PluginBase):
                                 "suggestion": "Halt sequential Tier 2 patching and evaluate a Tier 3 clean retrain or architectural pivot (`sdid spec --repo-root . --hill-climb`).",
                             }
                         )
+                    recommendations.extend(advise_ml_eval_gates_and_fp_gaps(hc, val_hc))
+        elif spec_dir.is_dir() and (spec_dir / "evals").is_dir():
+            from sdid._spec_evals import analyze_hill_climbing
+
+            val_hc = validate_spec(root, spec_dir=config.spec.spec_dir, config=config)
+            if val_hc.get("ok"):
+                hc = analyze_hill_climbing(root, val_hc, config)
+                recommendations.extend(advise_ml_eval_gates_and_fp_gaps(hc, val_hc))
         return recommendations
 
     def on_discover_mutation_tests(

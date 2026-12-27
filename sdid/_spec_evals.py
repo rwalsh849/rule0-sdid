@@ -374,6 +374,13 @@ def validate_evals(
             else:
                 errors.append(f"[Evals] {rel}: requires_hard_negative_audit must be boolean when provided")
 
+        requires_fp_error_audit: Optional[bool] = None
+        if "requires_fp_error_audit" in fm and fm["requires_fp_error_audit"] is not None:
+            if isinstance(fm["requires_fp_error_audit"], bool):
+                requires_fp_error_audit = fm["requires_fp_error_audit"]
+            else:
+                errors.append(f"[Evals] {rel}: requires_fp_error_audit must be boolean when provided")
+
         reject_noop_warmstart_export: Optional[bool] = None
         if "reject_noop_warmstart_export" in fm and fm["reject_noop_warmstart_export"] is not None:
             if isinstance(fm["reject_noop_warmstart_export"], bool):
@@ -475,6 +482,8 @@ def validate_evals(
             ev_entry["max_anchor_regression"] = max_anchor_regression
         if requires_hard_negative_audit is not None:
             ev_entry["requires_hard_negative_audit"] = requires_hard_negative_audit
+        if requires_fp_error_audit is not None:
+            ev_entry["requires_fp_error_audit"] = requires_fp_error_audit
         if reject_noop_warmstart_export is not None:
             ev_entry["reject_noop_warmstart_export"] = reject_noop_warmstart_export
         if selection_metric_allowlist is not None:
@@ -1341,6 +1350,7 @@ def analyze_hill_climbing(
 ) -> Dict[str, Any]:
     """Mechanically evaluate Design Development hill-climbing tracks against configured ledgers."""
     from sdid._ledger_hill_climb import check_selection_metric_alignment, check_warmstart_noop_export
+    from sdid._spec_advise import detect_unmined_fp_gap_for_track, row_has_valid_fp_error_audit, track_has_warmstart_runs
     from sdid.split_audit import verify_hard_negative_audit_block, verify_split_audit_block
 
     if isinstance(stagnation_threshold, bool) or not isinstance(stagnation_threshold, int) or stagnation_threshold < 1:
@@ -1371,6 +1381,7 @@ def analyze_hill_climbing(
         "hard_negative_audit_failures": 0,
         "warmstart_noop_warnings": 0,
         "selection_metric_warnings": 0,
+        "unmined_fp_gap_advisories": 0,
     }
 
     for did, dec in sorted(decs_by_id.items()):
@@ -1393,6 +1404,8 @@ def analyze_hill_climbing(
         goals = list(dec.get("project_goals") or ())
         requires_split_audit = bool(ev.get("requires_split_audit")) if ev else False
         requires_hn_audit = bool(ev.get("requires_hard_negative_audit")) if ev else False
+        requires_fp_audit = bool(ev.get("requires_fp_error_audit")) if ev else False
+        eval_kind = str(ev.get("eval_kind") or "") if ev else None
         reject_noop_warmstart = bool(ev.get("reject_noop_warmstart_export")) if ev else False
         sel_allowlist = list(ev.get("selection_metric_allowlist") or ()) if ev else []
         primary_metric = str(ev.get("primary_metric") or "").strip() if ev else ""
@@ -1593,6 +1606,8 @@ def analyze_hill_climbing(
 
             if reject_noop_warmstart and cand_rid in warmstart_noop_rids:
                 block_reasons.append("warmstart_noop_epoch0")
+            if requires_fp_audit and not row_has_valid_fp_error_audit(cand):
+                block_reasons.append("missing_or_invalid_fp_error_audit")
 
             if res_mode == "auto_by_metric" and grounding in WEAK_RELEASE_GROUNDING:
                 block_reasons.append("weak_evaluator_grounding")
@@ -1652,6 +1667,15 @@ def analyze_hill_climbing(
         counts["warmstart_noop_warnings"] += len(track_warmstart_warnings)
         counts["selection_metric_warnings"] += len(track_selection_warnings)
 
+        unmined_fp_gap_advisory = detect_unmined_fp_gap_for_track(
+            decision_id=did, eval_ref=eval_ref, eval_kind=eval_kind, goal_state=goal_state,
+            champ_goal_gaps=champ_goal_gaps, hn_metrics=hn_metrics, champion_run=champion_run,
+            candidate_slice=candidate_slice, capacity_wall_warning=capacity_wall_warning,
+        )
+        if unmined_fp_gap_advisory is not None:
+            counts["unmined_fp_gap_advisories"] += 1
+        has_warmstart_runs = track_has_warmstart_runs(track_rows)
+
         tracks.append(
             {
                 "decision_id": did,
@@ -1659,11 +1683,15 @@ def analyze_hill_climbing(
                 "status": dec.get("status", "provisional"),
                 "resolution_mode": res_mode,
                 "eval_ref": eval_ref,
+                "eval_kind": eval_kind,
                 "eval_suite": ev.get("eval_suite") if ev else None,
                 "grounding": grounding,
                 "requires_split_audit": requires_split_audit,
                 "requires_hard_negative_audit": requires_hn_audit,
+                "requires_fp_error_audit": requires_fp_audit,
                 "reject_noop_warmstart_export": reject_noop_warmstart,
+                "has_warmstart_runs": has_warmstart_runs,
+                "unmined_fp_gap_advisory": unmined_fp_gap_advisory,
                 "selection_metric_allowlist": sel_allowlist,
                 "hard_negative_metrics": hn_metrics,
                 "positive_anchor_metrics": anchor_metrics,
@@ -1750,6 +1778,8 @@ def render_hill_climbing_markdown(report: Mapping[str, Any]) -> str:
             lines.append(f"  - Advisory: {ws.get('message') or ws}")
         for sm in tr.get("selection_metric_warnings") or ():
             lines.append(f"  - Advisory: {sm.get('message') or sm}")
+        if tr.get("unmined_fp_gap_advisory"):
+            lines.append(f"  - Advisory: {tr['unmined_fp_gap_advisory'].get('message')}")
     return "\n".join(lines).rstrip() + "\n"
 
 

@@ -53,6 +53,7 @@ from sdid._spec_diff_audits import (
     audit_spec_api_drift_impl,
     audit_spec_first_diff_impl,
 )
+from sdid._spec_advise import validate_eval_fp_error_audits
 from sdid._spec_evals import (
     analyze_design_maturity,
     analyze_hill_climbing,
@@ -254,6 +255,14 @@ def validate_spec(
         else:
             warnings.extend(tier_inversion_findings)
     validate_eval_warmstart_exports(
+        root,
+        decs,
+        evals,
+        cfg,
+        errors,
+        explicit_ledger_files=ledger_files,
+    )
+    validate_eval_fp_error_audits(
         root,
         decs,
         evals,
