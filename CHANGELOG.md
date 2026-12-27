@@ -2,6 +2,32 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.12.0 (2026-12-27)
+
+Minor feature & reliability release introducing atomic locked node-level `[SpecPreEditContext]` receipts (`#68`), opt-in fail-closed prose code-reference & leaf-doc bloat policies (`#70`, `#72`), high-precision `cold_start_read` vs. `post_spec_fallback_read` telemetry with `--ack-gaps` watermarks and weekly scorecard self-sufficiency budgets (`#71`), retired-decision `[CrossLink]` support (Options A & B) with dead-link, co-amendment, and companion `-REF.md` coverage checks (`#73`), and diff-bound editorial hygiene amendment manifests with fence-aware H2 anti-spec tamper protection (`#74`).
+
+### Added & Fixed
+- **Atomic Locked Node-Level `[SpecPreEditContext]` Receipts (`sdid/_spec_decision_meta.py`, `sdid/rule0_plugin.py`, `tests/test_pre_edit_context_receipts.py` — PR #69, closes #68):**
+  - Replaced unlocked per-file receipt writes with cross-platform advisory-locked (`fcntl.flock` / `msvcrt.locking`) atomic read-merge-write (`load_context_receipts()`, `merge_and_save_context_receipts()`), preventing concurrent parallel `edit_file` hooks from clobbering sibling receipts.
+  - Added `spec_fingerprint`-bound owning-SDID-node receipt caching (backwards-compatible `schema_version: 1` JSON with `paths` + `nodes`) across session hooks and `sdid spec --context-for <path_or_node>` CLI pre-warming, while requiring all owning nodes on multi-owner files, refusing symlinks/junctions, and always checking `[SpecUnmappedTarget]` before consulting the cache.
+- **Fail-Closed Prose Code-Ref Hygiene & Leaf-Doc Bloat Policies (`sdid/config.py`, `sdid/_spec_gaps.py`, `sdid/_spec_validators.py`, `sdid/spec.py`, `sdid/rule0_plugin.py` — PR #75, closes #70, #72):**
+  - Added `prose_code_ref_hygiene_policy` (`"off" | "advise" | "enforce"`, backwards-compatible with legacy `prose_code_ref_hygiene: true` → `"advise"`), `max_prose_code_refs_per_doc` (default `2`), `--check-prose-code-ref-hygiene`, wildcard `strict_src_dirs` glob matching in prose (including emphasized globs), and explicit `## Anti-Specs (Do Not Rebuild)` scanning + guidance.
+  - Added `leaf_doc_max_bytes_policy` (`"off" | "advise" | "enforce"`, default `"advise"`), `leaf_doc_max_bytes` (default `16384`), and `--check-leaf-doc-size`, wired into `sdid spec --check`, `SdidPlugin.on_verify()`, and `SdidPlugin.on_check_diff()` while excluding `spec/references/*-REF.md`.
+- **Spec-Gap Signal Split, `--ack-gaps` Watermarks & Scorecard Budget (`sdid/_spec_gaps.py`, `sdid/_spec_scorecard.py`, `sdid/spec.py` — PR #75, closes #71):**
+  - Split `cold_start_read` (no prior session lookup) from `post_spec_fallback_read` (post-lookup code fallback) while retaining backward-compatible aggregation of historical `code_fallback_read` JSONL rows.
+  - Added `sdid spec --ack-gaps [--node NODE_ID ...] [--all]` appending metadata-only `kind="gap_backfilled"` watermarks honored monotonically by `summarize_spec_gaps()`, plus optional `min_self_sufficiency_pct` and `--scorecard --fail-on-budget-breach`.
+- **Retired Decisions, Stale Links, Co-Amendments, Dead Links & Companion `-REF.md` Coverage (`sdid/_spec_validators.py`, `sdid/_spec_analysis.py`, `sdid/_spec_contracts.py`, `sdid/_spec_review_pillars.py` — PR #75, closes #73):**
+  - Supported both Option A (`CAP.retired_decisions: [...]`) and Option B (one-way `DEC.capabilities` for `rejected`/`superseded` decisions) in `[CrossLink]`, keeping retired `anti_specs` indexed into `spec_graph.json` and `--context-for <path>` while failing closed if active decisions are placed in `retired_decisions`.
+  - Added `stale_decision_link_policy` (`"off" | "warn" | "enforce"`, default `"warn"`), `review-pack` `co_amendment_prompts` when `DEC-*` changes without linked `CAP-*`/`*-REF.md`, `--check-spec-links` (`[SpecBrokenLink]`, rejecting `file://` and catching symlink cycles), and opt-in `behavior_coverage_include_companion_refs` with actionable hints on `BehaviorCoverageUndocumented`.
+- **Diff-Bound Editorial Hygiene Amendment Manifest & Safe H2 Placement (`sdid/_spec_diff_audits.py`, `sdid/_spec_review_pillars.py`, `standards/SDID.md` — PR #75, closes #74):**
+  - Added `--editorial-amendment-manifest <path>` bound to canonical `diff_sha256` + strict integer Mode B cold-audit attestation (`p0=0, p1=0`) while continuing to fail closed (`[SpecEditorialManifestViolation]`) on any `anti_specs` (frontmatter or CommonMark fence-aware H2 body), `reopen_triggers`, or `status` mutation or accepted-spec deletion.
+  - Documented mandatory `## Editorial Hygiene Amendments` H2 placement in `standards/SDID.md` and added actionable H2-placement guidance in anti-spec tamper diagnostics.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.11.1` → `0.12.0`):** Zero breaking CLI, schema, or compiled-index changes; classic SDID repositories not opting into `retired_decisions` or new policies produce byte-identical `spec_graph.json` and `SPEC_INDEX.md`.
+- **All new fail-closed enforcement policies are opt-in:** Set `prose_code_ref_hygiene_policy: "enforce"`, `leaf_doc_max_bytes_policy: "enforce"`, `stale_decision_link_policy: "enforce"`, `check_spec_links: true`, `behavior_coverage_include_companion_refs: true`, or `min_self_sufficiency_pct` under `spec` in `.agents/sdid.json` (or `plugins.sdid.spec` in `.agents/rule0.json`) when ready.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.3" "rule0-sdid==0.12.0" "rule0-poweruser==0.2.5"`.
+
 ## 0.11.1 (2026-12-26)
 
 Drop-in patch release adding `RULE0_DISABLE_TELEMETRY=1` suppression in spec-gap telemetry writers so hermetic test suites and automated programmatic `--context-for` callers never pollute `<common_gitdir>/rule0_spec_gaps.jsonl` (PR #66).
