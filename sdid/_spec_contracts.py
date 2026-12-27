@@ -1155,6 +1155,27 @@ def _is_symlink_or_junction_contract(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
 
 
+def _has_symlink_or_junction_component_contract(raw_path: Path, *, stop_at: Path) -> bool:
+    """Walk every path component from ``raw_path`` up to ``stop_at`` BEFORE resolving symlinks."""
+    stop_res = stop_at.resolve()
+    cur = Path(os.path.normpath(str(raw_path)))
+    while True:
+        if cur == stop_res:
+            break
+        if _is_symlink_or_junction_contract(cur):
+            return True
+        try:
+            if cur.exists() and cur.resolve() == stop_res:
+                break
+        except OSError:
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
 def resolve_contract_companion_refs(
     repo_root: Path,
     contract_rel: str,
@@ -1163,29 +1184,42 @@ def resolve_contract_companion_refs(
 ) -> List[Path]:
     """Return directly linked `spec/references/CONTRACT-*-REF.md` companion files for ``contract_rel`` (`#73`).
 
-    Refuses symlinks/junctions and path escapes outside ``repo_root``.
+    Refuses symlinks/junctions (including intermediate directories) and path escapes outside ``repo_root``.
     """
     root = Path(repo_root).resolve()
+    if Path(contract_rel).is_absolute():
+        return []
+    raw_contract = root / contract_rel
+    if _has_symlink_or_junction_component_contract(raw_contract, stop_at=root):
+        return []
     try:
         contract_fp = resolve_inside_root(contract_rel, root, field="contract_path", source="BehaviorCoverage")
     except SpecGuardError:
         return []
-    if _is_symlink_or_junction_contract(contract_fp) or not contract_fp.is_file():
+    if not contract_fp.is_file():
         return []
     try:
         raw_text = contract_fp.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return []
 
-    refs_dir = (root / spec_rel.rstrip("/") / "references").resolve()
-    if not refs_dir.is_relative_to(root) or not refs_dir.is_dir() or _is_symlink_or_junction_contract(refs_dir):
+    raw_refs_dir = root / spec_rel.rstrip("/") / "references"
+    if _has_symlink_or_junction_component_contract(raw_refs_dir, stop_at=root):
+        return []
+    try:
+        refs_dir = raw_refs_dir.resolve()
+    except OSError:
+        return []
+    if not refs_dir.is_relative_to(root) or not refs_dir.is_dir():
         return []
 
     found: List[Path] = []
     seen: Set[Path] = set()
 
     def _try_add(cand: Path) -> None:
-        if _is_symlink_or_junction_contract(cand) or not cand.is_file():
+        if _has_symlink_or_junction_component_contract(cand, stop_at=root):
+            return
+        if not cand.is_file():
             return
         try:
             resolved = cand.resolve()
@@ -1346,12 +1380,18 @@ def audit_contract_behavior_coverage(
     errors: List[str] = []
     checked: List[Dict[str, Any]] = []
     for c_rel, req_syms in sorted(symbols_map.items()):
+        if Path(c_rel).is_absolute():
+            errors.append(f"[BehaviorCoverageUndocumented] {c_rel}: contract path must be repo-relative")
+            continue
+        if _has_symlink_or_junction_component_contract(root / c_rel, stop_at=root):
+            errors.append(f"[BehaviorCoverageUndocumented] {c_rel}: refusing symlinked contract or parent directory")
+            continue
         try:
             c_fp = resolve_inside_root(c_rel, root, field="contract_path", source="BehaviorCoverage")
         except SpecGuardError as exc:
             errors.append(f"[BehaviorCoverageUndocumented] {exc}")
             continue
-        if _is_symlink_or_junction_contract(c_fp) or not c_fp.is_file():
+        if not c_fp.is_file():
             errors.append(f"[BehaviorCoverageUndocumented] {c_rel}: contract file does not exist")
             continue
         c_text = c_fp.read_text(encoding="utf-8-sig")

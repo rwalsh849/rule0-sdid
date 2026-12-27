@@ -70,10 +70,10 @@ _CODE_REF_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|cpp|cc|c|h|hpp|rb|cs|swift))(?![A-Za-z0-9_.-])"
 )
 _CODE_REF_GLOB_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_./*-])("
+    r"(?<![A-Za-z0-9_./-])("
     r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|cpp|cc|c|h|hpp|rb|cs|swift)"
-    r"|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/\*\*?"
-    r")(?![A-Za-z0-9_.*-])"
+    r"|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/\*\*?(?!/)"
+    r")(?![A-Za-z0-9_.-])"
 )
 _SAFE_ACK_NODE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _PROSE_HYGIENE_TARGETS: Tuple[Tuple[str, str], ...] = (
@@ -346,13 +346,19 @@ def _match_glob(rel_posix: str, pattern: str) -> bool:
     return False
 
 
-def _load_graph_node_globs(repo_root: Path, config: ProjectConfig) -> List[Tuple[str, Tuple[str, ...]]]:
+def _load_graph_node_globs(
+    repo_root: Path,
+    config: ProjectConfig,
+    *,
+    spec_dir: Optional[str] = None,
+) -> List[Tuple[str, Tuple[str, ...]]]:
     root = Path(repo_root).resolve()
+    eff_spec_dir = spec_dir if spec_dir is not None else config.spec.spec_dir
     try:
-        spec_dir = resolve_inside_root(config.spec.spec_dir, root, field="spec_dir", source="spec_gaps")
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="spec_gaps")
     except SpecGuardError:
         return []
-    graph_file = spec_dir / "architecture" / "system_graph.json"
+    graph_file = spec_path / "architecture" / "system_graph.json"
     if not graph_file.is_file() or _is_symlink_or_junction(graph_file):
         return []
     try:
@@ -1299,11 +1305,12 @@ def _strip_frontmatter_and_fences(raw_text: str) -> str:
         if not in_fence:
             m_open = _FENCE_OPEN_RE.match(stripped)
             if m_open:
-                in_fence = True
                 run = m_open.group(1)
-                fence_char = run[0]
-                fence_len = len(run)
-                continue
+                if not (run[0] == "`" and "`" in stripped[len(run) :]):
+                    in_fence = True
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    continue
             out_lines.append(line)
         else:
             if stripped.startswith(fence_char * fence_len) and stripped.lstrip(fence_char).strip() == "":
@@ -1338,7 +1345,7 @@ def scan_prose_code_refs(
     if not spec_path.is_dir():
         return []
 
-    node_globs = _load_graph_node_globs(root, cfg)
+    node_globs = _load_graph_node_globs(root, cfg, spec_dir=eff_spec_dir)
     if not node_globs:
         return []
 
@@ -1432,11 +1439,18 @@ def audit_prose_code_ref_hygiene(
     policy = resolve_prose_code_ref_hygiene_policy(cfg.spec)
     if not force and policy != "enforce":
         return []
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="prose_code_ref_hygiene")
+    except SpecGuardError as exc:
+        return [f"[SpecProseCodeRefHygiene] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecProseCodeRefHygiene] Spec directory does not exist: {eff_spec_dir}"]
     eff_max = cfg.spec.max_prose_code_refs_per_doc if max_refs_per_doc is None else max_refs_per_doc
     flagged = scan_prose_code_refs(
         root,
         cfg,
-        spec_dir=spec_dir,
+        spec_dir=eff_spec_dir,
         hazards_dir=hazards_dir,
         max_refs_per_doc=eff_max,
         include_globs=True,

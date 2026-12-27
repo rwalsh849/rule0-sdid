@@ -564,11 +564,15 @@ def advise_leaf_spec_doc_bloat(
     cfg = config if config is not None else load_config(root)
     if getattr(cfg.spec, "leaf_doc_max_bytes_policy", "advise") == "off" and threshold_bytes is None:
         return None
-    eff_threshold = int(cfg.spec.leaf_doc_max_bytes) if threshold_bytes is None else threshold_bytes
-    if isinstance(eff_threshold, bool) or not isinstance(eff_threshold, int) or eff_threshold <= 0:
-        raise ValueError(f"threshold_bytes must be a positive integer, got {eff_threshold!r}")
+    raw_threshold = cfg.spec.leaf_doc_max_bytes if threshold_bytes is None else threshold_bytes
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, int) or raw_threshold <= 0:
+        raise ValueError(f"threshold_bytes must be a positive integer, got {raw_threshold!r}")
+    eff_threshold = int(raw_threshold)
 
-    bloated_docs = scan_bloated_leaf_spec_docs(root, cfg, threshold_bytes=eff_threshold)
+    try:
+        bloated_docs = scan_bloated_leaf_spec_docs(root, cfg, threshold_bytes=eff_threshold)
+    except SpecGuardError:
+        return None
     if not bloated_docs:
         return None
 

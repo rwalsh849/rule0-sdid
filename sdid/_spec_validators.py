@@ -1389,7 +1389,6 @@ _EXTERNAL_SCHEME_PREFIXES: Tuple[str, ...] = (
     "ftp://",
     "tel:",
     "data:",
-    "file://",
     "conversation://",
 )
 _LINK_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
@@ -1419,9 +1418,10 @@ def scan_bloated_leaf_spec_docs(
     """
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
-    eff_threshold = int(cfg.spec.leaf_doc_max_bytes) if threshold_bytes is None else threshold_bytes
-    if isinstance(eff_threshold, bool) or not isinstance(eff_threshold, int) or eff_threshold <= 0:
-        raise ValueError(f"threshold_bytes must be a positive integer, got {eff_threshold!r}")
+    raw_threshold = cfg.spec.leaf_doc_max_bytes if threshold_bytes is None else threshold_bytes
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, int) or raw_threshold <= 0:
+        raise ValueError(f"threshold_bytes must be a positive integer, got {raw_threshold!r}")
+    eff_threshold = int(raw_threshold)
 
     eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
     spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="leaf_doc_size")
@@ -1446,7 +1446,7 @@ def scan_bloated_leaf_spec_docs(
                 d for d in dirnames if d not in skip_dirs and not _is_symlink_or_junction(cur_dir / d)
             )
             for fname in sorted(filenames):
-                if not (fname.startswith(prefix) and fname.endswith(".md")) or fname.endswith("-REF.md"):
+                if not (fname.startswith(prefix) and fname.endswith(".md")):
                     continue
                 fp = cur_dir / fname
                 if _is_symlink_or_junction(fp) or not fp.is_file():
@@ -1483,12 +1483,21 @@ def audit_leaf_doc_size(
     cfg = config if config is not None else load_config(root)
     if not force and cfg.spec.leaf_doc_max_bytes_policy != "enforce":
         return []
-    eff_threshold = int(cfg.spec.leaf_doc_max_bytes) if threshold_bytes is None else threshold_bytes
+    raw_threshold = cfg.spec.leaf_doc_max_bytes if threshold_bytes is None else threshold_bytes
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, int) or raw_threshold <= 0:
+        raise ValueError(f"threshold_bytes must be a positive integer, got {raw_threshold!r}")
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="leaf_doc_size")
+    except SpecGuardError as exc:
+        return [f"[SpecLeafDocBloat] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecLeafDocBloat] Spec directory does not exist: {eff_spec_dir}"]
     bloated = scan_bloated_leaf_spec_docs(
         root,
         cfg,
-        spec_dir=spec_dir,
-        threshold_bytes=eff_threshold,
+        spec_dir=eff_spec_dir,
+        threshold_bytes=int(raw_threshold),
         only_files=only_files,
     )
     return [
@@ -1520,11 +1529,12 @@ def _iter_non_fenced_markdown_lines(raw_text: str) -> List[Tuple[int, str]]:
         if not in_fence:
             m_open = _LINK_FENCE_OPEN_RE.match(stripped)
             if m_open:
-                in_fence = True
                 run = m_open.group(1)
-                fence_char = run[0]
-                fence_len = len(run)
-                continue
+                if not (run[0] == "`" and "`" in stripped[len(run) :]):
+                    in_fence = True
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    continue
             out.append((idx + 1, line))
         else:
             if stripped.startswith(fence_char * fence_len) and stripped.lstrip(fence_char).strip() == "":
@@ -1622,6 +1632,12 @@ def audit_spec_links(
                         if not target or target.startswith("#"):
                             continue
                         low = target.lower()
+                        if low.startswith("file://"):
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: Markdown link target {target!r} must be repo-relative (file:// URLs are forbidden)"
+                            )
+                            reported_on_line.add(target)
+                            continue
                         if low.startswith(_EXTERNAL_SCHEME_PREFIXES):
                             continue
                         path_part = target.split("#", 1)[0].split("?", 1)[0].strip()
@@ -1633,14 +1649,22 @@ def audit_spec_links(
                             )
                             reported_on_line.add(path_part)
                             continue
-                        cand = (resolved_fp.parent / path_part).resolve()
+                        try:
+                            cand = (resolved_fp.parent / path_part).resolve()
+                            exists = cand.exists()
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: failed resolving Markdown link target {target!r} ({exc})"
+                            )
+                            reported_on_line.add(path_part)
+                            continue
                         if not cand.is_relative_to(root):
                             violations.append(
                                 f"[SpecBrokenLink] {rel_doc}:{lineno}: Markdown link target {target!r} escapes repo_root"
                             )
                             reported_on_line.add(path_part)
                             continue
-                        if not cand.exists():
+                        if not exists:
                             cand_rel = cand.relative_to(root).as_posix()
                             violations.append(
                                 f"[SpecBrokenLink] {rel_doc}:{lineno}: broken relative Markdown link {target!r} "
@@ -1668,14 +1692,22 @@ def audit_spec_links(
                             continue
                         if path_part in reported_on_line:
                             continue
-                        cand = (root / path_part).resolve()
+                        try:
+                            cand = (root / path_part).resolve()
+                            exists = cand.exists()
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: failed resolving local path reference {raw_tok!r} ({exc})"
+                            )
+                            reported_on_line.add(path_part)
+                            continue
                         if not cand.is_relative_to(root):
                             violations.append(
                                 f"[SpecBrokenLink] {rel_doc}:{lineno}: local path reference {raw_tok!r} escapes repo_root"
                             )
                             reported_on_line.add(path_part)
                             continue
-                        if not cand.exists():
+                        if not exists:
                             violations.append(
                                 f"[SpecBrokenLink] {rel_doc}:{lineno}: dead local path reference {path_part!r} does not exist on disk"
                             )

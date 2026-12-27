@@ -1531,7 +1531,15 @@ def build_sdid_scorecard(
         window_days=window_days,
         now=datetime.fromtimestamp(now_ts, tz=timezone.utc),
     )
-    min_ss_pct = getattr(cfg.spec, "min_self_sufficiency_pct", None)
+    raw_min_ss_pct = getattr(cfg.spec, "min_self_sufficiency_pct", None)
+    min_ss_pct: Optional[float] = None
+    if raw_min_ss_pct is not None:
+        if isinstance(raw_min_ss_pct, bool) or not isinstance(raw_min_ss_pct, (int, float)):
+            raise ValueError(f"min_self_sufficiency_pct must be a finite number in [0, 100], got {raw_min_ss_pct!r}")
+        min_ss_val = float(raw_min_ss_pct)
+        if not math.isfinite(min_ss_val) or min_ss_val < 0.0 or min_ss_val > 100.0:
+            raise ValueError(f"min_self_sufficiency_pct must be a finite number in [0, 100], got {raw_min_ss_pct!r}")
+        min_ss_pct = min_ss_val
     actual_ss_pct = spec_gaps.get("spec_self_sufficiency_pct")
     if min_ss_pct is None:
         budget_status = "not_configured"

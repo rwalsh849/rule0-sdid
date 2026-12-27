@@ -434,20 +434,55 @@ def _check_valid_no_spec_change_ack(
     )
 
 
+_PILLAR_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
 def _extract_h2_section_text(markdown_body: str, heading: str) -> str:
+    """CommonMark fence-aware extraction of ALL non-fenced occurrences of an H2 ``heading``."""
     lines = markdown_body.splitlines()
     collecting = False
-    captured: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    sections: List[List[str]] = []
+    current: List[str] = []
     for ln in lines:
+        stripped_l = ln.lstrip()
         stripped = ln.strip()
-        if stripped == heading:
-            collecting = True
-            continue
-        if collecting and stripped.startswith("## "):
-            break
-        if collecting:
-            captured.append(stripped)
-    return "\n".join(x for x in captured if x)
+        if not in_fence:
+            m_open = _PILLAR_FENCE_OPEN_RE.match(stripped_l)
+            if m_open:
+                run = m_open.group(1)
+                if not (run[0] == "`" and "`" in stripped_l[len(run) :]):
+                    in_fence = True
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    if collecting and stripped:
+                        current.append(stripped)
+                    continue
+            if stripped == heading:
+                if collecting:
+                    sections.append(current)
+                collecting = True
+                current = []
+                continue
+            if collecting and stripped.startswith("## "):
+                sections.append(current)
+                collecting = False
+                current = []
+                continue
+            if collecting and stripped:
+                current.append(stripped)
+        else:
+            if collecting and stripped:
+                current.append(stripped)
+            if stripped_l.startswith(fence_char * fence_len) and stripped_l.lstrip(fence_char).strip() == "":
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+    if collecting:
+        sections.append(current)
+    return "\n".join(x for sec in sections for x in sec if x)
 
 
 def _looks_like_trailing_editorial_note(old_anti_body: str, new_anti_body: str) -> bool:

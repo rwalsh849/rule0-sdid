@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_brownfield import (
@@ -978,6 +979,9 @@ def _find_amendment_rationale_signals(
     return signals
 
 
+_H2_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
 def _is_symlink_or_junction_diff(path: Path) -> bool:
     if path.is_symlink():
         return True
@@ -988,20 +992,80 @@ def _is_symlink_or_junction_diff(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
 
 
+def _has_symlink_or_junction_component_diff(raw_path: Path, *, stop_at: Optional[Path] = None) -> bool:
+    """Walk every path component from ``raw_path`` up to ``stop_at`` BEFORE resolving symlinks."""
+    stop_res = stop_at.resolve() if stop_at is not None else None
+    norm = Path(os.path.normpath(str(raw_path)))
+    darwin_sys_aliases = {Path("/var"), Path("/tmp"), Path("/etc")} if sys.platform == "darwin" else set()
+    cur = norm
+    while True:
+        if stop_res is not None:
+            try:
+                if cur == stop_res:
+                    break
+            except OSError:
+                return True
+        if cur not in darwin_sys_aliases and _is_symlink_or_junction_diff(cur):
+            return True
+        if stop_res is not None and not _is_symlink_or_junction_diff(cur):
+            try:
+                if cur.exists() and cur.resolve() == stop_res:
+                    break
+            except OSError:
+                return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
 def _extract_h2_section_body(markdown_body: str, heading: str) -> str:
+    """CommonMark fence-aware extraction of ALL non-fenced occurrences of an H2 ``heading``."""
     lines = markdown_body.splitlines()
     collecting = False
-    captured: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    sections: List[List[str]] = []
+    current: List[str] = []
     for ln in lines:
+        stripped_l = ln.lstrip()
         stripped = ln.strip()
-        if stripped == heading:
-            collecting = True
-            continue
-        if collecting and stripped.startswith("## "):
-            break
-        if collecting:
-            captured.append(stripped)
-    return "\n".join(x for x in captured if x)
+        if not in_fence:
+            m_open = _H2_FENCE_OPEN_RE.match(stripped_l)
+            if m_open:
+                run = m_open.group(1)
+                if not (run[0] == "`" and "`" in stripped_l[len(run) :]):
+                    in_fence = True
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    if collecting and stripped:
+                        current.append(stripped)
+                    continue
+            if stripped == heading:
+                if collecting:
+                    sections.append(current)
+                collecting = True
+                current = []
+                continue
+            if collecting and stripped.startswith("## "):
+                sections.append(current)
+                collecting = False
+                current = []
+                continue
+            if collecting and stripped:
+                current.append(stripped)
+        else:
+            if collecting and stripped:
+                current.append(stripped)
+            if stripped_l.startswith(fence_char * fence_len) and stripped_l.lstrip(fence_char).strip() == "":
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+    if collecting:
+        sections.append(current)
+    return "\n".join(x for sec in sections for x in sec if x)
 
 
 def _compute_files_merge_base_diff_sha256(
@@ -1018,8 +1082,19 @@ def _compute_files_merge_base_diff_sha256(
         str(root),
         "-c",
         "core.quotepath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "color.diff=never",
         "diff",
         "--no-ext-diff",
+        "--no-color",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--diff-algorithm=myers",
         "--binary",
         merge_base,
         "--",
@@ -1032,6 +1107,11 @@ def _compute_files_merge_base_diff_sha256(
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
         return None, f"git diff failed computing editorial diff SHA-256 against {merge_base[:12]}: {detail}"
+    if not proc.stdout:
+        return None, (
+            f"Editorial amendment manifest files have an empty git diff against {merge_base[:12]} "
+            "(refusing empty-diff sha256)"
+        )
     return hashlib.sha256(proc.stdout).hexdigest(), None
 
 
@@ -1047,7 +1127,12 @@ def compute_accepted_spec_diff_sha256(
         raise SpecGuardError(mb_err or f"Unable to resolve merge-base for {base_ref!r}")
     norm_files: List[str] = []
     for raw_f in files:
-        resolved = resolve_inside_root(str(raw_f), root, field="files", source="EditorialManifest")
+        raw_str = str(raw_f).strip()
+        if not raw_str or Path(raw_str).is_absolute():
+            raise SpecGuardError(f"[SpecEditorialManifest] files entry {raw_f!r} must be a non-empty repo-relative path")
+        if _has_symlink_or_junction_component_diff(root / raw_str, stop_at=root):
+            raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked path component in {raw_f!r}")
+        resolved = resolve_inside_root(raw_str, root, field="files", source="EditorialManifest")
         norm_files.append(resolved.relative_to(root).as_posix())
     digest, err = _compute_files_merge_base_diff_sha256(root, merge_base, norm_files)
     if err is not None or digest is None:
@@ -1062,22 +1147,21 @@ def _load_editorial_amendment_manifest(
 ) -> Dict[str, Any]:
     raw_mp = Path(manifest_arg)
     if raw_mp.is_absolute():
-        if _is_symlink_or_junction_diff(raw_mp):
-            raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest: {manifest_arg}")
+        lex_under_root = raw_mp.parts[: len(root.parts)] == root.parts
+        if _has_symlink_or_junction_component_diff(raw_mp, stop_at=root if lex_under_root else None):
+            raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest or parent dir: {manifest_arg}")
         cand = raw_mp.resolve()
         label = str(manifest_arg)
     else:
         raw_joined = root / raw_mp
-        if _is_symlink_or_junction_diff(raw_joined):
-            raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest: {manifest_arg}")
+        if _has_symlink_or_junction_component_diff(raw_joined, stop_at=root):
+            raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest or parent dir: {manifest_arg}")
         try:
             cand = resolve_inside_root(str(manifest_arg), root, field="editorial_amendment_manifest", source="SpecAmendments")
         except SpecGuardError as exc:
             raise SpecGuardError(f"[SpecEditorialManifest] {exc}") from exc
         label = cand.relative_to(root).as_posix()
 
-    if _is_symlink_or_junction_diff(cand):
-        raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest: {label}")
     if not cand.is_file():
         raise SpecGuardError(f"[SpecEditorialManifest] Manifest file does not exist: {label}")
 
@@ -1106,9 +1190,9 @@ def _load_editorial_amendment_manifest(
                 f"[SpecEditorialManifest] {label}: 'files' entry {f_item!r} must be repo-relative"
             )
         raw_fp = root / f_item.strip()
-        if _is_symlink_or_junction_diff(raw_fp):
+        if _has_symlink_or_junction_component_diff(raw_fp, stop_at=root):
             raise SpecGuardError(
-                f"[SpecEditorialManifest] {label}: refusing symlinked file {f_item!r} in 'files'"
+                f"[SpecEditorialManifest] {label}: refusing symlinked file or parent dir {f_item!r} in 'files'"
             )
         try:
             resolved_f = resolve_inside_root(f_item.strip(), root, field="files", source=label)
@@ -1127,7 +1211,14 @@ def _load_editorial_amendment_manifest(
         )
     p0 = cold_audit.get("p0")
     p1 = cold_audit.get("p1")
-    if isinstance(p0, bool) or p0 != 0 or isinstance(p1, bool) or p1 != 0:
+    if (
+        isinstance(p0, bool)
+        or not isinstance(p0, int)
+        or p0 != 0
+        or isinstance(p1, bool)
+        or not isinstance(p1, int)
+        or p1 != 0
+    ):
         raise SpecGuardError(
             f"[SpecEditorialManifest] {label}: cold_audit requires integer p0=0 and p1=0, got p0={p0!r}, p1={p1!r}"
         )

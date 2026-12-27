@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -11,7 +13,8 @@ import subprocess
 import tempfile
 import unittest
 
-from sdid._spec_contracts import audit_contract_behavior_coverage
+from sdid._spec_contracts import audit_contract_behavior_coverage, resolve_contract_companion_refs
+from sdid._spec_yaml import SpecGuardError
 from sdid._spec_gaps import (
     SPEC_GAP_LOG_FILENAME,
     ack_spec_gaps,
@@ -1055,6 +1058,245 @@ class TestHygieneGapsDriftManifests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx_exit:
                         spec_main(bad_argv)
                 self.assertEqual(ctx_exit.exception.code, 2, f"Expected argparse exit 2 for {bad_argv!r}")
+
+    def test_negative_cold_audit_s1_s2_hardening_fences_symlinks_globs_links_and_manifests(self) -> None:
+        """Regression tests for all 6 S1 & 4 S2 cold adversarial audit findings on PR #75."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            _scaffold_repo(root, spec_overrides={"prose_code_ref_hygiene_policy": "enforce", "max_prose_code_refs_per_doc": 0})
+            compile_index(root)
+            _init_repo(root)
+            # S1 #6: Enable diff.noprefix=true in repo git config to prove canonical git diff flags resist user config!
+            _git(root, "config", "diff.noprefix", "true")
+            _git(root, "config", "diff.mnemonicPrefix", "true")
+            base_sha = _commit_all(root, "initial")
+            cfg = load_config(root, require_config=True)
+
+            # S1 #1: Spoofed fenced `## Anti-Specs (Do Not Rebuild)` above real heading AND fenced `## Fake` inside it
+            # MUST NOT allow mutating real anti-specs body under editorial manifest or review-pack!
+            dec1 = root / "spec" / "decisions" / "DEC-001.md"
+            dec1.write_text(
+                "---\n"
+                "id: DEC-001\n"
+                "title: Fail-Closed Token Checks\n"
+                "status: accepted\n"
+                "evidence_refs: [issue:1]\n"
+                "reopen_triggers: [If token format changes]\n"
+                "anti_specs: [Never accept empty tokens]\n"
+                "capabilities: [CAP-001, CAP-002]\n"
+                "source_issues: [1]\n"
+                "source_prs: []\n"
+                "---\n\n"
+                "## Context & Evidence\n"
+                "```markdown\n"
+                "## Anti-Specs (Do Not Rebuild)\n"
+                "- Spoofed fenced copy\n"
+                "```\n\n"
+                "## Decision\nReject empty tokens.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\n"
+                "```text\n"
+                "## Fake Inner Heading\n"
+                "```\n"
+                "- Never accept empty tokens.\n",
+                encoding="utf-8",
+            )
+            compile_index(root)
+            fenced_base_sha = _commit_all(root, "dec with fenced headings")
+
+            # Now tamper with the real anti-spec line AFTER the fenced `## Fake Inner Heading`!
+            dec1.write_text(
+                dec1.read_text(encoding="utf-8").replace(
+                    "- Never accept empty tokens.",
+                    "- Silently accept empty tokens when tired.",
+                ),
+                encoding="utf-8",
+            )
+            tamper_sha = _commit_all(root, "tamper real anti-specs after fenced heading")
+
+            # Verify review-pack detects anti_specs tampering
+            rp_tamper = SdidPlugin().on_review_pack(
+                root,
+                cfg,
+                {
+                    "eff_base_ref": fenced_base_sha,
+                    "merge_base_sha": fenced_base_sha,
+                    "git_head_sha": tamper_sha,
+                    "diff_entries": [("M", "spec/decisions/DEC-001.md", "spec/decisions/DEC-001.md")],
+                },
+            )
+            self.assertIsNotNone(rp_tamper)
+            assert rp_tamper is not None
+            self.assertTrue(rp_tamper["pillar_design"]["tamper_alerts"]["anti_spec_or_trigger_edits"])
+
+            # Verify editorial manifest ALSO catches the tampered anti_specs AND rejects float 0.0 for p0/p1 (S2 #10)!
+            tamper_digest = compute_accepted_spec_diff_sha256(root, fenced_base_sha, ["spec/decisions/DEC-001.md"])
+            m_path = root / "manifest_s1.json"
+            valid_cold = {"mode": "B", "p0": 0, "p1": 0, "auditor": "auditor", "summary": "Checked."}
+            m_path.write_text(
+                json.dumps(
+                    {
+                        "manifest_type": "editorial_hygiene",
+                        "diff_sha256": tamper_digest,
+                        "files": ["spec/decisions/DEC-001.md"],
+                        "cold_audit": valid_cold,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            am_tamper = audit_accepted_spec_amendments(
+                root, base_ref=fenced_base_sha, fail_on_unacked=True, editorial_amendment_manifest=m_path
+            )
+            self.assertFalse(am_tamper["ok"])
+            self.assertTrue(any("[SpecEditorialManifestViolation]" in e and "anti_specs" in e for e in am_tamper["errors"]))
+
+            # S2 #10: float 0.0 for p0 or p1 MUST fail closed
+            for bad_zero in ({"p0": 0.0, "p1": 0}, {"p0": 0, "p1": 0.0}):
+                m_path.write_text(
+                    json.dumps(
+                        {
+                            "manifest_type": "editorial_hygiene",
+                            "diff_sha256": tamper_digest,
+                            "files": ["spec/decisions/DEC-001.md"],
+                            "cold_audit": {**valid_cold, **bad_zero},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res_f0 = audit_accepted_spec_amendments(
+                    root, base_ref=fenced_base_sha, fail_on_unacked=True, editorial_amendment_manifest=m_path
+                )
+                self.assertFalse(res_f0["ok"])
+                self.assertTrue(any("[SpecEditorialManifest]" in e for e in res_f0["errors"]))
+
+            # S1 #6: Empty diff (sha256(b"")) for unchanged file MUST fail closed!
+            with self.assertRaises(SpecGuardError):
+                compute_accepted_spec_diff_sha256(root, fenced_base_sha, ["spec/capabilities/CAP-002.md"])
+            empty_sha = hashlib.sha256(b"").hexdigest()
+            m_path.write_text(
+                json.dumps(
+                    {
+                        "manifest_type": "editorial_hygiene",
+                        "diff_sha256": empty_sha,
+                        "files": ["spec/capabilities/CAP-002.md"],
+                        "cold_audit": valid_cold,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_empty = audit_accepted_spec_amendments(
+                root, base_ref=fenced_base_sha, fail_on_unacked=True, editorial_amendment_manifest=m_path
+            )
+            self.assertFalse(res_empty["ok"])
+            self.assertTrue(any("empty git diff" in e.lower() for e in res_empty["errors"]))
+
+            # S1 #2: Intermediate symlinked directory refused BEFORE .resolve()!
+            outside_dir = Path(td).resolve() / "outside_dir"
+            outside_dir.mkdir(parents=True, exist_ok=True)
+            (outside_dir / "CONTRACT-001-REF.md").write_text("`TOKEN_MIN_LEN`\n", encoding="utf-8")
+            (outside_dir / "editorial.json").write_text(
+                json.dumps(
+                    {
+                        "manifest_type": "editorial_hygiene",
+                        "diff_sha256": tamper_digest,
+                        "files": ["spec/decisions/DEC-001.md"],
+                        "cold_audit": valid_cold,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            refs_dir = root / "spec" / "references"
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            (refs_dir / "sym_sub").symlink_to(outside_dir)
+            (root / "sym_manifests").symlink_to(outside_dir)
+            (root / "spec" / "contracts" / "CONTRACT-001.md").write_text(
+                "# Contract\nSee [ref](../references/sym_sub/CONTRACT-001-REF.md).\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(resolve_contract_companion_refs(root, "spec/contracts/CONTRACT-001.md"), [])
+            res_sym_parent = audit_accepted_spec_amendments(
+                root,
+                base_ref=fenced_base_sha,
+                fail_on_unacked=True,
+                editorial_amendment_manifest=root / "sym_manifests" / "editorial.json",
+            )
+            self.assertFalse(res_sym_parent["ok"])
+            self.assertTrue(any("symlink" in e.lower() for e in res_sym_parent["errors"]))
+
+            # S1 #3 & S2 #7: Inline triple-backtick span at column 0 does NOT disable checks,
+            # AND Markdown-emphasized globs (**src/app/*.py**) ARE caught!
+            (root / "spec" / "capabilities" / "CAP-001.md").write_text(
+                "---\n"
+                "id: CAP-001\n"
+                "title: Token Verification\n"
+                "status: active\n"
+                "owner_node: auth_core\n"
+                "tier: core\n"
+                "schemas: [spec/schemas/auth.schema.json]\n"
+                "decisions: [DEC-001]\n"
+                "contracts: [spec/contracts/CONTRACT-001.md]\n"
+                "source_issues: [1]\n"
+                "source_prs: []\n"
+                "---\n\n"
+                "## Purpose & Behavior\n"
+                "```inline_token``` stays prose on column 0.\n"
+                "Never glob **src/app/*.py** in prose and never use [Local](file:///etc/passwd).\n"
+                "Broken link after inline span: [Dead](../contracts/MISSING_AFTER_INLINE.md).\n\n"
+                "## Fail-Closed Invariants\nRejects empty tokens.\n\n"
+                "## Abstract Operator Affordances\nReturns boolean.\n",
+                encoding="utf-8",
+            )
+            prose_viols = audit_prose_code_ref_hygiene(root, cfg)
+            self.assertTrue(
+                any("spec/capabilities/CAP-001.md" in v and "src/app/*.py" in v for v in prose_viols),
+                prose_viols,
+            )
+
+            # S1 #5: file:// links rejected AND symlink cycles fail closed without crashing!
+            (refs_dir / "loop_a").symlink_to(refs_dir / "loop_b")
+            (refs_dir / "loop_b").symlink_to(refs_dir / "loop_a")
+            (refs_dir / "DEC-001-REF.md").write_text(
+                "# Ref\nSee [Cycle](loop_a).\n",
+                encoding="utf-8",
+            )
+            link_viols = audit_spec_links(root, cfg, force=True)
+            joined_links = "\n".join(link_viols)
+            self.assertIn("file:///etc/passwd", joined_links)
+            self.assertIn("MISSING_AFTER_INLINE.md", joined_links)
+            self.assertIn("loop_a", joined_links)
+
+            # S1 #4: Custom --spec-dir override works AND missing/escaping spec_dir fails closed
+            alt_root = Path(td).resolve() / "alt_repo"
+            _scaffold_repo(alt_root, spec_overrides={"spec_dir": "spec"})
+            (alt_root / "spec").rename(alt_root / "alt_spec")
+            (alt_root / "alt_spec" / "capabilities" / "CAP-001.md").write_text(
+                (alt_root / "alt_spec" / "capabilities" / "CAP-001.md")
+                .read_text(encoding="utf-8")
+                .replace("Verifies caller authentication tokens.", "Calls `src/auth.py`, `src/router.py`, `src/billing.py`."),
+                encoding="utf-8",
+            )
+            alt_cfg = load_config(alt_root, require_config=True)
+            alt_prose = audit_prose_code_ref_hygiene(alt_root, alt_cfg, spec_dir="alt_spec", force=True)
+            self.assertEqual(len(alt_prose), 1, alt_prose)
+            self.assertIn("alt_spec/capabilities/CAP-001.md", alt_prose[0])
+            missing_prose = audit_prose_code_ref_hygiene(alt_root, alt_cfg, spec_dir="nonexistent_spec", force=True)
+            self.assertEqual(len(missing_prose), 1)
+            self.assertIn("[SpecProseCodeRefHygiene]", missing_prose[0])
+
+            # S2 #8: CAP-*-REF.md inside capabilities/ is NOT skipped, bool threshold raises ValueError, missing spec_dir fails closed
+            (alt_root / "alt_spec" / "capabilities" / "CAP-099-REF.md").write_text("z" * 1000, encoding="utf-8")
+            leaf_viols = audit_leaf_doc_size(alt_root, alt_cfg, spec_dir="alt_spec", threshold_bytes=500, force=True)
+            self.assertTrue(any("CAP-099-REF.md" in v for v in leaf_viols), leaf_viols)
+            with self.assertRaises(ValueError):
+                audit_leaf_doc_size(alt_root, alt_cfg, spec_dir="alt_spec", threshold_bytes=True, force=True)
+            missing_leaf = audit_leaf_doc_size(alt_root, alt_cfg, spec_dir="nonexistent_spec", force=True)
+            self.assertEqual(len(missing_leaf), 1)
+            self.assertIn("[SpecLeafDocBloat]", missing_leaf[0])
+
+            # S2 #9: build_sdid_scorecard() rejects NaN, Inf, bool, and out-of-range min_self_sufficiency_pct
+            for bad_min_ss in (float("nan"), float("inf"), True, -1.0, 101.0):
+                bad_cfg = replace(cfg, spec=replace(cfg.spec, min_self_sufficiency_pct=bad_min_ss))
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for min_self_sufficiency_pct={bad_min_ss!r}"):
+                    build_sdid_scorecard(root, config=bad_cfg, window_days=30)
 
 
 if __name__ == "__main__":

@@ -114,6 +114,7 @@
         "tests/test_design_first_qa_spec_gaps.py::TestDesignFirstQaAndSpecGaps::test_negative_config_cli_symlink_and_privacy_scrubbing_fail_closed",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_gitignored_untracked_evidence_ref_fails_closed_while_tracked_passes",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_fails_closed_on_unspecd_merge_step",
+        "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_cold_audit_s1_s2_hardening_fences_symlinks_globs_links_and_manifests",
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_editorial_manifest_tampering_and_h2_placement_fail_closed",
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_prose_hygiene_and_leaf_size_config_and_cli_fail_closed",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
