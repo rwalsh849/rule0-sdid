@@ -11,6 +11,7 @@ from sdid._spec_evals import analyze_hill_climbing, render_hill_climbing_markdow
 from sdid.config import load_config
 from sdid.rule0_plugin import SdidPlugin
 from sdid.spec import validate_spec
+from sdid.split_audit import audit_hard_negative_mining
 
 
 def _write_json(path: Path, payload: object) -> None:
@@ -299,7 +300,13 @@ class TestSdidAdviseBurndownAndMlGates(unittest.TestCase):
             self.assertIn("hard_negative_metrics", missing_gates)
             self.assertIn("requires_hard_negative_audit", missing_gates)
 
-            # Logging a follow-up mining_round=1 suppresses `sdid_ml_unmined_fp_gap`
+            # Logging a verified follow-up mining_round=1 suppresses `sdid_ml_unmined_fp_gap`
+            verified_hna = audit_hard_negative_mining(
+                [{"group": "train_g1", "content_hash": "a" * 64}],
+                [{"group": "eval_g1", "content_hash": "b" * 64}],
+                mining_round=1,
+                source_split="train",
+            )
             _scaffold_ml_repo(
                 root,
                 eval_extra_fm=(
@@ -321,13 +328,7 @@ class TestSdidAdviseBurndownAndMlGates(unittest.TestCase):
                         "run_id": "run-002",
                         "eval_suite": "det_v1",
                         "status": "completed",
-                        "hard_negative_audit": {
-                            "status": "verified",
-                            "mining_round": 1,
-                            "mined_source_split": "train",
-                            "mined_count": 120,
-                            "holdout_overlap_count": 0,
-                        },
+                        "hard_negative_audit": verified_hna,
                         "metrics": {"false_positives_per_100": 3.5, "recall_at_op_point": 0.93},
                     },
                 ],
@@ -442,6 +443,58 @@ class TestSdidAdviseBurndownAndMlGates(unittest.TestCase):
             val_bad_type = validate_spec(root, config=load_config(root))
             self.assertFalse(val_bad_type["ok"])
             self.assertTrue(any("requires_fp_error_audit must be boolean" in e for e in val_bad_type["errors"]))
+
+    def test_cold_audit_regressions_polyglot_siblings_metric_regex_and_fp_audit_hardening(self) -> None:
+        from sdid._spec_advise import is_fp_or_precision_metric, validate_fp_error_audit_block
+
+        # 1. `p_at` must not match `map_at_50`, `ap_at_50`, `overlap_at_50`, `gap_at_op_point`
+        for non_fp in ("map_at_50", "mAP_at_50", "ap_at_50", "overlap_at_50", "gap_at_op_point", "cap_at_100"):
+            self.assertFalse(is_fp_or_precision_metric(non_fp), msg=f"False positive on {non_fp!r}")
+        for fp_m in ("p_at_5", "val_p_at_10", "precision_at_op_point", "false_positives_per_100"):
+            self.assertTrue(is_fp_or_precision_metric(fp_m), msg=f"Missed FP/precision metric {fp_m!r}")
+
+        # 2. Hardened validate_fp_error_audit_block rejects string holdout, type-mismatched split/splits, and dual-key bypass
+        for bad_row in (
+            {"run_id": "r1", "fp_audit_summary": "reports/locked_holdout_fp.md"},
+            {"run_id": "r2", "fp_audit_summary": {"split": ["locked_holdout"]}},
+            {"run_id": "r3", "fp_audit_summary": {"splits": "locked_holdout"}},
+            {"run_id": "r4", "fp_audit_summary": {"mined_source_split": "locked_holdout"}},
+            {"run_id": "r5", "fp_audit_summary": "ok_train_val.md", "fp_error_audit": {"split": "locked_holdout"}},
+        ):
+            errs = validate_fp_error_audit_block(bad_row)
+            self.assertTrue(errs, msg=f"Expected fail-closed error for {bad_row!r}")
+
+        # 3. Polyglot wildcard on `.py` must NOT suppress unmapped `.ts` siblings in the same directory
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_json(
+                root / ".agents" / "sdid.json",
+                {
+                    "schema_version": "1.0",
+                    "spec": {
+                        "spec_dir": "spec",
+                        "source_extensions": [".py", ".ts"],
+                    },
+                },
+            )
+            _write_json(
+                root / "spec" / "architecture" / "system_graph.json",
+                {
+                    "schema_version": "1.0",
+                    "nodes": [
+                        {"id": "py_node", "module_globs": ["app/*.py"]},
+                        {"id": "ts_node", "module_globs": ["app/a.ts", "app/b.ts"]},
+                    ],
+                },
+            )
+            for rel in ("app/m.py", "app/a.ts", "app/b.ts", "app/c.ts"):
+                _write_text(root / rel, "// file\n")
+            recs = SdidPlugin().on_advise(root, load_config(root))
+            sib = next(r for r in recs if r["id"] == "sdid_unmapped_sibling_modules")
+            self.assertEqual(
+                sib["unmapped_siblings"],
+                [{"file": "app/c.ts", "directory": "app", "candidate_nodes": ["ts_node"]}],
+            )
 
 
 if __name__ == "__main__":

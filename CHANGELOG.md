@@ -2,6 +2,24 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.10.0 (2026-12-26)
+
+Minor feature release adding proactive `SdidPlugin.on_advise()` burn-down & unmapped-sibling signals (`#59`), ML hill-climbing unmined FP-gap & §7 gate advisories (`#60`), opt-in `EVAL-*.md` `requires_fp_error_audit` enforcement (`#60`), and Pre-Release Zero-Context Cold Audit hardening.
+
+### Added
+- **Actionable `numeric_audit_ratchet` Burn-Down & Unmapped Sibling Advisories (`sdid/_spec_advise.py`, `sdid/rule0_plugin.py`, `tests/test_advise_burndown_and_ml_gates.py` — PR #61, closes #59):**
+  - Added `sdid_numeric_ratchet_burndown` (`medium`, Level 2) in `SdidPlugin.on_advise()` reporting exact remaining `bounds_allowlist` and `units_allowlist` counts (split schema vs. Markdown), file counts, and top files whenever active allowlists are non-empty (suppressed when empty or disabled).
+  - Added `sdid_unmapped_sibling_modules` (`low`/`medium`, Level 2) surfacing unmapped sibling source files in partially-enumerated `system_graph.json` directories (`>= 2` explicit concrete files, honoring `spec.source_extensions`, `module_coverage_ignore_globs`, and per-extension wildcard-glob suppression for polyglot repos).
+- **Proactive ML Unmined FP-Gap, §7 Gate Advisories & Opt-In `requires_fp_error_audit` (`sdid/_spec_advise.py`, `sdid/_spec_evals.py`, `sdid/spec.py`, `sdid/rule0_plugin.py`, `tests/test_advise_burndown_and_ml_gates.py` — PR #61, closes #60):**
+  - Added `sdid_ml_unmined_fp_gap` (`medium`, Level 2) in both `SdidPlugin.on_advise()` and `sdid spec --hill-climb` when an `ml_dataset` `EVAL-*.md` track is `below_goal` on FP/precision metrics without a subsequent verified `mining_round`, respecting the §6 multi-round capacity-wall stop rule.
+  - Added `sdid_eval_missing_warmstart_or_selection_gate` (`medium`, Level 2) in `SdidPlugin.on_advise()` when `ml_dataset` tracks with warm-start runs (`pretrain_weights`) or operational `project_goals` omit `reject_noop_warmstart_export: true`, `selection_metric_allowlist`, `hard_negative_metrics`, or `requires_hard_negative_audit: true` (including repos with custom `spec.evals_dir`).
+  - Added opt-in `requires_fp_error_audit` boolean metadata field on `EVAL-*.md` (default `false`, omitted from `spec_graph.json` when absent) enforcing train/val-only `fp_audit_summary` / `fp_error_audit` on promoted runs and failing closed on missing artifacts, type-mismatched split metadata, or locked holdout/test leaks (`[EvalFPErrorAuditMissing]`, `[EvalFPErrorAuditInvalid]`, `[EvalFPErrorAuditHoldoutLeak]`) with repo-confined ledger path discovery.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.9.2` → `0.10.0`):** Zero breaking CLI, schema, or compiled-index changes. Classic SDID repos and existing `EVAL-*.md` files remain byte-identical until opting into `requires_fp_error_audit: true`.
+- **Recommended companion pair:** Pair `rule0-sdid==0.10.0` with `rule0==2.2.0` so all 4 new SDID advisories group cleanly under `rule0 guard --advise` (**Actionable Burn-Down / Hygiene Follow-Ups** vs. **Config Opt-Ins**).
+- Upgrade via `pip install -U "rule0-sdid==0.10.0"` (or `pip install -U "rule0[sdid]==2.2.0" "rule0-sdid>=0.10.0"`, or `git -C .sdid fetch --tags && git -C .sdid checkout v0.10.0`).
+
 ## 0.9.2 (2026-12-26)
 
 Drop-in documentation & guidance patch release adding schema-pinning, always-on `--context-for`, and public-contract verification guidance calibrated from the 64-run paired SDID causal ablation, plus a concise "Why Mechanical Specs vs. a Static `DESIGN.md`?" README summary.

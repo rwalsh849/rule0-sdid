@@ -1747,6 +1747,7 @@ def render_hill_climbing_markdown(report: Mapping[str, Any]) -> str:
         f"recall_collapse_candidates={c.get('recall_collapse_candidates', 0)}, "
         f"warmstart_noop_warnings={c.get('warmstart_noop_warnings', 0)}, "
         f"selection_metric_warnings={c.get('selection_metric_warnings', 0)}, "
+        f"unmined_fp_gap_advisories={c.get('unmined_fp_gap_advisories', 0)}, "
         f"status_contradictions={c.get('status_contradictions', 0)}"
     )
     lines.append("")

@@ -1453,13 +1453,14 @@ class SdidPlugin(_Rule0PluginBase):
                             }
                         )
                     recommendations.extend(advise_ml_eval_gates_and_fp_gaps(hc, val_hc))
-        elif spec_dir.is_dir() and (spec_dir / "evals").is_dir():
-            from sdid._spec_evals import analyze_hill_climbing
+        elif spec_dir.is_dir():
+            from sdid._spec_evals import analyze_hill_climbing, resolve_evals_dir
 
-            val_hc = validate_spec(root, spec_dir=config.spec.spec_dir, config=config)
-            if val_hc.get("ok"):
-                hc = analyze_hill_climbing(root, val_hc, config)
-                recommendations.extend(advise_ml_eval_gates_and_fp_gaps(hc, val_hc))
+            if resolve_evals_dir(root, spec_dir, config, []) is not None:
+                val_hc = validate_spec(root, spec_dir=config.spec.spec_dir, config=config)
+                if val_hc.get("ok"):
+                    hc = analyze_hill_climbing(root, val_hc, config)
+                    recommendations.extend(advise_ml_eval_gates_and_fp_gaps(hc, val_hc))
         return recommendations
 
     def on_discover_mutation_tests(

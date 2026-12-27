@@ -5,6 +5,7 @@ Pure Python standard library (`0s` startup). Owned by `spec_engine`.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,7 @@ from sdid._spec_brownfield import match_module_glob
 from sdid._spec_numeric import load_numeric_audit_ratchet
 from sdid._spec_yaml import SpecGuardError, resolve_inside_root
 from sdid.config import ProjectConfig
+from sdid.split_audit import verify_hard_negative_audit_block
 
 _FP_PRECISION_TOKENS: frozenset[str] = frozenset(
     {
@@ -35,7 +37,10 @@ _FP_PRECISION_SUBSTRINGS: Tuple[str, ...] = (
     "fp100",
     "fp_100",
     "precision_at",
-    "p_at",
+)
+_P_AT_METRIC_RE = re.compile(r"(?:^|_)p_at(?:_|\d|$)")
+_GOAL_METRIC_RE = re.compile(
+    r"^\s*([A-Za-z][A-Za-z0-9_.-]*)\s*(?:>=|<=|>|<)\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*$"
 )
 _HOLDOUT_SPLIT_TOKENS: frozenset[str] = frozenset(
     {
@@ -77,6 +82,8 @@ def is_fp_or_precision_metric(metric_name: str) -> bool:
         return False
     if any(sub in norm for sub in _FP_PRECISION_SUBSTRINGS):
         return True
+    if _P_AT_METRIC_RE.search(norm):
+        return True
     tokens = set(norm.split("_"))
     return bool(tokens & _FP_PRECISION_TOKENS)
 
@@ -103,6 +110,7 @@ def advise_numeric_ratchet_burndown(
     parse_errors: List[str] = []
     bounds_allow, units_allow = load_numeric_audit_ratchet(root, str(ratchet_rel), parse_errors)
     if parse_errors:
+        sys.stderr.write(f"WARNING: skipping numeric ratchet burndown advisory due to ratchet parse errors: {parse_errors[0]}\n")
         return None
 
     active_bounds = bounds_allow if enforce_bounds else set()
@@ -199,7 +207,9 @@ def advise_unmapped_sibling_modules(
         for raw_g in globs:
             if not isinstance(raw_g, str) or not raw_g.strip():
                 continue
-            g = raw_g.strip().replace("\\", "/").removeprefix("./")
+            g = raw_g.strip().replace("\\", "/")
+            while g.startswith("./"):
+                g = g[2:]
             all_globs.append(g)
             if _is_wildcard_glob(g):
                 wildcard_globs.append(g)
@@ -217,14 +227,13 @@ def advise_unmapped_sibling_modules(
         )
         if not candidate_nodes:
             continue
-        # Suppress directory if any wildcard glob across any node covers sibling source files in this exact directory
-        covered_by_wildcard = False
+        # Pre-compute wildcard coverage per extension so polyglot repos don't hide unmapped siblings of other extensions
+        wildcard_covered_exts: Set[str] = set()
         for ext in sorted(source_exts):
             probe = f"{dir_rel}/__rule0_sibling_probe__{ext}" if dir_rel else f"__rule0_sibling_probe__{ext}"
             if any(match_module_glob(probe, wg) for wg in wildcard_globs):
-                covered_by_wildcard = True
-                break
-        if covered_by_wildcard:
+                wildcard_covered_exts.add(ext)
+        if wildcard_covered_exts >= source_exts:
             continue
 
         target_dir = (root / dir_rel) if dir_rel else root
@@ -243,7 +252,8 @@ def advise_unmapped_sibling_modules(
         for child in entries:
             if _is_symlink_or_junction(child) or not child.is_file():
                 continue
-            if child.suffix.lower() not in source_exts:
+            ext_low = child.suffix.lower()
+            if ext_low not in source_exts or ext_low in wildcard_covered_exts:
                 continue
             resolved_child = child.resolve()
             if not resolved_child.is_relative_to(root):
@@ -291,16 +301,17 @@ def advise_unmapped_sibling_modules(
     }
 
 
-def _extract_fp_error_audit_payload(row: Mapping[str, Any]) -> Tuple[bool, Any]:
+def _extract_fp_error_audit_payloads(row: Mapping[str, Any]) -> List[Tuple[str, Any]]:
+    found: List[Tuple[str, Any]] = []
     for key in ("fp_audit_summary", "fp_error_audit"):
         if key in row and row[key] is not None:
-            return True, row[key]
+            found.append((key, row[key]))
     artifacts = row.get("artifacts")
     if isinstance(artifacts, Mapping):
         for key in ("fp_audit_summary", "fp_error_audit"):
             if key in artifacts and artifacts[key] is not None:
-                return True, artifacts[key]
-    return False, None
+                found.append((f"artifacts.{key}", artifacts[key]))
+    return found
 
 
 def _split_name_touches_holdout(raw_split: str) -> bool:
@@ -321,40 +332,66 @@ def validate_fp_error_audit_block(
     """Validate optional train/val-only FP failure-mode summary artifact on a promoted ledger row (`#60`)."""
     rid = str(row.get("run_id") or "").strip()
     ctx = row_label or (f"run {rid!r}" if rid else "ledger row")
-    found, payload = _extract_fp_error_audit_payload(row)
-    if not found:
+    payloads = _extract_fp_error_audit_payloads(row)
+    if not payloads:
         return [
             f"[EvalFPErrorAuditMissing] {ctx}: requires a train/val-only FP failure-mode summary "
             "(`fp_audit_summary` or `fp_error_audit`) without touching locked holdouts"
         ]
-    if isinstance(payload, str):
-        if not payload.strip():
-            return [f"[EvalFPErrorAuditInvalid] {ctx}: `fp_audit_summary` string must be non-empty"]
-        return []
-    if isinstance(payload, Mapping):
-        if not payload:
-            return [f"[EvalFPErrorAuditInvalid] {ctx}: `fp_audit_summary` mapping must be non-empty"]
-        errors: List[str] = []
-        for split_key in ("split", "eval_split", "source_split"):
-            raw_sp = payload.get(split_key)
-            if isinstance(raw_sp, str) and raw_sp.strip() and _split_name_touches_holdout(raw_sp):
+    errors: List[str] = []
+    for field_label, payload in payloads:
+        if isinstance(payload, str):
+            clean = payload.strip()
+            if not clean:
+                errors.append(f"[EvalFPErrorAuditInvalid] {ctx}: `{field_label}` string must be non-empty")
+            elif _split_name_touches_holdout(clean):
                 errors.append(
-                    f"[EvalFPErrorAuditHoldoutLeak] {ctx}: `fp_audit_summary.{split_key}`={raw_sp!r} "
+                    f"[EvalFPErrorAuditHoldoutLeak] {ctx}: `{field_label}`={clean!r} "
                     "references a locked holdout/test split; FP error audits must use train/val splits only"
                 )
-        raw_splits = payload.get("splits")
-        if isinstance(raw_splits, (list, tuple)):
-            for sp in raw_splits:
-                if isinstance(sp, str) and sp.strip() and _split_name_touches_holdout(sp):
+            continue
+        if isinstance(payload, Mapping):
+            if not payload:
+                errors.append(f"[EvalFPErrorAuditInvalid] {ctx}: `{field_label}` mapping must be non-empty")
+                continue
+            for split_key in ("split", "eval_split", "source_split", "mined_source_split"):
+                if split_key not in payload or payload[split_key] is None:
+                    continue
+                raw_sp = payload[split_key]
+                if not isinstance(raw_sp, str) or not raw_sp.strip():
                     errors.append(
-                        f"[EvalFPErrorAuditHoldoutLeak] {ctx}: `fp_audit_summary.splits` entry {sp!r} "
+                        f"[EvalFPErrorAuditInvalid] {ctx}: `{field_label}.{split_key}` must be a non-empty string, "
+                        f"got {type(raw_sp).__name__}"
+                    )
+                elif _split_name_touches_holdout(raw_sp):
+                    errors.append(
+                        f"[EvalFPErrorAuditHoldoutLeak] {ctx}: `{field_label}.{split_key}`={raw_sp!r} "
                         "references a locked holdout/test split; FP error audits must use train/val splits only"
                     )
-        return errors
-    return [
-        f"[EvalFPErrorAuditInvalid] {ctx}: `fp_audit_summary` must be a non-empty mapping or string, "
-        f"got {type(payload).__name__}"
-    ]
+            if "splits" in payload and payload["splits"] is not None:
+                raw_splits = payload["splits"]
+                if not isinstance(raw_splits, (list, tuple)) or not raw_splits:
+                    errors.append(
+                        f"[EvalFPErrorAuditInvalid] {ctx}: `{field_label}.splits` must be a non-empty list of strings, "
+                        f"got {type(raw_splits).__name__}"
+                    )
+                else:
+                    for sp in raw_splits:
+                        if not isinstance(sp, str) or not sp.strip():
+                            errors.append(
+                                f"[EvalFPErrorAuditInvalid] {ctx}: `{field_label}.splits` entries must be non-empty strings"
+                            )
+                        elif _split_name_touches_holdout(sp):
+                            errors.append(
+                                f"[EvalFPErrorAuditHoldoutLeak] {ctx}: `{field_label}.splits` entry {sp!r} "
+                                "references a locked holdout/test split; FP error audits must use train/val splits only"
+                            )
+            continue
+        errors.append(
+            f"[EvalFPErrorAuditInvalid] {ctx}: `{field_label}` must be a non-empty mapping or string, "
+            f"got {type(payload).__name__}"
+        )
+    return errors
 
 
 def row_has_valid_fp_error_audit(row: Mapping[str, Any]) -> bool:
@@ -377,27 +414,45 @@ def validate_eval_fp_error_audits(
 
     from sdid.ledger import load_ledger_entries
 
+    root_res = Path(root).resolve()
     candidates: List[Path] = []
     seen: Set[Path] = set()
+
+    def _add_confined(cand: Path) -> None:
+        if _is_symlink_or_junction(cand):
+            return
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            return
+        if not resolved.is_relative_to(root_res):
+            return
+        if resolved.is_file() and resolved not in seen:
+            seen.add(resolved)
+            candidates.append(resolved)
+
     for extra in explicit_ledger_files or ():
-        fp = Path(extra).resolve()
-        if fp.is_file() and fp not in seen:
-            seen.add(fp)
-            candidates.append(fp)
+        _add_confined(Path(extra))
     raw_paths = list(cfg.spec.ledger_paths)
     if cfg.ledger.default_ledger_relpath:
         raw_paths.append(cfg.ledger.default_ledger_relpath)
     for raw in raw_paths:
-        if any(ch in raw for ch in ("*", "?", "[")):
-            for fp in sorted(root.glob(raw)):
-                if fp.is_file() and fp.resolve() not in seen:
-                    seen.add(fp.resolve())
-                    candidates.append(fp.resolve())
+        raw_str = str(raw or "").strip()
+        if not raw_str:
+            continue
+        if any(ch in raw_str for ch in ("*", "?", "[")):
+            if Path(raw_str).is_absolute():
+                for match_str in sorted(glob.glob(raw_str, recursive=True)):
+                    _add_confined(Path(match_str))
+            else:
+                for fp in sorted(root_res.glob(raw_str)):
+                    _add_confined(fp)
         else:
-            fp = (root / raw).resolve()
-            if fp.is_file() and fp not in seen:
-                seen.add(fp)
-                candidates.append(fp)
+            try:
+                fp = resolve_inside_root(raw_str, root_res, field="spec.ledger_paths", source="validate_eval_fp_error_audits")
+            except SpecGuardError:
+                continue
+            _add_confined(fp)
 
     by_run_id: Dict[str, Dict[str, Any]] = {}
     rows_by_suite: Dict[str, List[Dict[str, Any]]] = {}
@@ -479,12 +534,17 @@ def detect_unmined_fp_gap_for_track(
             if isinstance(mr, int) and not isinstance(mr, bool) and mr > 0:
                 champion_mining_round = mr
 
-    # Suppress if a subsequent mining round has already been logged after the current champion
+    # Suppress only if a subsequent verified mining round has been logged after the current champion
     for cand in candidate_slice:
         hna_c = cand.get("hard_negative_audit")
         if isinstance(hna_c, Mapping):
             mr_c = hna_c.get("mining_round")
-            if isinstance(mr_c, int) and not isinstance(mr_c, bool) and mr_c > champion_mining_round:
+            if (
+                isinstance(mr_c, int)
+                and not isinstance(mr_c, bool)
+                and mr_c > champion_mining_round
+                and not verify_hard_negative_audit_block(hna_c, require_verified=True)
+            ):
                 return None
 
     champ_rid = str(champion_run.get("run_id") or "").strip() if isinstance(champion_run, Mapping) else None
@@ -564,11 +624,14 @@ def advise_ml_eval_gates_and_fp_gaps(
             missing_gates.append("reject_noop_warmstart_export")
         if goals and not ev.get("selection_metric_allowlist"):
             missing_gates.append("selection_metric_allowlist")
-        has_fp_goal = any(
-            is_fp_or_precision_metric(str(g).split()[0])
-            for g in goals
-            if isinstance(g, str) and g.strip()
-        )
+        has_fp_goal = False
+        for g in goals:
+            if not isinstance(g, str):
+                continue
+            gm = _GOAL_METRIC_RE.match(g)
+            if gm and is_fp_or_precision_metric(gm.group(1)):
+                has_fp_goal = True
+                break
         if has_fp_goal:
             if not ev.get("hard_negative_metrics"):
                 missing_gates.append("hard_negative_metrics")
