@@ -434,20 +434,86 @@ def _check_valid_no_spec_change_ack(
     )
 
 
+_PILLAR_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
 def _extract_h2_section_text(markdown_body: str, heading: str) -> str:
+    """CommonMark fence-aware extraction of ALL non-fenced occurrences of an H2 ``heading``."""
     lines = markdown_body.splitlines()
     collecting = False
-    captured: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    sections: List[List[str]] = []
+    current: List[str] = []
     for ln in lines:
+        stripped_l = ln.lstrip()
         stripped = ln.strip()
-        if stripped == heading:
-            collecting = True
-            continue
-        if collecting and stripped.startswith("## "):
-            break
-        if collecting:
-            captured.append(stripped)
-    return "\n".join(x for x in captured if x)
+        if not in_fence:
+            m_open = _PILLAR_FENCE_OPEN_RE.match(stripped_l)
+            if m_open:
+                run = m_open.group(1)
+                if not (run[0] == "`" and "`" in stripped_l[len(run) :]):
+                    in_fence = True
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    if collecting and stripped:
+                        current.append(stripped)
+                    continue
+            if stripped == heading:
+                if collecting:
+                    sections.append(current)
+                collecting = True
+                current = []
+                continue
+            if collecting and stripped.startswith("## "):
+                sections.append(current)
+                collecting = False
+                current = []
+                continue
+            if collecting and stripped:
+                current.append(stripped)
+        else:
+            if collecting and stripped:
+                current.append(stripped)
+            if stripped_l.startswith(fence_char * fence_len) and stripped_l.lstrip(fence_char).strip() == "":
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+    if collecting:
+        sections.append(current)
+    return "\n".join(x for sec in sections for x in sec if x)
+
+
+def _looks_like_trailing_editorial_note(old_anti_body: str, new_anti_body: str) -> bool:
+    """Return True when `new_anti_body` preserves `old_anti_body` verbatim and only appends trailing editorial/italic lines."""
+    if not old_anti_body or not new_anti_body.startswith(old_anti_body):
+        return False
+    suffix = new_anti_body[len(old_anti_body) :].strip()
+    if not suffix:
+        return False
+    tail_lines = [ln.strip() for ln in suffix.splitlines() if ln.strip()]
+    if not tail_lines:
+        return False
+    editorial_markers = (
+        "editorial",
+        "hygiene",
+        "amended",
+        "amendment",
+        "run:",
+        "test:",
+        "reopen_trigger:",
+        "scrub",
+    )
+    for ln in tail_lines:
+        is_italic = (ln.startswith("*") and ln.endswith("*") and len(ln) >= 3) or (
+            ln.startswith("_") and ln.endswith("_") and len(ln) >= 3
+        )
+        low = ln.lower()
+        has_marker = any(mk in low for mk in editorial_markers)
+        if not (is_italic or has_marker):
+            return False
+    return True
 
 
 def _detect_anti_spec_and_hazard_tampering(
@@ -543,14 +609,25 @@ def _detect_anti_spec_and_hazard_tampering(
         new_anti_body = _extract_h2_section_text(new_parsed.body, "## Anti-Specs (Do Not Rebuild)") if is_dec else ""
 
         changed_parts: List[str] = []
+        trailing_editorial_hint = ""
         if old_anti != new_anti or (is_dec and old_anti_body != new_anti_body):
             changed_parts.append("anti_specs")
+            if (
+                is_dec
+                and old_anti == new_anti
+                and _looks_like_trailing_editorial_note(old_anti_body, new_anti_body)
+            ):
+                trailing_editorial_hint = (
+                    " (hint: trailing editorial note appears appended inside '## Anti-Specs (Do Not Rebuild)' "
+                    "without a preceding H2 heading — move editorial notes under a dedicated "
+                    "'## Editorial Hygiene Amendments' H2 heading so Anti-Specs stays untouched)"
+                )
         if old_trig != new_trig:
             changed_parts.append("reopen_triggers")
 
         if changed_parts:
             joined = " & ".join(changed_parts)
-            msg = f"{doc_stem} ({new_p}): modified {joined}"
+            msg = f"{doc_stem} ({new_p}): modified {joined}{trailing_editorial_hint}"
             anti_edits.append(msg)
             hotspots.append(
                 {
@@ -558,7 +635,7 @@ def _detect_anti_spec_and_hazard_tampering(
                     "path": new_p,
                     "line": 1,
                     "symbol": doc_stem,
-                    "detail": f"Modified existing `{joined}` in `{doc_stem}`",
+                    "detail": f"Modified existing `{joined}` in `{doc_stem}`{trailing_editorial_hint}",
                 }
             )
 
@@ -786,6 +863,7 @@ def compute_pillar_design_and_spec_links(
     spec_dir_override: Optional[str],
     hazards_dir_override: Optional[str],
     no_spec_change_manifest: Optional[Path | str],
+    editorial_amendment_manifest: Optional[Path | str] = None,
 ) -> Tuple[
     Dict[str, Any],
     List[Dict[str, Any]],
@@ -909,6 +987,7 @@ def compute_pillar_design_and_spec_links(
         hazards_dir=eff_haz_dir,
         config=cfg,
         fail_on_unacked=False,
+        editorial_amendment_manifest=editorial_amendment_manifest,
     )
     amended_strings: List[str] = []
     for item in amend_res.get("amended_accepted_specs") or ():
@@ -1055,6 +1134,68 @@ def compute_pillar_design_and_spec_links(
                 changed_modules_by_node.setdefault(nid, []).append(new_p)
 
     touched_spec_set = set(touched_spec_paths)
+    # Co-amendment checklist (#73): when a PR modifies a DEC-*.md, surface untouched linked CAP-*.md
+    # and any existing companion spec/references/<ID>-REF.md sheets as advisory verification prompts.
+    co_amendment_prompts: List[Dict[str, Any]] = []
+    refs_dir_rel = f"{spec_rel}/references"
+    refs_dir_path = root / refs_dir_rel
+    for did, dec in sorted(decs_by_id.items()):
+        dec_path = str(dec.get("path") or "")
+        if dec_path not in touched_spec_set:
+            continue
+        linked_cap_ids = sorted(
+            set(dec.get("capabilities") or ())
+            | {
+                cid
+                for cid, cap in caps_by_id.items()
+                if did in (cap.get("decisions") or ()) or did in (cap.get("retired_decisions") or ())
+            }
+        )
+        untouched_caps: List[Dict[str, str]] = []
+        companion_candidates: List[str] = [f"{refs_dir_rel}/{did}-REF.md"]
+        for cid in linked_cap_ids:
+            cap = caps_by_id.get(cid)
+            if not cap:
+                continue
+            c_path = str(cap.get("path") or "")
+            if c_path and c_path not in touched_spec_set:
+                untouched_caps.append({"id": cid, "path": c_path})
+            companion_candidates.append(f"{refs_dir_rel}/{cid}-REF.md")
+            for ctr_rel in cap.get("contracts") or ():
+                ctr_stem = Path(str(ctr_rel)).stem
+                if ctr_stem:
+                    companion_candidates.append(f"{refs_dir_rel}/{ctr_stem}-REF.md")
+        untouched_refs: List[str] = []
+        if refs_dir_path.is_dir() and not refs_dir_path.is_symlink():
+            for ref_rel in sorted(set(companion_candidates)):
+                ref_fp = root / ref_rel
+                if ref_fp.is_file() and not ref_fp.is_symlink() and ref_rel not in touched_spec_set:
+                    untouched_refs.append(ref_rel)
+        if untouched_caps or untouched_refs:
+            targets_preview = [item["path"] for item in untouched_caps] + untouched_refs
+            msg = (
+                f"Modified {did} ({dec_path}) without co-verifying linked spec doc(s): "
+                f"{', '.join(targets_preview)}; verify linked CAP summaries and companion -REF.md sheets remain aligned."
+            )
+            co_amendment_prompts.append(
+                {
+                    "decision_id": did,
+                    "decision_path": dec_path,
+                    "untouched_capabilities": untouched_caps,
+                    "untouched_companion_refs": untouched_refs,
+                    "message": msg,
+                }
+            )
+            design_hotspots.append(
+                {
+                    "kind": "decision_co_amendment_check",
+                    "path": dec_path,
+                    "line": 1,
+                    "symbol": did,
+                    "detail": msg,
+                }
+            )
+
     lineage: List[Dict[str, Any]] = []
     linked_pos_raw: List[str] = []
     linked_neg_raw: List[str] = []
@@ -1250,6 +1391,7 @@ def compute_pillar_design_and_spec_links(
             "pending_fragments": pending_files,
             "violations": index_viols,
         },
+        "co_amendment_prompts": co_amendment_prompts,
         "violations": all_design_violations,
     }
     return (
@@ -1426,6 +1568,7 @@ def compute_sdid_review_pack_pillars(
         spec_dir_override=context.get("spec_dir"),
         hazards_dir_override=context.get("hazards_dir"),
         no_spec_change_manifest=context.get("no_spec_change_manifest"),
+        editorial_amendment_manifest=context.get("editorial_amendment_manifest"),
     )
     pillar_eval = compute_pillar_evaluation(
         root,

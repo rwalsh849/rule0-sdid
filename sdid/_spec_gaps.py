@@ -26,7 +26,7 @@ except ImportError:  # Windows
     _fcntl = None  # type: ignore[assignment]
 
 from sdid._spec_yaml import SpecGuardError, resolve_inside_root
-from sdid.config import ProjectConfig, load_config
+from sdid.config import ProjectConfig, load_config, resolve_prose_code_ref_hygiene_policy
 
 SPEC_GAP_LOG_FILENAME = "rule0_spec_gaps.jsonl"
 SPEC_LOOKUP_STATE_PREFIX = "rule0_spec_lookup_"
@@ -69,6 +69,13 @@ _HEX_OR_SECRET_RE = re.compile(
 _CODE_REF_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|cpp|cc|c|h|hpp|rb|cs|swift))(?![A-Za-z0-9_.-])"
 )
+_CODE_REF_GLOB_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])("
+    r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|cpp|cc|c|h|hpp|rb|cs|swift)"
+    r"|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/\*\*?(?!/)"
+    r")(?![A-Za-z0-9_.-])"
+)
+_SAFE_ACK_NODE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _PROSE_HYGIENE_TARGETS: Tuple[Tuple[str, str], ...] = (
     ("capabilities", "CAP-"),
     ("decisions", "DEC-"),
@@ -339,13 +346,19 @@ def _match_glob(rel_posix: str, pattern: str) -> bool:
     return False
 
 
-def _load_graph_node_globs(repo_root: Path, config: ProjectConfig) -> List[Tuple[str, Tuple[str, ...]]]:
+def _load_graph_node_globs(
+    repo_root: Path,
+    config: ProjectConfig,
+    *,
+    spec_dir: Optional[str] = None,
+) -> List[Tuple[str, Tuple[str, ...]]]:
     root = Path(repo_root).resolve()
+    eff_spec_dir = spec_dir if spec_dir is not None else config.spec.spec_dir
     try:
-        spec_dir = resolve_inside_root(config.spec.spec_dir, root, field="spec_dir", source="spec_gaps")
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="spec_gaps")
     except SpecGuardError:
         return []
-    graph_file = spec_dir / "architecture" / "system_graph.json"
+    graph_file = spec_path / "architecture" / "system_graph.json"
     if not graph_file.is_file() or _is_symlink_or_junction(graph_file):
         return []
     try:
@@ -455,15 +468,22 @@ def append_spec_gap_event(
 
 
 def _load_lookup_state(state_path: Path) -> Dict[str, Any]:
+    empty_state: Dict[str, Any] = {
+        "has_lookup": False,
+        "last_lookup_ts": 0.0,
+        "advised_nodes": {},
+        "looked_up_nodes": [],
+        "fallback_logged_nodes": {},
+    }
     if not state_path.is_file() or _is_symlink_or_junction(state_path):
-        return {"has_lookup": False, "last_lookup_ts": 0.0, "advised_nodes": {}}
+        return empty_state
     try:
         doc = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"WARNING: ignoring corrupt spec lookup state {state_path}: {exc}\n")
-        return {"has_lookup": False, "last_lookup_ts": 0.0, "advised_nodes": {}}
+        return empty_state
     if not isinstance(doc, Mapping):
-        return {"has_lookup": False, "last_lookup_ts": 0.0, "advised_nodes": {}}
+        return empty_state
     raw_adv = doc.get("advised_nodes")
     advised: Dict[str, float] = {}
     if isinstance(raw_adv, Mapping):
@@ -471,11 +491,28 @@ def _load_lookup_state(state_path: Path) -> Dict[str, Any]:
             fv = safe_finite_float(v)
             if isinstance(k, str) and k.strip() and fv is not None:
                 advised[k.strip()] = fv
+    raw_fb = doc.get("fallback_logged_nodes")
+    fb_logged: Dict[str, float] = {}
+    if isinstance(raw_fb, Mapping):
+        for k, v in raw_fb.items():
+            fv = safe_finite_float(v)
+            if isinstance(k, str) and k.strip() and fv is not None:
+                fb_logged[k.strip()] = fv
+    raw_nodes = doc.get("looked_up_nodes")
+    looked_up: List[str] = []
+    if isinstance(raw_nodes, list):
+        seen_n: Set[str] = set()
+        for item in raw_nodes:
+            if isinstance(item, str) and item.strip() and item.strip() not in seen_n:
+                seen_n.add(item.strip())
+                looked_up.append(item.strip())
     last_ts = safe_finite_float(doc.get("last_lookup_ts")) or 0.0
     return {
         "has_lookup": bool(doc.get("has_lookup", False)),
         "last_lookup_ts": last_ts,
         "advised_nodes": advised,
+        "looked_up_nodes": looked_up,
+        "fallback_logged_nodes": fb_logged,
     }
 
 
@@ -495,13 +532,15 @@ def _mark_session_lookup(
     conversation_id: str,
     artifact_dir: Optional[str],
     now_ts: float,
+    node_ids: Sequence[str] = (),
 ) -> bool:
-    """Stamp `has_lookup=True` strictly on this session's lookup state file(s). Returns True if newly marked."""
+    """Stamp `has_lookup=True` (and optional looked-up node IDs) strictly on this session's state file(s)."""
     state_paths = _resolve_lookup_state_paths(
         repo_root, conversation_id=conversation_id, artifact_dir=artifact_dir
     )
     if not state_paths:
         return False
+    clean_nodes = [str(n).strip() for n in node_ids if isinstance(n, str) and str(n).strip()]
     newly_marked = False
     for state_path in state_paths:
         with _lock_state_file(state_path):
@@ -510,8 +549,34 @@ def _mark_session_lookup(
                 newly_marked = True
             state["has_lookup"] = True
             state["last_lookup_ts"] = now_ts
+            if clean_nodes:
+                existing_nodes = list(state.get("looked_up_nodes") or ())
+                seen_n = set(existing_nodes)
+                for nid in clean_nodes:
+                    if nid not in seen_n:
+                        seen_n.add(nid)
+                        existing_nodes.append(nid)
+                state["looked_up_nodes"] = existing_nodes
             _save_lookup_state(state_path, state)
     return newly_marked
+
+
+def _get_session_lookup_info(
+    repo_root: Path,
+    *,
+    conversation_id: str,
+    artifact_dir: Optional[str],
+) -> Tuple[bool, Set[str]]:
+    has_lookup = False
+    looked_up: Set[str] = set()
+    for state_path in _resolve_lookup_state_paths(
+        repo_root, conversation_id=conversation_id, artifact_dir=artifact_dir
+    ):
+        st = _load_lookup_state(state_path)
+        if st.get("has_lookup"):
+            has_lookup = True
+        looked_up.update(str(n) for n in (st.get("looked_up_nodes") or ()) if isinstance(n, str) and n)
+    return has_lookup, looked_up
 
 
 def _has_session_lookup(
@@ -520,12 +585,37 @@ def _has_session_lookup(
     conversation_id: str,
     artifact_dir: Optional[str],
 ) -> bool:
-    for state_path in _resolve_lookup_state_paths(
+    has_lookup, _nodes = _get_session_lookup_info(
         repo_root, conversation_id=conversation_id, artifact_dir=artifact_dir
-    ):
-        if _load_lookup_state(state_path).get("has_lookup"):
-            return True
-    return False
+    )
+    return has_lookup
+
+
+def _extract_context_for_targets_from_command(cmd_line: str) -> List[str]:
+    targets: List[str] = []
+    for segment in _SHELL_SPLIT_RE.split(cmd_line):
+        seg = segment.strip()
+        if not seg or not _command_segment_queries_spec(seg):
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--context-for" and idx + 1 < len(tokens):
+                cand = tokens[idx + 1].strip()
+                if cand and not cand.startswith("-"):
+                    targets.append(cand)
+                idx += 2
+                continue
+            if tok.startswith("--context-for="):
+                cand = tok[len("--context-for=") :].strip()
+                if cand:
+                    targets.append(cand)
+            idx += 1
+    return targets
 
 
 def _command_segment_queries_spec(segment: str) -> bool:
@@ -599,11 +689,28 @@ def record_spec_command_lookup_from_hook(
     if not conv_id and not artifact_dir:
         return False
     ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    resolved_root = Path(hook_root).resolve()
+    cmd_node_ids: List[str] = []
+    ctx_targets = _extract_context_for_targets_from_command(cmd_line)
+    if ctx_targets:
+        known_node_ids = {nid for nid, _globs in _load_graph_node_globs(resolved_root, config)}
+        file_targets: List[str] = []
+        for t in ctx_targets:
+            if t in known_node_ids:
+                if t not in cmd_node_ids:
+                    cmd_node_ids.append(t)
+            else:
+                file_targets.append(t)
+        if file_targets:
+            for nid in map_files_to_graph_nodes(resolved_root, config, file_targets, base_dir=resolved_root):
+                if nid not in cmd_node_ids:
+                    cmd_node_ids.append(nid)
     _mark_session_lookup(
-        Path(hook_root).resolve(),
+        resolved_root,
         conversation_id=conv_id,
         artifact_dir=artifact_dir,
         now_ts=float(ref_now.timestamp()),
+        node_ids=cmd_node_ids,
     )
     return True
 
@@ -623,14 +730,16 @@ def record_spec_lookup_receipt(
         return False
     ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     eff_conv = str(conversation_id or "").strip()
+    clean_nodes = [str(n).strip() for n in node_ids if isinstance(n, str) and str(n).strip()]
     if eff_conv or (isinstance(artifact_dir, str) and artifact_dir.strip()):
         _mark_session_lookup(
             repo_root,
             conversation_id=eff_conv,
             artifact_dir=artifact_dir,
             now_ts=float(ref_now.timestamp()),
+            node_ids=clean_nodes,
         )
-    primary_node = next((str(n).strip() for n in node_ids if isinstance(n, str) and n.strip()), None)
+    primary_node = clean_nodes[0] if clean_nodes else None
     return append_spec_gap_event(
         repo_root,
         kind="spec_lookup",
@@ -673,14 +782,19 @@ def record_search_outcome(
     ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     top_score: Optional[float] = None
     first_node: Optional[str] = None
+    hit_nodes: List[str] = []
     if hits:
         top_score = safe_finite_float(hits[0].get("score"))
         first_node = _extract_hit_node_id(hits[0])
+        for h in hits[:5]:
+            hn = _extract_hit_node_id(h)
+            if hn and hn not in hit_nodes:
+                hit_nodes.append(hn)
     record_spec_lookup_receipt(
         repo_root,
         config,
         kind="search",
-        node_ids=[first_node] if first_node else (),
+        node_ids=hit_nodes,
         conversation_id=conversation_id,
         artifact_dir=artifact_dir,
         now=ref_now,
@@ -828,14 +942,45 @@ def evaluate_read_before_spec_hook(
     if not _is_under_any_prefix(rel, config.rule0.strict_src_dirs):
         return None
 
-    if _has_pre_edit_context_receipt(root, conversation_id=conv_id, artifact_dir=artifact_dir):
-        return None
-    if _has_session_lookup(root, conversation_id=conv_id, artifact_dir=artifact_dir):
-        return None
-
     matched_nodes = map_files_to_graph_nodes(root, config, [rel], base_dir=root)
     node_id = matched_nodes[0] if matched_nodes else None
     node_key = node_id or "__unmapped__"
+
+    has_lookup, looked_up_nodes = _get_session_lookup_info(
+        root, conversation_id=conv_id, artifact_dir=artifact_dir
+    )
+    has_pre_edit_receipt = _has_pre_edit_context_receipt(
+        root, conversation_id=conv_id, artifact_dir=artifact_dir
+    )
+
+    if has_lookup or has_pre_edit_receipt:
+        # Session already consulted spec/. Only record a high-precision post_spec_fallback_read
+        # when the session explicitly looked up THIS node via --search / --context-for and still
+        # fell back to reading source code in this node (always silent & non-blocking!).
+        if node_id and node_id in looked_up_nodes:
+            state_path = _resolve_cooldown_state_path(root, conversation_id=conv_id, artifact_dir=artifact_dir)
+            should_log_fb = True
+            if state_path is not None:
+                with _lock_state_file(state_path):
+                    state = _load_lookup_state(state_path)
+                    fb_nodes: Dict[str, float] = dict(state.get("fallback_logged_nodes") or {})
+                    prev_fb = safe_finite_float(fb_nodes.get(node_key))
+                    if prev_fb is not None and (now_ts - prev_fb) < max(0.0, float(cooldown_seconds)):
+                        should_log_fb = False
+                    else:
+                        fb_nodes[node_key] = now_ts
+                        state["fallback_logged_nodes"] = fb_nodes
+                        _save_lookup_state(state_path, state)
+            if should_log_fb:
+                append_spec_gap_event(
+                    root,
+                    kind="post_spec_fallback_read",
+                    node_id=node_id,
+                    file_count=1,
+                    tool=tool_name,
+                    now=ref_now,
+                )
+        return None
 
     state_path = _resolve_cooldown_state_path(root, conversation_id=conv_id, artifact_dir=artifact_dir)
     if state_path is not None:
@@ -853,7 +998,7 @@ def evaluate_read_before_spec_hook(
 
     append_spec_gap_event(
         root,
-        kind="code_fallback_read",
+        kind="cold_start_read",
         node_id=node_id,
         file_count=1,
         tool=tool_name,
@@ -888,13 +1033,81 @@ def _parse_iso_utc(raw: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def ack_spec_gaps(
+    repo_root: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    node_ids: Sequence[str] = (),
+    ack_all: bool = False,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Append metadata-only `gap_backfilled` watermark event(s) to `<common_gitdir>/rule0_spec_gaps.jsonl` (`#71`)."""
+    clean_nodes: List[str] = []
+    seen: Set[str] = set()
+    for raw in node_ids:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("--node must be a non-empty node ID")
+        val = raw.strip()
+        if not _SAFE_ACK_NODE_RE.match(val):
+            raise ValueError(f"Invalid --node ID for --ack-gaps: {raw!r}")
+        if val not in seen:
+            seen.add(val)
+            clean_nodes.append(val)
+    if ack_all and clean_nodes:
+        raise ValueError("Specify either --all or --node NODE_ID ..., not both")
+    if not ack_all and not clean_nodes:
+        raise ValueError("--ack-gaps requires --all or at least one --node NODE_ID")
+
+    root = Path(repo_root).resolve()
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    targets = ["*"] if ack_all else clean_nodes
+    recorded = 0
+    for target_nid in targets:
+        if append_spec_gap_event(
+            root,
+            kind="gap_backfilled",
+            node_id=target_nid,
+            tool="ack_gaps",
+            now=ref_now,
+        ):
+            recorded += 1
+    return {
+        "ok": recorded == len(targets) and recorded > 0,
+        "recorded_events": recorded,
+        "acked_nodes": targets,
+        "ts": ref_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "log_path": str(resolve_spec_gap_log_path(root) or ""),
+    }
+
+
+def _empty_gap_summary(window_days: int) -> Dict[str, Any]:
+    return {
+        "log_exists": False,
+        "window_days": window_days,
+        "total_gap_events": 0,
+        "search_misses": 0,
+        "code_fallback_reads": 0,
+        "cold_start_reads": 0,
+        "post_spec_fallback_reads": 0,
+        "legacy_code_fallback_reads": 0,
+        "manual_gaps": 0,
+        "spec_lookups": 0,
+        "acked_gap_events": 0,
+        "code_fallback_rate_pct": None,
+        "spec_self_sufficiency_pct": None,
+        "skipped_corrupt_lines": 0,
+        "watermarks": {},
+        "by_node": [],
+    }
+
+
 def summarize_spec_gaps(
     repo_root: Path,
     *,
     window_days: int = 14,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Summarize metadata-only spec-gap & spec-lookup telemetry over ``window_days``."""
+    """Summarize metadata-only spec-gap & spec-lookup telemetry over ``window_days`` honoring `--ack-gaps` watermarks."""
     if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
         raise ValueError(f"window_days must be a positive integer, got {window_days!r}")
     ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
@@ -906,45 +1119,18 @@ def summarize_spec_gaps(
     log_path = resolve_spec_gap_log_path(repo_root)
     log_exists = bool(log_path is not None and log_path.is_file() and not _is_symlink_or_junction(log_path))
     if not log_exists or log_path is None:
-        return {
-            "log_exists": False,
-            "window_days": window_days,
-            "total_gap_events": 0,
-            "search_misses": 0,
-            "code_fallback_reads": 0,
-            "manual_gaps": 0,
-            "spec_lookups": 0,
-            "code_fallback_rate_pct": None,
-            "spec_self_sufficiency_pct": None,
-            "skipped_corrupt_lines": 0,
-            "by_node": [],
-        }
+        return _empty_gap_summary(window_days)
 
-    search_misses = 0
-    code_fallback_reads = 0
-    manual_gaps = 0
-    spec_lookups = 0
-    skipped = 0
-    node_stats: Dict[str, Counter[str]] = {}
     try:
         raw_text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         sys.stderr.write(f"WARNING: failed reading spec-gap telemetry {log_path}: {exc}\n")
-        return {
-            "log_exists": False,
-            "window_days": window_days,
-            "total_gap_events": 0,
-            "search_misses": 0,
-            "code_fallback_reads": 0,
-            "manual_gaps": 0,
-            "spec_lookups": 0,
-            "code_fallback_rate_pct": None,
-            "spec_self_sufficiency_pct": None,
-            "skipped_corrupt_lines": 0,
-            "by_node": [],
-        }
+        return _empty_gap_summary(window_days)
 
-    for raw_line in raw_text.splitlines():
+    skipped = 0
+    parsed_records: List[Tuple[int, datetime, str, str]] = []
+    watermarks_by_node: Dict[str, Tuple[datetime, int]] = {}
+    for line_idx, raw_line in enumerate(raw_text.splitlines()):
         line = raw_line.strip()
         if not line:
             continue
@@ -960,24 +1146,60 @@ def summarize_spec_gaps(
         if parsed_ts is None:
             skipped += 1
             continue
-        if parsed_ts < cutoff:
-            continue
         kind = str(obj.get("kind") or "").strip()
         raw_node = obj.get("node_id")
         nid = raw_node.strip() if isinstance(raw_node, str) and raw_node.strip() else "unmapped"
+        if kind == "gap_backfilled":
+            if parsed_ts <= ref_now:
+                prev_wm = watermarks_by_node.get(nid)
+                cand_wm = (parsed_ts, line_idx)
+                if prev_wm is None or cand_wm > prev_wm:
+                    watermarks_by_node[nid] = cand_wm
+            continue
+        if parsed_ts < cutoff:
+            continue
+        parsed_records.append((line_idx, parsed_ts, kind, nid))
+
+    search_misses = 0
+    cold_start_reads = 0
+    post_spec_fallback_reads = 0
+    legacy_code_fallback_reads = 0
+    manual_gaps = 0
+    spec_lookups = 0
+    acked_gap_events = 0
+    node_stats: Dict[str, Counter[str]] = {}
+    global_wm = watermarks_by_node.get("*")
+
+    for line_idx, parsed_ts, kind, nid in parsed_records:
         if kind == "spec_lookup":
             spec_lookups += 1
             continue
+        if kind not in ("search_miss", "code_fallback_read", "cold_start_read", "post_spec_fallback_read", "manual_gap"):
+            continue
+        node_wm = watermarks_by_node.get(nid)
+        eff_wm: Optional[Tuple[datetime, int]] = None
+        if global_wm is not None and node_wm is not None:
+            eff_wm = max(global_wm, node_wm)
+        elif global_wm is not None:
+            eff_wm = global_wm
+        elif node_wm is not None:
+            eff_wm = node_wm
+        if eff_wm is not None and (parsed_ts, line_idx) < eff_wm:
+            acked_gap_events += 1
+            continue
         if kind == "search_miss":
             search_misses += 1
+        elif kind == "cold_start_read":
+            cold_start_reads += 1
+        elif kind == "post_spec_fallback_read":
+            post_spec_fallback_reads += 1
         elif kind == "code_fallback_read":
-            code_fallback_reads += 1
+            legacy_code_fallback_reads += 1
         elif kind == "manual_gap":
             manual_gaps += 1
-        else:
-            continue
         node_stats.setdefault(nid, Counter())[kind] += 1
 
+    code_fallback_reads = cold_start_reads + post_spec_fallback_reads + legacy_code_fallback_reads
     total_gaps = search_misses + code_fallback_reads + manual_gaps
     spec_answered = max(0, spec_lookups - search_misses)
     total_design_queries = max(spec_lookups, search_misses) + code_fallback_reads + manual_gaps
@@ -993,7 +1215,14 @@ def summarize_spec_gaps(
             "node_id": nid,
             "total": int(sum(counts.values())),
             "search_misses": int(counts.get("search_miss", 0)),
-            "code_fallback_reads": int(counts.get("code_fallback_read", 0)),
+            "code_fallback_reads": int(
+                counts.get("cold_start_read", 0)
+                + counts.get("post_spec_fallback_read", 0)
+                + counts.get("code_fallback_read", 0)
+            ),
+            "cold_start_reads": int(counts.get("cold_start_read", 0)),
+            "post_spec_fallback_reads": int(counts.get("post_spec_fallback_read", 0)),
+            "legacy_code_fallback_reads": int(counts.get("code_fallback_read", 0)),
             "manual_gaps": int(counts.get("manual_gap", 0)),
         }
         for nid, counts in sorted(
@@ -1008,11 +1237,16 @@ def summarize_spec_gaps(
         "total_gap_events": total_gaps,
         "search_misses": search_misses,
         "code_fallback_reads": code_fallback_reads,
+        "cold_start_reads": cold_start_reads,
+        "post_spec_fallback_reads": post_spec_fallback_reads,
+        "legacy_code_fallback_reads": legacy_code_fallback_reads,
         "manual_gaps": manual_gaps,
         "spec_lookups": spec_lookups,
+        "acked_gap_events": acked_gap_events,
         "code_fallback_rate_pct": fallback_rate,
         "spec_self_sufficiency_pct": self_suff,
         "skipped_corrupt_lines": skipped,
+        "watermarks": {nid: wm[0].strftime("%Y-%m-%dT%H:%M:%SZ") for nid, wm in sorted(watermarks_by_node.items())},
         "by_node": by_node[:10],
     }
 
@@ -1040,12 +1274,14 @@ def advise_spec_backfill_gaps(
         "level": 2,
         "reason": (
             f"[SdidBackfillGap] {summary['total_gap_events']} spec-gap event(s) in the last {window_days}d "
-            f"(search_misses={summary['search_misses']}, code_fallback_reads={summary['code_fallback_reads']}, "
+            f"(search_misses={summary['search_misses']}, post_spec_fallback_reads={summary['post_spec_fallback_reads']}, "
+            f"cold_start_reads={summary['cold_start_reads']}, legacy_code_fallback_reads={summary['legacy_code_fallback_reads']}, "
             f"manual_gaps={summary['manual_gaps']}; top nodes: {nodes_str})."
         ),
         "suggestion": (
             "Backfill the missing behavioral/architectural invariants, schemas, or decision rationales into the "
-            "owning `CAP-*.md` / `DEC-*.md` / `HAZ-*.md` / `*.schema.json` docs (keep prose behavioral, not a code mirror)."
+            "owning `CAP-*.md` / `DEC-*.md` / `HAZ-*.md` / `*.schema.json` docs (keep prose behavioral, not a code mirror), "
+            "then clear resolved nodes with `sdid spec --ack-gaps --node <NODE_ID>` (or `--all`)."
         ),
         "summary": summary,
     }
@@ -1069,11 +1305,12 @@ def _strip_frontmatter_and_fences(raw_text: str) -> str:
         if not in_fence:
             m_open = _FENCE_OPEN_RE.match(stripped)
             if m_open:
-                in_fence = True
                 run = m_open.group(1)
-                fence_char = run[0]
-                fence_len = len(run)
-                continue
+                if not (run[0] == "`" and "`" in stripped[len(run) :]):
+                    in_fence = True
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    continue
             out_lines.append(line)
         else:
             if stripped.startswith(fence_char * fence_len) and stripped.lstrip(fence_char).strip() == "":
@@ -1083,42 +1320,56 @@ def _strip_frontmatter_and_fences(raw_text: str) -> str:
     return "\n".join(out_lines)
 
 
-def advise_prose_code_ref_hygiene(
+def scan_prose_code_refs(
     repo_root: Path,
     config: Optional[ProjectConfig] = None,
     *,
-    min_refs_per_doc: int = 3,
-) -> Optional[Dict[str, Any]]:
-    """Opt-in (`spec.prose_code_ref_hygiene: true`) advisory flagging spec prose overloaded with mapped source filenames."""
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    max_refs_per_doc: Optional[int] = None,
+    include_globs: bool = False,
+    only_files: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Scan `CAP-*`/`DEC-*`/`HAZ-*` prose (excluding frontmatter & fenced code blocks) for mapped `strict_src_dirs` refs."""
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
-    if not cfg.spec.prose_code_ref_hygiene:
-        return None
+    eff_max = cfg.spec.max_prose_code_refs_per_doc if max_refs_per_doc is None else max_refs_per_doc
+    if isinstance(eff_max, bool) or not isinstance(eff_max, int) or eff_max < 0:
+        raise ValueError(f"max_refs_per_doc must be a non-negative integer, got {eff_max!r}")
+
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
     try:
-        spec_dir = resolve_inside_root(cfg.spec.spec_dir, root, field="spec_dir", source="prose_code_ref_hygiene")
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="prose_code_ref_hygiene")
     except SpecGuardError:
-        return None
-    if not spec_dir.is_dir():
-        return None
-    node_globs = _load_graph_node_globs(root, cfg)
+        return []
+    if not spec_path.is_dir():
+        return []
+
+    node_globs = _load_graph_node_globs(root, cfg, spec_dir=eff_spec_dir)
     if not node_globs:
-        return None
+        return []
 
     skip_dirs = set(cfg.rule0.skip_dirs)
     strict_dirs = cfg.rule0.strict_src_dirs
-    flagged: List[Dict[str, Any]] = []
+    only_set: Optional[Set[str]] = None
+    if only_files is not None:
+        only_set = {str(p).replace("\\", "/").removeprefix("./").strip("/") for p in only_files if str(p).strip()}
+        if not only_set:
+            return []
 
     target_dirs: List[Tuple[Path, str]] = [
-        (spec_dir / subdir_name, prefix) for subdir_name, prefix in _PROSE_HYGIENE_TARGETS
+        (spec_path / subdir_name, prefix) for subdir_name, prefix in _PROSE_HYGIENE_TARGETS
     ]
-    if cfg.spec.hazards_dir:
+    eff_haz_dir = hazards_dir if hazards_dir is not None else cfg.spec.hazards_dir
+    if eff_haz_dir:
         try:
-            custom_haz = resolve_inside_root(cfg.spec.hazards_dir, root, field="hazards_dir", source="prose_code_ref_hygiene")
+            custom_haz = resolve_inside_root(eff_haz_dir, root, field="hazards_dir", source="prose_code_ref_hygiene")
             if all(existing.resolve() != custom_haz.resolve() for existing, _ in target_dirs):
                 target_dirs.append((custom_haz, "HAZ-"))
         except SpecGuardError:
             pass
 
+    flagged: List[Dict[str, Any]] = []
     for layer_dir, prefix in target_dirs:
         if _is_symlink_or_junction(layer_dir) or not layer_dir.is_dir():
             continue
@@ -1133,8 +1384,13 @@ def advise_prose_code_ref_hygiene(
                     continue
                 try:
                     rel_doc = fp.resolve().relative_to(root).as_posix()
+                except (OSError, ValueError):
+                    continue
+                if only_set is not None and rel_doc not in only_set:
+                    continue
+                try:
                     raw_text = fp.read_text(encoding="utf-8-sig")
-                except (OSError, UnicodeDecodeError, ValueError):
+                except (OSError, UnicodeDecodeError):
                     continue
                 prose = _strip_frontmatter_and_fences(raw_text)
                 mapped_refs: Set[str] = set()
@@ -1144,18 +1400,101 @@ def advise_prose_code_ref_hygiene(
                         continue
                     if any(_match_glob(cand_rel, pat) for _nid, globs in node_globs for pat in globs):
                         mapped_refs.add(cand_rel)
-                if len(mapped_refs) >= max(1, int(min_refs_per_doc)):
+                if include_globs:
+                    for m in _CODE_REF_GLOB_TOKEN_RE.finditer(prose):
+                        cand_glob = m.group(1).replace("\\", "/").removeprefix("./").strip("/")
+                        if "*" not in cand_glob:
+                            continue
+                        static_prefix = cand_glob.split("*", 1)[0].rstrip("/")
+                        if not static_prefix or not _is_under_any_prefix(static_prefix, strict_dirs):
+                            continue
+                        mapped_refs.add(cand_glob)
+                if len(mapped_refs) > eff_max:
                     flagged.append(
                         {
                             "file": rel_doc,
                             "code_ref_count": len(mapped_refs),
+                            "max_refs_per_doc": eff_max,
                             "refs": sorted(mapped_refs)[:8],
                         }
                     )
 
+    flagged.sort(key=lambda item: (-int(item["code_ref_count"]), str(item["file"])))
+    return flagged
+
+
+def audit_prose_code_ref_hygiene(
+    repo_root: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    max_refs_per_doc: Optional[int] = None,
+    only_files: Optional[Sequence[str]] = None,
+    force: bool = False,
+) -> List[str]:
+    """Fail closed with `[SpecProseCodeRefHygiene]` when spec prose exceeds `max_prose_code_refs_per_doc` (`#70`)."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    policy = resolve_prose_code_ref_hygiene_policy(cfg.spec)
+    if not force and policy != "enforce":
+        return []
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="prose_code_ref_hygiene")
+    except SpecGuardError as exc:
+        return [f"[SpecProseCodeRefHygiene] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecProseCodeRefHygiene] Spec directory does not exist: {eff_spec_dir}"]
+    eff_max = cfg.spec.max_prose_code_refs_per_doc if max_refs_per_doc is None else max_refs_per_doc
+    flagged = scan_prose_code_refs(
+        root,
+        cfg,
+        spec_dir=eff_spec_dir,
+        hazards_dir=hazards_dir,
+        max_refs_per_doc=eff_max,
+        include_globs=True,
+        only_files=only_files,
+    )
+    violations: List[str] = []
+    for item in flagged:
+        refs_str = ", ".join(item["refs"])
+        violations.append(
+            f"[SpecProseCodeRefHygiene] {item['file']}: embeds {item['code_ref_count']} raw strict_src_dirs "
+            f"code ref(s)/glob(s) (max {eff_max}): [{refs_str}]; reference system_graph node IDs, "
+            f"CAP-*/DEC-*/CONTRACT-* IDs, or behavioral module symbols instead of raw filenames "
+            "(including inside `## Anti-Specs (Do Not Rebuild)`)"
+        )
+    return violations
+
+
+def advise_prose_code_ref_hygiene(
+    repo_root: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    min_refs_per_doc: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Opt-in (`prose_code_ref_hygiene: true` or policy `'advise'`/`'enforce'`) advisory for raw code refs in prose."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    policy = resolve_prose_code_ref_hygiene_policy(cfg.spec)
+    if policy == "off":
+        return None
+    if min_refs_per_doc is None:
+        eff_max = cfg.spec.max_prose_code_refs_per_doc
+        eff_min = eff_max + 1
+    else:
+        eff_min = max(1, int(min_refs_per_doc))
+        eff_max = eff_min - 1
+
+    flagged = scan_prose_code_refs(
+        root,
+        cfg,
+        max_refs_per_doc=eff_max,
+        include_globs=(policy == "enforce"),
+    )
     if not flagged:
         return None
-    flagged.sort(key=lambda item: (-int(item["code_ref_count"]), str(item["file"])))
     summary = ", ".join(f"{item['file']} ({item['code_ref_count']} refs)" for item in flagged[:5])
     if len(flagged) > 5:
         summary += f" (+{len(flagged) - 5} more)"
@@ -1163,12 +1502,13 @@ def advise_prose_code_ref_hygiene(
         "id": "sdid_prose_code_ref_hygiene",
         "level": 2,
         "reason": (
-            f"Spec prose in {len(flagged)} doc(s) embeds >= {min_refs_per_doc} raw `strict_src_dirs` filenames "
+            f"Spec prose in {len(flagged)} doc(s) embeds >= {eff_min} raw `strict_src_dirs` filenames "
             f"already mapped in `system_graph.json` ({summary})."
         ),
         "suggestion": (
-            "Keep `CAP-*`/`DEC-*`/`HAZ-*` prose focused on architectural boundaries, behavioral invariants, and "
-            "typed schemas (`system_graph.json` `module_globs` already owns implementation file mapping)."
+            "Keep `CAP-*`/`DEC-*`/`HAZ-*` prose (including `## Anti-Specs (Do Not Rebuild)`) focused on "
+            "architectural boundaries, node IDs, behavioral invariants, and module symbols rather than raw filenames "
+            "(`system_graph.json` `module_globs` already owns implementation file mapping)."
         ),
         "files": flagged,
     }

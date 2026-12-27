@@ -1531,6 +1531,34 @@ def build_sdid_scorecard(
         window_days=window_days,
         now=datetime.fromtimestamp(now_ts, tz=timezone.utc),
     )
+    raw_min_ss_pct = getattr(cfg.spec, "min_self_sufficiency_pct", None)
+    min_ss_pct: Optional[float] = None
+    if raw_min_ss_pct is not None:
+        if isinstance(raw_min_ss_pct, bool) or not isinstance(raw_min_ss_pct, (int, float)):
+            raise ValueError(f"min_self_sufficiency_pct must be a finite number in [0, 100], got {raw_min_ss_pct!r}")
+        min_ss_val = float(raw_min_ss_pct)
+        if not math.isfinite(min_ss_val) or min_ss_val < 0.0 or min_ss_val > 100.0:
+            raise ValueError(f"min_self_sufficiency_pct must be a finite number in [0, 100], got {raw_min_ss_pct!r}")
+        min_ss_pct = min_ss_val
+    actual_ss_pct = spec_gaps.get("spec_self_sufficiency_pct")
+    if min_ss_pct is None:
+        budget_status = "not_configured"
+        budget_breached = False
+    elif actual_ss_pct is None:
+        budget_status = "no_data"
+        budget_breached = False
+    elif float(actual_ss_pct) < float(min_ss_pct):
+        budget_status = "breached"
+        budget_breached = True
+    else:
+        budget_status = "ok"
+        budget_breached = False
+    self_sufficiency_budget = {
+        "min_self_sufficiency_pct": min_ss_pct,
+        "actual_self_sufficiency_pct": actual_ss_pct,
+        "status": budget_status,
+        "breached": budget_breached,
+    }
 
     return {
         "schema_version": "1.0",
@@ -1567,6 +1595,7 @@ def build_sdid_scorecard(
         "architectural_coupling": coupling_info,
         "hill_climbing_yield": hill_climbing,
         "spec_self_sufficiency": spec_gaps,
+        "self_sufficiency_budget": self_sufficiency_budget,
     }
 
 
@@ -1651,8 +1680,17 @@ def render_sdid_scorecard_markdown(report: Mapping[str, Any]) -> str:
             f"- **Spec Self-Sufficiency (Design-First Q&A):** `{_fmt(ss.get('spec_self_sufficiency_pct'), '%')}` "
             f"| **Code-Fallback Rate:** `{_fmt(ss.get('code_fallback_rate_pct'), '%')}` "
             f"(lookups={ss.get('spec_lookups', 0)}, search_misses={ss.get('search_misses', 0)}, "
+            f"post_spec_fallback_reads={ss.get('post_spec_fallback_reads', 0)}, "
+            f"cold_start_reads={ss.get('cold_start_reads', 0)}, "
             f"code_fallback_reads={ss.get('code_fallback_reads', 0)}, manual_gaps={ss.get('manual_gaps', 0)})"
         )
     else:
         lines.append("- **Spec Self-Sufficiency (Design-First Q&A):** `n/a` (`spec.spec_gap_telemetry` off or no events)")
+    budget = report.get("self_sufficiency_budget") or {}
+    if budget.get("min_self_sufficiency_pct") is not None:
+        lines.append(
+            f"- **Self-Sufficiency Budget:** `{budget.get('status')}` "
+            f"(actual={_fmt(budget.get('actual_self_sufficiency_pct'), '%')}, "
+            f"min_self_sufficiency_pct={budget.get('min_self_sufficiency_pct')}%)"
+        )
     return "\n".join(lines) + "\n"
