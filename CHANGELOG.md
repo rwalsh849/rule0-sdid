@@ -2,6 +2,22 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.12.1 (2026-12-27)
+
+Drop-in patch release scoping `audit_probe_to_production_distillation()` strictly to probe-related diffs so pure intra-node `engineering`-track refactors are never blocked by unrelated `needs_data` / `unverified` decisions (`#78`, PR #80), eliminating all 22 unsafe `.lstrip('./')` path strips across `sdid/` (PR #79), hardening `resolve_prose_code_ref_hygiene_policy()` against foreign `SpecConfig` duck-types (PR #79), and cross-linking `rule0`'s Test-Until-Failure & Honest-Harness Principle in `standards/EVAL_AND_OUTPUT_AUDIT.md` (PR #77).
+
+### Fixed & Added
+- **Probe-Distillation Scoping for Intra-Node Refactors (`sdid/_spec_evals.py`, `tests/test_design_development.py` — PR #80, closes #78):**
+  - Scoped `audit_probe_to_production_distillation()` to gate strictly when `probe_related` (`from_probe or diff_touches_probe`) is true, unblocking pure intra-node refactors inside `engineering`-track nodes while preserving fail-closed `[SpecDistillationGoalGap]` on probe-to-production moves/co-modifications and `[SpecResearchGraduation]` on `research -> engineering` transitions.
+- **Dot-Directory-Safe Path Normalization & Foreign `SpecConfig` Interop (`sdid/config.py`, `sdid/_spec_analysis.py`, `sdid/_spec_brownfield.py`, `sdid/_spec_decision_meta.py`, `sdid/_spec_evals.py`, `sdid/_spec_pending.py`, `sdid/rule0_plugin.py`, `.agents/rule0.json`, `tests/test_spec_brownfield_ratchet.py` — PR #79):**
+  - Replaced all 22 unsafe `.lstrip('./')` calls with `strip_leading_dot_slash()` (fixing a live bug where `.agents/rule0.json` was corrupted to `agents/rule0.json` inside `diff_touches_any_spec_prefix()`), enabled `rule0.check_unsafe_path_strip: true`, and guarded `resolve_prose_code_ref_hygiene_policy()` via `getattr(...)` for cross-package `SpecRefConfig` compatibility.
+- **Test-Until-Failure & Honest-Harness Eval Standard (`standards/EVAL_AND_OUTPUT_AUDIT.md` — PR #77):**
+  - Added §3 cross-linking `rwalsh849/rule0`'s `standards/RULE0.md` §7 and `standards/LOOKING_FOR_TROUBLE.md` §6 (boundary sweeps until failure, negative harness-calibration tests under `negative_verification_tests`, default `sdid ledger` persistence, and `DEC-*` `anti_specs` lock-in).
+
+### Upgrade Notes
+- **Drop-in patch release (`0.12.0` → `0.12.1`):** Zero breaking CLI, schema, or compiled-index changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.5" "rule0-sdid==0.12.1" "rule0-poweruser==0.2.6"`.
+
 ## 0.12.0 (2026-12-27)
 
 Minor feature & reliability release introducing atomic locked node-level `[SpecPreEditContext]` receipts (`#68`), opt-in fail-closed prose code-reference & leaf-doc bloat policies (`#70`, `#72`), high-precision `cold_start_read` vs. `post_spec_fallback_read` telemetry with `--ack-gaps` watermarks and weekly scorecard self-sufficiency budgets (`#71`), retired-decision `[CrossLink]` support (Options A & B) with dead-link, co-amendment, and companion `-REF.md` coverage checks (`#73`), and diff-bound editorial hygiene amendment manifests with fence-aware H2 anti-spec tamper protection (`#74`).
