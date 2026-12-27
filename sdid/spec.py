@@ -65,6 +65,11 @@ from sdid._spec_evals import (
     validate_eval_warmstart_exports,
     validate_evals,
 )
+from sdid._spec_gaps import (
+    record_manual_spec_gap,
+    record_search_outcome,
+    record_spec_lookup_receipt,
+)
 from sdid._spec_numeric import (
     audit_boundary_schemas_and_parity,
     audit_schema_numeric_bounds_and_units,
@@ -1064,6 +1069,22 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="With --scorecard, rolling reporting window in days (default: 30)",
     )
+    parser.add_argument(
+        "--record-gap",
+        action="store_true",
+        help="Record an explicit metadata-only Spec Gap event into <common_gitdir>/rule0_spec_gaps.jsonl (requires --topic)",
+    )
+    parser.add_argument(
+        "--topic",
+        default=None,
+        help="With --record-gap, short topic description (scrubbed to metadata-only query terms before logging)",
+    )
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        default=[],
+        help="With --record-gap, optional repo-relative file path(s) mapped to owning system_graph.json NODE-* ID(s)",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return parser
@@ -1136,6 +1157,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--window-days must be >= 1")
     if args.top_k < 1:
         parser.error("--top-k must be >= 1")
+    if args.record_gap and not (args.topic and args.topic.strip()):
+        parser.error("--record-gap requires a non-empty --topic")
+    if args.topic is not None and not args.record_gap:
+        parser.error("--topic requires --record-gap")
+    if args.files and not args.record_gap:
+        parser.error("--files requires --record-gap")
     if args.budget_bytes is not None and args.budget_bytes < 1024:
         parser.error("--budget-bytes must be >= 1024")
     validate_snapshot_args(parser, args)
@@ -1180,6 +1207,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.check_external_locks,
             args.diff_external_lock is not None,
             args.scorecard,
+            args.record_gap,
         ]
     ):
         parser.error(
@@ -1638,6 +1666,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if not sr_res["ok"]:
             exit_code = 1
+        else:
+            record_search_outcome(root, cfg, query=args.search, hits=sr_res.get("hits") or ())
         if args.json:
             json_payload["search"] = sr_res
         elif sr_res["ok"]:
@@ -1662,6 +1692,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             eff_haz_dir = args.hazards_dir if args.hazards_dir is not None else cfg.spec.hazards_dir
             _record_cli_context_receipts(root, ctx, spec_dir=eff_spec_dir, hazards_dir=eff_haz_dir)
+            record_spec_lookup_receipt(
+                root,
+                cfg,
+                kind="context_for",
+                node_ids=[str(n.get("id") or "") for n in (ctx.get("nodes") or ()) if isinstance(n, dict)],
+            )
         if args.json:
             if ctx["ok"] and (args.compact or args.budget_bytes is not None):
                 rendered_md = render_context_markdown(ctx, compact=args.compact, budget_bytes=args.budget_bytes)
@@ -1842,6 +1878,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.scaffold_missing_caps:
         if handle_scaffold_missing_caps_cli(args, root, eff_spec_dir, cfg, json_payload, scaffold_fn=scaffold_missing_caps) != 0:
             exit_code = 1
+
+    if args.record_gap:
+        try:
+            rg_res = record_manual_spec_gap(root, cfg, topic=str(args.topic or ""), files=args.files)
+        except ValueError as exc:
+            exit_code = 1
+            rg_res = {"ok": False, "errors": [str(exc)]}
+        if not rg_res.get("ok"):
+            exit_code = 1
+        if args.json:
+            json_payload["record_gap"] = rg_res
+        elif rg_res.get("ok"):
+            nodes_s = ", ".join(rg_res.get("matched_nodes") or ()) or "unmapped"
+            print(f"OK: Recorded {rg_res['recorded_events']} spec-gap event(s) (nodes: {nodes_s}).")
+        else:
+            errs = rg_res.get("errors") or ["Failed writing spec-gap telemetry (not a Git repository or symlinked log)."]
+            for err in errs:
+                print(f"SPEC VIOLATION: {err}")
 
     if args.scorecard:
         sc_window = args.window_days if args.window_days is not None else 30

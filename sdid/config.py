@@ -214,6 +214,9 @@ class SpecConfig:
     authoritative_domain_layers: Tuple[str, ...] = ()
     index_mode: str = "full"
     index_max_bytes: int = DEFAULT_SPEC_INDEX_MAX_BYTES
+    spec_gap_telemetry: bool = False
+    search_miss_score_threshold: float = 0.0
+    prose_code_ref_hygiene: bool = False
 
 
 @dataclass(frozen=True)
@@ -292,6 +295,9 @@ _KNOWN_SPEC_KEYS = frozenset(
         "authoritative_domain_layers",
         "index_mode",
         "index_max_bytes",
+        "spec_gap_telemetry",
+        "search_miss_score_threshold",
+        "prose_code_ref_hygiene",
     }
 )
 
@@ -553,6 +559,24 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         if "index_max_bytes" in raw
         else defaults.index_max_bytes
     )
+    search_miss_score_threshold = defaults.search_miss_score_threshold
+    if "search_miss_score_threshold" in raw:
+        raw_thr = raw["search_miss_score_threshold"]
+        if isinstance(raw_thr, bool) or not isinstance(raw_thr, (int, float)):
+            raise ConfigError(
+                f"Config field 'spec.search_miss_score_threshold' must be a finite number >= 0, got {raw_thr!r}"
+            )
+        try:
+            thr_val = float(raw_thr)
+        except OverflowError as exc:
+            raise ConfigError(
+                f"Config field 'spec.search_miss_score_threshold' out of float range: {raw_thr!r}"
+            ) from exc
+        if not math.isfinite(thr_val) or thr_val < 0.0:
+            raise ConfigError(
+                f"Config field 'spec.search_miss_score_threshold' must be a finite number >= 0, got {raw_thr!r}"
+            )
+        search_miss_score_threshold = thr_val
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -641,6 +665,13 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         else defaults.authoritative_domain_layers,
         index_mode=index_mode,
         index_max_bytes=index_max_bytes,
+        spec_gap_telemetry=_require_bool(raw["spec_gap_telemetry"], "spec.spec_gap_telemetry")
+        if "spec_gap_telemetry" in raw
+        else defaults.spec_gap_telemetry,
+        search_miss_score_threshold=search_miss_score_threshold,
+        prose_code_ref_hygiene=_require_bool(raw["prose_code_ref_hygiene"], "spec.prose_code_ref_hygiene")
+        if "prose_code_ref_hygiene" in raw
+        else defaults.prose_code_ref_hygiene,
     )
 
 
