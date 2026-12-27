@@ -30,6 +30,10 @@ from sdid._spec_advise import (
     advise_unmapped_sibling_modules,
 )
 from sdid._spec_brownfield import build_spec_first_unspecd_advice
+from sdid._spec_decision_meta import (
+    load_context_receipts,
+    merge_and_save_context_receipts,
+)
 from sdid._spec_gaps import (
     READ_TOOL_NAMES,
     advise_prose_code_ref_hygiene,
@@ -704,41 +708,6 @@ def _resolve_session_context_receipt_path(
     return target
 
 
-def _load_receipt_paths(receipt_path: Path, expected_fingerprint: str) -> Dict[str, str]:
-    if not receipt_path.is_file() or _is_symlink_or_junction_path(receipt_path):
-        return {}
-    try:
-        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        sys.stderr.write(f"WARNING: ignoring corrupt context receipt {receipt_path}: {exc}\n")
-        return {}
-    if not isinstance(doc, Mapping) or doc.get("spec_fingerprint") != expected_fingerprint:
-        return {}
-    raw_paths = doc.get("paths")
-    if not isinstance(raw_paths, Mapping):
-        return {}
-    return {
-        str(k).strip().replace("\\", "/"): str(v)
-        for k, v in raw_paths.items()
-        if isinstance(k, str) and k.strip() and isinstance(v, str)
-    }
-
-
-def _save_receipt_paths(receipt_path: Path, fingerprint: str, paths_map: Mapping[str, str]) -> None:
-    doc = {
-        "schema_version": 1,
-        "spec_fingerprint": fingerprint,
-        "paths": dict(paths_map),
-    }
-    try:
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = receipt_path.with_name(f"{receipt_path.name}.tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(doc, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-        os.replace(tmp, receipt_path)
-    except OSError as exc:
-        sys.stderr.write(f"WARNING: failed saving context receipt {receipt_path}: {exc}\n")
-
-
 def _normalize_repo_target_rel(raw_target: str, base_dir: Path, root_res: Path) -> Optional[str]:
     cleaned = str(raw_target or "").strip().strip("`'\"")
     if not cleaned or "\x00" in cleaned:
@@ -792,38 +761,42 @@ def _is_target_in_pre_edit_scope(
     hazards_rel: str,
     pending_rel: str,
     node_globs: Sequence[Tuple[str, Tuple[str, ...]]],
-) -> Tuple[bool, bool]:
+) -> Tuple[bool, Tuple[str, ...]]:
     skip_dirs = set(config.rule0.skip_dirs)
     if any(part in skip_dirs for part in Path(rel_posix).parts):
-        return False, False
+        return False, ()
     test_dirs = tuple(str(d).strip() for d in getattr(config.test_audit, "test_dirs", ("tests",)) if str(d).strip())
     if _is_under_any_dir(rel_posix, (spec_rel, hazards_rel, pending_rel, *test_dirs)):
-        return False, False
+        return False, ()
     base_name = Path(rel_posix).name
     if base_name.startswith("test_") and base_name.endswith(".py"):
-        return False, False
+        return False, ()
     raw_ignores = getattr(config.spec, "module_coverage_ignore_globs", DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS) or ()
     if any(match_module_glob(rel_posix, str(pat).strip()) for pat in raw_ignores if str(pat).strip()):
-        return False, False
+        return False, ()
 
     raw_exts = getattr(config.spec, "source_extensions", DEFAULT_SPEC_SOURCE_EXTENSIONS) or DEFAULT_SPEC_SOURCE_EXTENSIONS
     source_exts = {str(ext).strip().lower() for ext in raw_exts if str(ext).strip()}
     suffix = Path(rel_posix).suffix.lower()
     if suffix == ".md" and ".md" not in source_exts:
-        return False, False
+        return False, ()
 
-    matched_glob = any(
-        match_module_glob(rel_posix, pat)
-        for _nid, globs in node_globs
-        for pat in globs
+    matched_nodes = tuple(
+        sorted(
+            {
+                nid
+                for nid, globs in node_globs
+                if any(match_module_glob(rel_posix, pat) for pat in globs)
+            }
+        )
     )
-    if matched_glob:
-        return True, True
+    if matched_nodes:
+        return True, matched_nodes
 
     strict_dirs = tuple(str(d).strip() for d in getattr(config.rule0, "strict_src_dirs", ()) if str(d).strip())
     if _is_under_any_dir(rel_posix, strict_dirs) and (not suffix or suffix in source_exts):
-        return True, False
-    return False, False
+        return True, ()
+    return False, ()
 
 
 def _format_pre_edit_context_summary(ctx: Mapping[str, Any]) -> str:
@@ -969,9 +942,9 @@ def evaluate_pre_edit_context_gate(
             return f"[SpecUnmappedTarget] {graph_err}; cannot resolve SDID context for {in_scope_missing}."
         return None
 
-    scoped_targets: List[Tuple[str, bool]] = []
+    scoped_targets: List[Tuple[str, Tuple[str, ...]]] = []
     for rel in rel_targets:
-        in_scope, matched_glob = _is_target_in_pre_edit_scope(
+        in_scope, matched_nodes = _is_target_in_pre_edit_scope(
             rel,
             config=config,
             spec_rel=spec_rel,
@@ -980,9 +953,19 @@ def evaluate_pre_edit_context_gate(
             node_globs=node_globs,
         )
         if in_scope:
-            scoped_targets.append((rel, matched_glob))
+            scoped_targets.append((rel, matched_nodes))
     if not scoped_targets:
         return None
+
+    # Fail closed on unmapped targets BEFORE consulting any receipt cache so a stale/poisoned
+    # path receipt can never bypass [SpecUnmappedTarget].
+    unmapped = [rel for rel, matched_nodes in scoped_targets if not matched_nodes]
+    if unmapped:
+        return (
+            f"[SpecUnmappedTarget] Target(s) {', '.join(unmapped)} match 0 nodes in "
+            f"{spec_rel}/architecture/system_graph.json. Map each production module in system_graph.json "
+            "(and land its Stage-1 spec in spec_first mode) before editing."
+        )
 
     conv_id = str(payload.get("conversationId") or "").strip()
     artifact_dir = payload.get("artifactDirectoryPath")
@@ -992,29 +975,33 @@ def evaluate_pre_edit_context_gate(
         return f"[SpecPreEditContext] {exc}"
 
     fingerprint = compute_spec_fingerprint(root_res, spec_dir=spec_rel, hazards_dir=getattr(config.spec, "hazards_dir", None))
-    session_receipts = _load_receipt_paths(receipt_path, fingerprint)
-    cli_receipts: Dict[str, str] = {}
+    session_paths, session_nodes = load_context_receipts(receipt_path, fingerprint)
+    cli_paths: Dict[str, str] = {}
+    cli_nodes: Dict[str, str] = {}
     common_git = _resolve_common_git_dir_fs(root_res)
     if common_git is not None:
-        cli_receipts = _load_receipt_paths(common_git / "rule0_context_receipts_cli.json", fingerprint)
+        cli_paths, cli_nodes = load_context_receipts(common_git / "rule0_context_receipts_cli.json", fingerprint)
 
-    uncached: List[Tuple[str, bool]] = [
-        (rel, matched_glob)
-        for rel, matched_glob in scoped_targets
-        if session_receipts.get(rel) != fingerprint and cli_receipts.get(rel) != fingerprint
+    def _is_target_cached(rel: str, matched_nodes: Tuple[str, ...]) -> bool:
+        if not matched_nodes:
+            return False
+        if session_paths.get(rel) == fingerprint or cli_paths.get(rel) == fingerprint:
+            return True
+        return all(
+            session_nodes.get(nid) == fingerprint or cli_nodes.get(nid) == fingerprint
+            for nid in matched_nodes
+        )
+
+    uncached: List[Tuple[str, Tuple[str, ...]]] = [
+        (rel, matched_nodes)
+        for rel, matched_nodes in scoped_targets
+        if not _is_target_cached(rel, matched_nodes)
     ]
     if not uncached:
         return None
 
-    unmapped = [rel for rel, matched_glob in uncached if not matched_glob]
-    if unmapped:
-        return (
-            f"[SpecUnmappedTarget] Target(s) {', '.join(unmapped)} match 0 nodes in "
-            f"{spec_rel}/architecture/system_graph.json. Map each production module in system_graph.json "
-            "(and land its Stage-1 spec in spec_first mode) before editing."
-        )
-
-    mapped = [rel for rel, _matched_glob in uncached]
+    mapped = [rel for rel, _matched_nodes in uncached]
+    mapped_nodes = sorted({nid for _rel, mnodes in uncached for nid in mnodes})
     validated = validate_spec(
         root_res,
         spec_dir=spec_rel,
@@ -1030,14 +1017,18 @@ def evaluate_pre_edit_context_gate(
         errs = "; ".join(str(e) for e in (ctx.get("errors") or ())[:5])
         return f"[SpecUnmappedTarget] Context lookup failed for {', '.join(mapped)}: {errs}"
 
-    for rel in mapped:
-        session_receipts[rel] = fingerprint
-    _save_receipt_paths(receipt_path, fingerprint, session_receipts)
+    merge_and_save_context_receipts(
+        receipt_path,
+        fingerprint,
+        paths=mapped,
+        nodes=mapped_nodes,
+    )
 
     summary = _format_pre_edit_context_summary(ctx)
+    node_note = f" (nodes: {', '.join(mapped_nodes)})" if mapped_nodes else ""
     return (
         f"[SpecPreEditContext] Loaded SDID context for {', '.join(mapped)} "
-        f"(session receipt recorded; review invariants and retry):\n{summary}\n"
+        f"(session receipt recorded{node_note}; review invariants and retry):\n{summary}\n"
         "- Tip: for cold-start topic discovery across `spec/`, run `sdid spec --search \"<query>\"` instead of reading full `SPEC_INDEX.md`."
     )
 
