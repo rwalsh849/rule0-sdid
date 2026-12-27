@@ -115,6 +115,7 @@
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_gitignored_untracked_evidence_ref_fails_closed_while_tracked_passes",
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_fails_closed_on_unspecd_merge_step",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
+        "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_multi_owner_unmapped_partial_cli_and_symlink_fail_closed",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_negative_invalid_window_days_and_missing_spec_dir_fail_closed",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_negative_search_and_budget_validation_fail_closed",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_tier_inversion_decision_scope_and_raw_ingest_imports_fail_closed"
@@ -136,7 +137,8 @@
         "rwalsh849/rule0-sdid#50",
         "rwalsh849/rule0-sdid#59",
         "rwalsh849/rule0-sdid#60",
-        "rwalsh849/rule0-sdid#63"
+        "rwalsh849/rule0-sdid#63",
+        "rwalsh849/rule0-sdid#68"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -159,6 +161,8 @@
         "tests/test_hill_climbing_and_ci_fixes.py::TestSdidCiAndHillClimbing::test_train_aware_spec_first_passes_when_merge1_lands_spec_and_merge2_lands_code",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile",
+        "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_node_level_session_receipt_covers_siblings_and_cli_prewarm_dual_profile",
+        "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_parallel_pre_edit_receipts_preserve_all_concurrent_entries",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_calibration_bulk_hygiene_in_place_contract_clarification_and_affected_nodes_blast",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_contract_schema_survival_system_graph_stability_coupling_and_hill_climbing_yield",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_dec_survival_lifecycle_vs_triggered_vs_unplanned_right_censoring_and_blast_radius",
@@ -277,7 +281,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 17,
+    "issue_count": 18,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -379,6 +383,12 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-sdid#68": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-sdid#8": {
         "capabilities": [
           "CAP-004"
@@ -407,6 +417,7 @@
       "rwalsh849/rule0-sdid#59",
       "rwalsh849/rule0-sdid#60",
       "rwalsh849/rule0-sdid#63",
+      "rwalsh849/rule0-sdid#68",
       "rwalsh849/rule0-sdid#8"
     ],
     "source_prs": []
