@@ -30,6 +30,12 @@ from sdid._spec_advise import (
     advise_unmapped_sibling_modules,
 )
 from sdid._spec_brownfield import build_spec_first_unspecd_advice
+from sdid._spec_gaps import (
+    READ_TOOL_NAMES,
+    advise_prose_code_ref_hygiene,
+    advise_spec_backfill_gaps,
+    evaluate_read_before_spec_hook,
+)
 from sdid._spec_parity import parse_test_ref
 from sdid._spec_pr_backstop import audit_spec_first_pr_backstop, resolve_spec_first_diff_base
 from sdid._spec_yaml import SpecGuardError, parse_yaml_subset_frontmatter
@@ -1299,6 +1305,16 @@ class SdidPlugin(_Rule0PluginBase):
         orig_root = Path(str(payload.get("_rule0_repo_root") or repo_root)).resolve()
         cmd_wt = Path(str(payload.get("_rule0_cmd_worktree") or hook_root)).resolve()
         config = coerce_project_config(config, hook_root)
+        tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), Mapping) else {}
+        tool_name = str(tool_call.get("name") or payload.get("tool_name") or payload.get("tool") or "").strip().lower()
+        if tool_name in READ_TOOL_NAMES:
+            return evaluate_read_before_spec_hook(
+                payload,
+                repo_root=orig_root,
+                hook_root=hook_root,
+                config=config,
+                cmd_worktree=cmd_wt,
+            )
         issue_targets = payload.get("_rule0_issue_create_targets")
         targets_seq: Sequence[str] = issue_targets if isinstance(issue_targets, (list, tuple)) else ()
         reason = evaluate_pre_edit_context_gate(
@@ -1312,6 +1328,24 @@ class SdidPlugin(_Rule0PluginBase):
         if reason:
             return {"decision": "deny", "reason": reason}
         return None
+
+    def on_read_tool_use(
+        self,
+        repo_root: Path,
+        config: Any,
+        payload: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        hook_root = Path(str(payload.get("_rule0_hook_root") or repo_root)).resolve()
+        orig_root = Path(str(payload.get("_rule0_repo_root") or repo_root)).resolve()
+        cmd_wt = Path(str(payload.get("_rule0_cmd_worktree") or hook_root)).resolve()
+        cfg = coerce_project_config(config, hook_root)
+        return evaluate_read_before_spec_hook(
+            payload,
+            repo_root=orig_root,
+            hook_root=hook_root,
+            config=cfg,
+            cmd_worktree=cmd_wt,
+        )
 
     def on_advise(
         self,
@@ -1374,6 +1408,12 @@ class SdidPlugin(_Rule0PluginBase):
         sibling_rec = advise_unmapped_sibling_modules(root, config)
         if sibling_rec is not None:
             recommendations.append(sibling_rec)
+        gap_rec = advise_spec_backfill_gaps(root, config)
+        if gap_rec is not None:
+            recommendations.append(gap_rec)
+        prose_rec = advise_prose_code_ref_hygiene(root, config)
+        if prose_rec is not None:
+            recommendations.append(prose_rec)
 
         discovered_ledgers = discover_ledger_files(root, config)
         if discovered_ledgers:

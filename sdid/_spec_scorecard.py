@@ -29,6 +29,7 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_brownfield import match_module_glob
+from sdid._spec_gaps import summarize_spec_gaps
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
     SpecGuardError,
@@ -1525,6 +1526,11 @@ def build_sdid_scorecard(
     median_t_design = _median(all_t_design)
     total_prov = int(dec_info["provisional_total"]) + cap_prov_total
     all_stalled = sorted([*dec_info["stalled_provisional_ids"], *cap_stalled])
+    spec_gaps = summarize_spec_gaps(
+        root,
+        window_days=window_days,
+        now=datetime.fromtimestamp(now_ts, tz=timezone.utc),
+    )
 
     return {
         "schema_version": "1.0",
@@ -1560,6 +1566,7 @@ def build_sdid_scorecard(
         },
         "architectural_coupling": coupling_info,
         "hill_climbing_yield": hill_climbing,
+        "spec_self_sufficiency": spec_gaps,
     }
 
 
@@ -1600,6 +1607,7 @@ def render_sdid_scorecard_markdown(report: Mapping[str, Any]) -> str:
     ps = report.get("provisional_stall") or {}
     ac = report.get("architectural_coupling") or {}
     hc = report.get("hill_climbing_yield") or {}
+    ss = report.get("spec_self_sufficiency") or {}
 
     lines.extend(
         [
@@ -1638,4 +1646,13 @@ def render_sdid_scorecard_markdown(report: Mapping[str, Any]) -> str:
         )
     else:
         lines.append("- **Hill-Climbing Yield:** `n/a` (no experiment ledgers or `EVAL-*` contracts configured)")
+    if ss.get("log_exists") and (int(ss.get("total_gap_events", 0)) > 0 or int(ss.get("spec_lookups", 0)) > 0):
+        lines.append(
+            f"- **Spec Self-Sufficiency (Design-First Q&A):** `{_fmt(ss.get('spec_self_sufficiency_pct'), '%')}` "
+            f"| **Code-Fallback Rate:** `{_fmt(ss.get('code_fallback_rate_pct'), '%')}` "
+            f"(lookups={ss.get('spec_lookups', 0)}, search_misses={ss.get('search_misses', 0)}, "
+            f"code_fallback_reads={ss.get('code_fallback_reads', 0)}, manual_gaps={ss.get('manual_gaps', 0)})"
+        )
+    else:
+        lines.append("- **Spec Self-Sufficiency (Design-First Q&A):** `n/a` (`spec.spec_gap_telemetry` off or no events)")
     return "\n".join(lines) + "\n"

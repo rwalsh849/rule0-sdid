@@ -375,4 +375,35 @@ To prevent **Presentation-Before-Logic Inversion** (where authoritative domain s
 - **Decision / Capability Scope Audit (`[SpecTierInversionDecision]`):** Detects active `DEC-*.md` records whose `## Decision` or `anti_specs` declare hard enforcement/safety/exclusion language (`exclusion`, `no-fly`, `ceiling`, `geofence`, `veto`, `hard limit`, `hard stop`, `safety interlock`, `authoritative state`, etc.) while linking *only* to `tier: interface` capabilities (and not marked `advisory_only: true`). Surfaces as non-blocking advisories in `sdid spec --check` by default, and fails closed when `spec.enforce_logic_first_decisions: true` or `--check-tier-inversion` is enabled.
 - **Opt-In Raw-Ingest Import Guard for `tier: interface` Nodes (`[SpecTierInversionImport]`):** Configure `spec.raw_ingest_modules` (file globs or dotted Python module prefixes) and optional `spec.authoritative_domain_layers` in `.agents/sdid.json` / `.agents/rule0.json`. Any `tier: interface` module directly importing a raw-ingest parser/loader fails closed during `--check-graph-imports`, `--check-tier-inversion`, `SdidPlugin.on_check()`, and `SdidPlugin.on_verify()` (unless annotated with `# rule0-ok:`).
 
+---
+
+## 17. Design-First Q&A & Code-Fallback = Spec Gap (`#63`)
+
+A healthy `spec/` is not only an edit-time guardrail — it is the **primary answer surface** for architectural, behavioral, and design-rationale questions ("how does X work?", "why did we choose Y?", "what are the invariants, limits, or failure modes of Z?").
+
+### 17.1 The 3-Step Design-First Q&A Protocol
+
+1. **Query `spec/` First:** Before grepping or opening implementation source files to answer a design, architecture, or behavior question, query `spec/` via `sdid spec --search "<topic>"`, `sdid spec --context-for <node_or_path>`, or `spec/SPEC_INDEX.md`.
+2. **Fall Back to Code Only When Necessary:** Open implementation source files when `spec/` does not answer the question, or when diagnosing a concrete implementation bug / line-level code defect.
+3. **Code-Fallback = Spec Gap (Backfill, Don't Mirror Code):** Whenever answering a design/architecture/behavior question forces a fallback to implementation code because `spec/` is missing or ambiguous, treat that fallback as a **Spec Gap** and backfill the missing architectural/behavioral invariant, schema shape, or decision rationale into the owning `CAP-*.md`, `DEC-*.md`, `HAZ-*.md`, `CONTRACT-*.md`, or `*.schema.json`.
+   - **Keep `spec/` Behavioral & Architectural:** Backfill *what*, *why*, *invariants*, *failure modes*, and *typed schemas* — never copy line-by-line implementation details or raw `strict_src_dirs` file inventories into prose (`system_graph.json` `module_globs` already owns code mapping).
+
+### 17.2 Opt-In Local Spec-Gap Telemetry & Backfill Loop
+
+All telemetry and read-tool hooks are **opt-in and default-off** (zero overhead unless explicitly enabled) and write **strictly metadata-only** local JSONL records to `<common_gitdir>/rule0_spec_gaps.jsonl` (zero file contents, zero code snippets, zero raw prompts, zero absolute paths, zero secrets):
+
+- **`spec.spec_gap_telemetry: true`** *(default `false`)*:
+  - Records `spec_lookup` events and `search_miss` events (when `sdid spec --search` returns `0` hits or `top_score < spec.search_miss_score_threshold`, default `0.0`).
+  - Enables explicit gap logging during Q&A or `ssc`:
+    ```bash
+    sdid spec --repo-root . --record-gap --topic "<short topic>" [--files path/a.py path/b.py] [--json]
+    ```
+  - Enables `SdidPlugin.on_advise()` (`rule0 --advise`) to aggregate recent spec-gap events by `NODE-*` and emit a non-blocking `[SdidBackfillGap]` recommendation (`sdid_backfill_gap`).
+  - Surfaces **Spec Self-Sufficiency / Code-Fallback Rate** in `sdid spec --scorecard` (`human_diagnostic_only: true`, never a CI gate) and summarizes recent spec-gap events in `rule0 stats`.
+- **`rule0.pre_read_hook: true`** *(paired with `spec.spec_gap_telemetry: true`, default `false`)*:
+  - Activates a strictly **non-blocking** (`decision: "allow"`) `PreToolUse` read-tool advisory (`SdidPlugin.on_read_tool_use()`) that logs a `code_fallback_read` event and attaches a one-line `[SdidDesignFirst]` hint when reading governed `strict_src_dirs` source files before any `spec/` lookup in the current session (with per-session node deduplication/cooldown and automatic suppression once a spec lookup receipt exists).
+- **`spec.prose_code_ref_hygiene: true`** *(default `false`)*:
+  - Enables an opt-in `SdidPlugin.on_advise()` check (`sdid_prose_code_ref_hygiene`) flagging `CAP-*`/`DEC-*`/`HAZ-*` prose paragraphs overloaded with raw `strict_src_dirs` filenames already mapped in `system_graph.json` (skipping frontmatter, code fences, and `evidence_refs`).
+
+
 
