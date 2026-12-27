@@ -97,8 +97,16 @@ def _reject_unknown_keys(raw: Mapping[str, Any], allowed: frozenset[str], sectio
         raise ConfigError(f"Unknown key(s) in {section}: {unknown}")
 
 
+def strip_leading_dot_slash(raw: str) -> str:
+    """Normalize separators and strip leading `./` or `/` without corrupting dot-directories."""
+    norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _normalize_dir_prefix(raw_dir: str) -> str:
-    return raw_dir.replace("\\", "/").strip().lstrip("./").rstrip("/")
+    return strip_leading_dot_slash(raw_dir.strip()).rstrip("/")
 
 
 def _parse_source_extensions(raw: Any) -> Tuple[str, ...]:
@@ -231,12 +239,12 @@ class SpecConfig:
     behavior_coverage_include_companion_refs: bool = False
 
 
-def resolve_prose_code_ref_hygiene_policy(spec_cfg: SpecConfig) -> str:
+def resolve_prose_code_ref_hygiene_policy(spec_cfg: Any) -> str:
     """Resolve effective `prose_code_ref_hygiene_policy` with backwards-compat for boolean `prose_code_ref_hygiene`."""
-    explicit = spec_cfg.prose_code_ref_hygiene_policy
+    explicit = getattr(spec_cfg, "prose_code_ref_hygiene_policy", None)
     if explicit is not None:
-        return explicit
-    return "advise" if spec_cfg.prose_code_ref_hygiene else "off"
+        return str(explicit)
+    return "advise" if bool(getattr(spec_cfg, "prose_code_ref_hygiene", False)) else "off"
 
 
 @dataclass(frozen=True)

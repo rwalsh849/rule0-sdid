@@ -465,6 +465,25 @@ class TestBrownfieldSpecFirstRatchetAndScaffolder(unittest.TestCase):
             viols = audit_spec_first_diff(root, base_ref="main")
             self.assertTrue(any("[SpecFirstMissingSpec]" in v and "brand_new_node" in v for v in viols), viols)
 
+    def test_strip_leading_dot_slash_preserves_dot_directories_and_agents_config(self) -> None:
+        from sdid._spec_brownfield import diff_touches_any_spec_prefix, match_module_glob
+        from sdid.config import ProjectConfig, resolve_prose_code_ref_hygiene_policy, strip_leading_dot_slash
+
+        self.assertEqual(strip_leading_dot_slash(".agents/rule0.json"), ".agents/rule0.json")
+        self.assertEqual(strip_leading_dot_slash("./.agents/rule0.json"), ".agents/rule0.json")
+        self.assertEqual(strip_leading_dot_slash("././.github/workflows/ci.yml"), ".github/workflows/ci.yml")
+        self.assertTrue(match_module_glob("./.internal/mod.py", ".internal/*.py"))
+        self.assertFalse(match_module_glob(".internal/mod.py", "internal/*.py"))
+        self.assertTrue(
+            diff_touches_any_spec_prefix(
+                [("M", ".agents/rule0.json", ".agents/rule0.json")],
+                spec_rel="spec",
+                cfg=ProjectConfig(),
+            )
+        )
+        # Cross-package duck-type compatibility when callers pass a foreign SpecConfig/SpecRefConfig
+        self.assertEqual(resolve_prose_code_ref_hygiene_policy(object()), "off")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ from sdid._spec_yaml import (
     parse_yaml_subset_frontmatter,
     resolve_inside_root,
 )
-from sdid.config import ProjectConfig, load_config
+from sdid.config import ProjectConfig, load_config, strip_leading_dot_slash
 
 _RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
 
@@ -184,7 +184,7 @@ def _resolve_relative_import_module(file_rel_posix: str, level: int, module: Opt
 
 
 def _matching_probe_dir(rel_posix: str, probe_prefixes: Sequence[str]) -> Optional[str]:
-    norm = rel_posix.replace("\\", "/").lstrip("./")
+    norm = strip_leading_dot_slash(rel_posix)
     for pfx in probe_prefixes:
         if norm == pfx or norm.startswith(pfx + "/"):
             return pfx
@@ -479,10 +479,10 @@ def _matches_raw_ingest_pattern(
     pat = str(pattern or "").strip()
     if not pat:
         return False
-    norm_pat = pat.replace("\\", "/").lstrip("./")
+    norm_pat = strip_leading_dot_slash(pat)
     if "/" in norm_pat or "*" in norm_pat or norm_pat.endswith(".py"):
         for cand in candidate_relpaths:
-            norm_c = cand.replace("\\", "/").lstrip("./")
+            norm_c = strip_leading_dot_slash(cand)
             if norm_c == norm_pat or match_module_glob(norm_c, norm_pat):
                 return True
         return False
@@ -490,7 +490,7 @@ def _matches_raw_ingest_pattern(
         return True
     pat_path = pat.replace(".", "/")
     for cand in candidate_relpaths:
-        norm_c = cand.replace("\\", "/").lstrip("./")
+        norm_c = strip_leading_dot_slash(cand)
         if norm_c in (f"{pat_path}.py", f"{pat_path}/__init__.py") or norm_c.startswith(f"{pat_path}/"):
             return True
     return False
@@ -689,7 +689,7 @@ def audit_spec_module_coverage_impl(
 
     ignore_globs = cfg.spec.module_coverage_ignore_globs
     probe_prefixes = tuple(
-        str(p).replace("\\", "/").strip().lstrip("./").rstrip("/")
+        strip_leading_dot_slash(str(p).strip()).rstrip("/")
         for p in getattr(cfg.spec, "probe_dirs", ())
         if str(p).strip()
     )

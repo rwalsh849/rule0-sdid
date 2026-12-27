@@ -55,6 +55,7 @@ from sdid.config import (
     load_config,
     record_friction_event,
     resolve_prose_code_ref_hygiene_policy,
+    strip_leading_dot_slash,
 )
 
 try:
@@ -110,7 +111,7 @@ _PRE_EDIT_PATH_ARG_KEYS: Tuple[str, ...] = (
 
 def _is_under_any_dir(rel_posix: str, prefixes: Sequence[str]) -> bool:
     for raw in prefixes:
-        pref = str(raw or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+        pref = strip_leading_dot_slash(str(raw or "").strip()).rstrip("/")
         if not pref:
             continue
         if pref == "." or rel_posix == pref or rel_posix.startswith(pref + "/"):
@@ -504,7 +505,7 @@ def audit_diff_new_module_spec_touch(
         spec_untracked_lines = spec_untracked_proc.stdout.splitlines()
 
     spec_touched = {
-        ln.strip().replace("\\", "/").lstrip("./")
+        strip_leading_dot_slash(ln.strip())
         for ln in (*spec_proc.stdout.splitlines(), *spec_untracked_lines)
         if ln.strip()
     }

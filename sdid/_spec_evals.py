@@ -27,7 +27,7 @@ from sdid._spec_yaml import (
     require_str_list,
     resolve_inside_root,
 )
-from sdid.config import ProjectConfig
+from sdid.config import ProjectConfig, strip_leading_dot_slash
 
 
 def _req_str(val: Any, field: str, rel: str, errors: List[str], prefix: str) -> str:
@@ -1832,7 +1832,7 @@ def _node_owned_caps_and_decs(
 
 
 def _is_under_any_prefix(rel_posix: str, prefixes: Sequence[str]) -> bool:
-    norm_rel = rel_posix.replace("\\", "/").lstrip("./")
+    norm_rel = strip_leading_dot_slash(rel_posix)
     for raw in prefixes:
         pfx = str(raw or "").replace("\\", "/").strip("/")
         if not pfx:

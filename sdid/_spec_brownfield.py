@@ -24,7 +24,7 @@ from sdid._spec_yaml import (
     parse_yaml_subset_frontmatter,
     resolve_inside_root,
 )
-from sdid.config import ProjectConfig, load_config
+from sdid.config import ProjectConfig, load_config, strip_leading_dot_slash
 
 _CAP_NUM_RE = re.compile(r"^CAP-(\d+)$")
 
@@ -41,8 +41,8 @@ def _glob_star_repl(match: re.Match[str]) -> str:
 
 
 def match_module_glob(rel_posix: str, pattern: str) -> bool:
-    norm = rel_posix.replace("\\", "/").lstrip("./")
-    pat = pattern.replace("\\", "/").strip().lstrip("./")
+    norm = strip_leading_dot_slash(rel_posix)
+    pat = strip_leading_dot_slash(pattern.strip())
     if not pat:
         return False
     if pat.endswith("/**"):
@@ -878,14 +878,14 @@ def diff_touches_any_spec_prefix(
     prefixes: List[str] = [spec_rel.strip("/")]
     for extra in (cfg.spec.hazards_dir, cfg.spec.pending_dir, *cfg.test_audit.test_dirs):
         if extra and str(extra).strip():
-            norm = str(extra).strip().replace("\\", "/").lstrip("./").rstrip("/")
+            norm = strip_leading_dot_slash(str(extra).strip()).rstrip("/")
             if norm and norm not in prefixes:
                 prefixes.append(norm)
     for _st, old_p, new_p in diff_entries:
         for cand in (old_p, new_p):
             if not cand:
                 continue
-            norm_c = cand.replace("\\", "/").lstrip("./")
+            norm_c = strip_leading_dot_slash(cand)
             if norm_c in (".agents/rule0.json", ".rule0.json"):
                 return True
             if any(norm_c == pfx or norm_c.startswith(pfx + "/") for pfx in prefixes):
@@ -1031,15 +1031,15 @@ def collect_worktree_diff_entries(
         if status.startswith(("R", "C")):
             if idx + 1 >= len(tokens):
                 return [], f"Malformed git diff --name-status -z rename record for {status!r}"
-            old_p = tokens[idx].replace("\\", "/").lstrip("./")
-            new_p = tokens[idx + 1].replace("\\", "/").lstrip("./")
+            old_p = strip_leading_dot_slash(tokens[idx])
+            new_p = strip_leading_dot_slash(tokens[idx + 1])
             idx += 2
             entries.append((status, old_p, new_p))
             seen_paths.add(new_p)
         else:
             if idx >= len(tokens):
                 return [], f"Malformed git diff --name-status -z record for {status!r}"
-            path_p = tokens[idx].replace("\\", "/").lstrip("./")
+            path_p = strip_leading_dot_slash(tokens[idx])
             idx += 1
             entries.append((status, None if status == "A" else path_p, path_p))
             seen_paths.add(path_p)
@@ -1059,7 +1059,7 @@ def collect_worktree_diff_entries(
         untracked = None
     if untracked is not None and untracked.returncode == 0:
         for ln in untracked.stdout.splitlines():
-            rel = ln.strip().replace("\\", "/").lstrip("./")
+            rel = strip_leading_dot_slash(ln.strip())
             if not rel or rel in seen_paths:
                 continue
             if any(part in skip_set for part in Path(rel).parts):
