@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.11.1 (2026-12-26)
+
+Drop-in patch release adding `RULE0_DISABLE_TELEMETRY=1` suppression in spec-gap telemetry writers so hermetic test suites and automated programmatic `--context-for` callers never pollute `<common_gitdir>/rule0_spec_gaps.jsonl` (PR #66).
+
+### Added
+- **Explicit Telemetry Opt-Out (`sdid/_spec_gaps.py`, `tests/test_design_first_qa_spec_gaps.py` — PR #66):**
+  - Added `is_spec_gap_telemetry_disabled()` (`os.environ.get("RULE0_DISABLE_TELEMETRY") == "1"`) and guarded `append_spec_gap_event()` so all spec-gap event types (`spec_lookup`, `search_miss`, `code_fallback_read`, `manual_gap`) short-circuit cleanly with zero disk writes when suppressed.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.11.0` → `0.11.1`):** Zero breaking CLI, schema, or compiled-index changes.
+- **Hermetic test isolation:** Set `os.environ.setdefault("RULE0_DISABLE_TELEMETRY", "1")` in your repository's pytest `conftest.py` to prevent test runs from writing synthetic events into `.git/rule0_spec_gaps.jsonl` and `.git/rule0_friction.jsonl`.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.1" "rule0-sdid==0.11.1" "rule0-poweruser==0.2.2"`.
+
 ## 0.11.0 (2026-12-26)
 
 Minor feature release adding the **Design-First Q&A & Code-Fallback = Spec Gap** standard (`standards/SDID.md` §17), opt-in local metadata-only Spec-Gap telemetry (`--search` miss capture, `--record-gap`, strictly non-blocking `SdidPlugin.on_read_tool_use()` read-before-spec advisories, `[SdidBackfillGap]` in `on_advise()`, Spec Self-Sufficiency in `--scorecard`), opt-in prose code-reference hygiene (`#63`, paired with `rule0 v2.3.0`), and Pre-Release Zero-Context Cold Audit hardening.
