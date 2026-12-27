@@ -8,6 +8,7 @@ zero raw prompts, zero secrets, zero absolute paths), and strictly non-blocking 
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -15,14 +16,25 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows
+    _fcntl = None  # type: ignore[assignment]
 
 from sdid._spec_yaml import SpecGuardError, resolve_inside_root
 from sdid.config import ProjectConfig, load_config
 
 SPEC_GAP_LOG_FILENAME = "rule0_spec_gaps.jsonl"
 SPEC_LOOKUP_STATE_PREFIX = "rule0_spec_lookup_"
+SESSION_ID_ENV_VARS: Tuple[str, ...] = (
+    "RULE0_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "CLAUDE_SESSION_ID",
+)
 DEFAULT_READ_BEFORE_SPEC_COOLDOWN_SECONDS: float = 300.0
 READ_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -49,8 +61,11 @@ _READ_PATH_ARG_KEYS: Tuple[str, ...] = (
     "DirectoryPath",
     "SearchDirectory",
 )
-_QUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{1,31}")
-_HEX_OR_SECRET_RE = re.compile(r"^(?:[0-9a-f]{20,}|(?:sk|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|akia)[-_A-Za-z0-9]+)$", re.IGNORECASE)
+_QUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]+")
+_HEX_OR_SECRET_RE = re.compile(
+    r"^(?:[0-9a-f]{20,}|(?:sk|ghp|gho|ghu|ghs|github_pat|glpat|xox[a-z]|akia|aws|bearer)[-_A-Za-z0-9]+)$",
+    re.IGNORECASE,
+)
 _CODE_REF_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|cpp|cc|c|h|hpp|rb|cs|swift))(?![A-Za-z0-9_.-])"
 )
@@ -59,6 +74,19 @@ _PROSE_HYGIENE_TARGETS: Tuple[Tuple[str, str], ...] = (
     ("decisions", "DEC-"),
     ("hazards", "HAZ-"),
 )
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+_SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+
+
+def resolve_session_id(explicit: Optional[str] = None) -> str:
+    """Resolve exact session/conversation ID from explicit `--session-id` or harness env vars."""
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    for env_key in SESSION_ID_ENV_VARS:
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return ""
 
 
 def safe_finite_float(raw: Any) -> Optional[float]:
@@ -75,11 +103,11 @@ def safe_finite_float(raw: Any) -> Optional[float]:
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
-    if path.is_symlink():
-        return True
     try:
+        if path.is_symlink():
+            return True
         st = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
 
@@ -97,6 +125,8 @@ def _resolve_common_git_dir(repo_root: Path) -> Optional[Path]:
             return None
         if first.startswith("gitdir:"):
             raw = first[len("gitdir:") :].strip()
+            if "\x00" in raw:
+                return None
             cand = Path(raw)
             resolved = cand.resolve() if cand.is_absolute() else (dot_git.parent / cand).resolve()
             if resolved.is_dir():
@@ -109,7 +139,7 @@ def _resolve_common_git_dir(repo_root: Path) -> Optional[Path]:
             raw_common = commondir.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             raw_common = ""
-        if raw_common:
+        if raw_common and "\x00" not in raw_common:
             cand = Path(raw_common)
             resolved = cand.resolve() if cand.is_absolute() else (git_dir / cand).resolve()
             if resolved.is_dir():
@@ -128,38 +158,118 @@ def resolve_spec_gap_log_path(repo_root: Path) -> Optional[Path]:
     return target
 
 
-def _resolve_lookup_state_path(
-    repo_root: Path,
-    *,
-    conversation_id: str = "",
-    artifact_dir: Optional[str] = None,
-) -> Optional[Path]:
-    digest = hashlib.sha256(
+def _session_digest(conversation_id: str) -> str:
+    return hashlib.sha256(
         (str(conversation_id or "").strip() or "default").encode("utf-8", errors="surrogatepass")
     ).hexdigest()[:16]
-    if isinstance(artifact_dir, str) and artifact_dir.strip():
-        raw_base = Path(artifact_dir.strip())
+
+
+def _resolve_conv_lookup_state_path(repo_root: Path, conversation_id: str) -> Optional[Path]:
+    conv = str(conversation_id or "").strip()
+    if not conv:
+        return None
+    common_git = _resolve_common_git_dir(repo_root)
+    if common_git is None:
+        return None
+    target = common_git / f"{SPEC_LOOKUP_STATE_PREFIX}{_session_digest(conv)}.json"
+    return None if _is_symlink_or_junction(target) else target
+
+
+def _resolve_artifact_lookup_state_path(artifact_dir: Optional[str]) -> Optional[Path]:
+    if not isinstance(artifact_dir, str) or not artifact_dir.strip():
+        return None
+    cleaned_art = artifact_dir.strip()
+    if "\x00" in cleaned_art:
+        return None
+    try:
+        raw_base = Path(cleaned_art)
         if _is_symlink_or_junction(raw_base):
             return None
         base_dir = raw_base.resolve()
         scratch_raw = base_dir / "scratch"
         if _is_symlink_or_junction(scratch_raw):
             return None
-        try:
-            scratch_raw.mkdir(parents=True, exist_ok=True)
-            scratch_dir = scratch_raw.resolve()
-        except OSError:
-            return None
-        if not scratch_dir.is_relative_to(base_dir):
-            return None
-        target = scratch_dir / f"{SPEC_LOOKUP_STATE_PREFIX}state.json"
-        return None if _is_symlink_or_junction(target) else target
+        scratch_raw.mkdir(parents=True, exist_ok=True)
+        scratch_dir = scratch_raw.resolve()
+    except (OSError, ValueError):
+        return None
+    if not scratch_dir.is_relative_to(base_dir):
+        return None
+    target = scratch_dir / f"{SPEC_LOOKUP_STATE_PREFIX}state.json"
+    return None if _is_symlink_or_junction(target) else target
 
+
+def _resolve_lookup_state_paths(
+    repo_root: Path,
+    *,
+    conversation_id: str = "",
+    artifact_dir: Optional[str] = None,
+) -> List[Path]:
+    """Return all session-scoped state paths applicable to this exact conversation/session."""
+    paths: List[Path] = []
+    conv_path = _resolve_conv_lookup_state_path(repo_root, conversation_id)
+    if conv_path is not None:
+        paths.append(conv_path)
+    art_path = _resolve_artifact_lookup_state_path(artifact_dir)
+    if art_path is not None and art_path not in paths:
+        paths.append(art_path)
+    return paths
+
+
+def _resolve_cooldown_state_path(
+    repo_root: Path,
+    *,
+    conversation_id: str = "",
+    artifact_dir: Optional[str] = None,
+) -> Optional[Path]:
+    """Return primary state path for per-session cooldown tracking."""
+    session_paths = _resolve_lookup_state_paths(
+        repo_root, conversation_id=conversation_id, artifact_dir=artifact_dir
+    )
+    if session_paths:
+        return session_paths[0]
     common_git = _resolve_common_git_dir(repo_root)
     if common_git is None:
         return None
-    target = common_git / f"{SPEC_LOOKUP_STATE_PREFIX}{digest}.json"
+    target = common_git / f"{SPEC_LOOKUP_STATE_PREFIX}{_session_digest('')}.json"
     return None if _is_symlink_or_junction(target) else target
+
+
+@contextmanager
+def _lock_state_file(state_path: Path) -> Iterator[None]:
+    """Best-effort advisory lock around read-modify-write of per-session lookup state."""
+    if _fcntl is None:
+        yield
+        return
+    lock_path = state_path.with_name(f"{state_path.name}.lock")
+    if _is_symlink_or_junction(lock_path):
+        yield
+        return
+    fd: Optional[int] = None
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), flags, 0o600)
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _has_pre_edit_context_receipt(
@@ -168,18 +278,22 @@ def _has_pre_edit_context_receipt(
     conversation_id: str = "",
     artifact_dir: Optional[str] = None,
 ) -> bool:
-    digest = hashlib.sha256(
-        (str(conversation_id or "").strip() or "default").encode("utf-8", errors="surrogatepass")
-    ).hexdigest()[:16]
-    candidates: List[Path] = []
-    if isinstance(artifact_dir, str) and artifact_dir.strip():
-        raw_base = Path(artifact_dir.strip())
-        if not _is_symlink_or_junction(raw_base):
-            candidates.append(raw_base.resolve() / "scratch" / "rule0_context_receipts.json")
+    """Return True if this exact session already holds a pre-edit `--context-for` receipt."""
+    session_candidates: List[Path] = []
+    if isinstance(artifact_dir, str) and artifact_dir.strip() and "\x00" not in artifact_dir:
+        try:
+            raw_base = Path(artifact_dir.strip())
+            if not _is_symlink_or_junction(raw_base):
+                base_dir = raw_base.resolve()
+                scratch_dir = base_dir / "scratch"
+                if not _is_symlink_or_junction(scratch_dir):
+                    session_candidates.append(scratch_dir / "rule0_context_receipts.json")
+        except (OSError, ValueError):
+            pass
     common_git = _resolve_common_git_dir(repo_root)
-    if common_git is not None:
-        candidates.append(common_git / f"rule0_context_receipts_{digest}.json")
-    for cand in candidates:
+    if common_git is not None and conversation_id.strip():
+        session_candidates.append(common_git / f"rule0_context_receipts_{_session_digest(conversation_id)}.json")
+    for cand in session_candidates:
         if cand.is_file() and not _is_symlink_or_junction(cand):
             return True
     return False
@@ -197,7 +311,7 @@ def scrub_query_terms(raw_text: str, *, max_terms: int = 6) -> List[str]:
     seen: Set[str] = set()
     for match in _QUERY_TOKEN_RE.finditer(cleaned):
         tok = match.group(0).lower()
-        if len(tok) < 2 or _HEX_OR_SECRET_RE.match(tok):
+        if len(tok) < 2 or len(tok) > 32 or _HEX_OR_SECRET_RE.match(tok):
             continue
         if tok not in seen:
             seen.add(tok)
@@ -318,10 +432,15 @@ def append_spec_gap_event(
         "file_count": max(0, int(file_count)) if not isinstance(file_count, bool) else 0,
         "tool": str(tool).strip().lower() if isinstance(tool, str) and tool.strip() else None,
     }
+    line = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(log_path), flags, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
     except OSError as exc:
         sys.stderr.write(f"WARNING: failed writing spec-gap telemetry {log_path}: {exc}\n")
         return False
@@ -363,6 +482,125 @@ def _save_lookup_state(state_path: Path, state: Mapping[str, Any]) -> None:
         sys.stderr.write(f"WARNING: failed writing spec lookup state {state_path}: {exc}\n")
 
 
+def _mark_session_lookup(
+    repo_root: Path,
+    *,
+    conversation_id: str,
+    artifact_dir: Optional[str],
+    now_ts: float,
+) -> bool:
+    """Stamp `has_lookup=True` strictly on this session's lookup state file(s). Returns True if newly marked."""
+    state_paths = _resolve_lookup_state_paths(
+        repo_root, conversation_id=conversation_id, artifact_dir=artifact_dir
+    )
+    if not state_paths:
+        return False
+    newly_marked = False
+    for state_path in state_paths:
+        with _lock_state_file(state_path):
+            state = _load_lookup_state(state_path)
+            if not state.get("has_lookup"):
+                newly_marked = True
+            state["has_lookup"] = True
+            state["last_lookup_ts"] = now_ts
+            _save_lookup_state(state_path, state)
+    return newly_marked
+
+
+def _has_session_lookup(
+    repo_root: Path,
+    *,
+    conversation_id: str,
+    artifact_dir: Optional[str],
+) -> bool:
+    for state_path in _resolve_lookup_state_paths(
+        repo_root, conversation_id=conversation_id, artifact_dir=artifact_dir
+    ):
+        if _load_lookup_state(state_path).get("has_lookup"):
+            return True
+    return False
+
+
+def _command_segment_queries_spec(segment: str) -> bool:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    if not tokens:
+        return False
+    # Strip leading env var assignments like FOO=1 or env
+    idx = 0
+    while idx < len(tokens) and (tokens[idx] == "env" or ("=" in tokens[idx] and not tokens[idx].startswith("-"))):
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    cmd_tokens = tokens[idx:]
+    if not any(tok in ("--search", "--context-for") or tok.startswith(("--search=", "--context-for=")) for tok in cmd_tokens):
+        return False
+    head = Path(cmd_tokens[0]).name.lower()
+    if head in ("sdid", "sdid-spec"):
+        return True
+    if head.startswith("python"):
+        for tok in cmd_tokens[1:6]:
+            low = tok.lower()
+            if low in ("sdid.spec", "sdid.cli") or low.endswith(("/sdid/spec.py", "\\sdid\\spec.py", "sdid/spec.py")):
+                return True
+    return False
+
+
+def is_spec_query_command(cmd_line: str) -> bool:
+    """Return True if a shell command invokes `sdid spec` with `--search` or `--context-for`."""
+    if not isinstance(cmd_line, str) or not cmd_line.strip():
+        return False
+    if "--search" not in cmd_line and "--context-for" not in cmd_line:
+        return False
+    for segment in _SHELL_SPLIT_RE.split(cmd_line):
+        if _command_segment_queries_spec(segment.strip()):
+            return True
+    return False
+
+
+def record_spec_command_lookup_from_hook(
+    payload: Mapping[str, Any],
+    *,
+    hook_root: Path,
+    config: ProjectConfig,
+    now: Optional[datetime] = None,
+) -> bool:
+    """When `PreToolUse` observes a shell command querying `spec/`, stamp this exact session's lookup state.
+
+    Never emits a duplicate `spec_lookup` JSONL event (the CLI itself records the JSONL event).
+    """
+    if not config.spec.spec_gap_telemetry:
+        return False
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), Mapping) else {}
+    raw_args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else (
+        payload.get("tool_input") if isinstance(payload.get("tool_input"), Mapping) else {}
+    )
+    cmd_line = str(
+        raw_args.get("CommandLine") or raw_args.get("commandLine") or raw_args.get("command") or ""
+    )
+    if not is_spec_query_command(cmd_line):
+        return False
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
+    raw_art = payload.get("artifactDirectoryPath")
+    artifact_dir = (
+        str(raw_art).strip()
+        if isinstance(raw_art, str) and raw_art.strip() and "\x00" not in raw_art
+        else None
+    )
+    if not conv_id and not artifact_dir:
+        return False
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    _mark_session_lookup(
+        Path(hook_root).resolve(),
+        conversation_id=conv_id,
+        artifact_dir=artifact_dir,
+        now_ts=float(ref_now.timestamp()),
+    )
+    return True
+
+
 def record_spec_lookup_receipt(
     repo_root: Path,
     config: ProjectConfig,
@@ -373,18 +611,18 @@ def record_spec_lookup_receipt(
     artifact_dir: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> bool:
-    """Mark that the current session queried `spec/` and log a `spec_lookup` event when telemetry is enabled."""
+    """Mark this session's lookup state (when session ID/artifact dir is known) and log `spec_lookup`."""
     if not config.spec.spec_gap_telemetry:
         return False
     ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
-    state_path = _resolve_lookup_state_path(
-        repo_root, conversation_id=conversation_id, artifact_dir=artifact_dir
-    )
-    if state_path is not None:
-        state = _load_lookup_state(state_path)
-        state["has_lookup"] = True
-        state["last_lookup_ts"] = float(ref_now.timestamp())
-        _save_lookup_state(state_path, state)
+    eff_conv = str(conversation_id or "").strip()
+    if eff_conv or (isinstance(artifact_dir, str) and artifact_dir.strip()):
+        _mark_session_lookup(
+            repo_root,
+            conversation_id=eff_conv,
+            artifact_dir=artifact_dir,
+            now_ts=float(ref_now.timestamp()),
+        )
     primary_node = next((str(n).strip() for n in node_ids if isinstance(n, str) and n.strip()), None)
     return append_spec_gap_event(
         repo_root,
@@ -393,6 +631,23 @@ def record_spec_lookup_receipt(
         tool=kind,
         now=ref_now,
     )
+
+
+def _extract_hit_node_id(hit: Mapping[str, Any]) -> Optional[str]:
+    raw_owners = hit.get("owner_nodes")
+    if isinstance(raw_owners, Sequence) and not isinstance(raw_owners, (str, bytes)):
+        for item in raw_owners:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    for key in ("owner_node", "node_id"):
+        val = hit.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if str(hit.get("kind") or "").upper() == "NODE":
+        raw_id = hit.get("id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            return raw_id.strip()
+    return None
 
 
 def record_search_outcome(
@@ -413,11 +668,7 @@ def record_search_outcome(
     first_node: Optional[str] = None
     if hits:
         top_score = safe_finite_float(hits[0].get("score"))
-        raw_nid = hits[0].get("owner_node") or hits[0].get("node_id") or (
-            hits[0].get("id") if str(hits[0].get("kind") or "").upper() == "NODE" else None
-        )
-        if isinstance(raw_nid, str) and raw_nid.strip():
-            first_node = raw_nid.strip()
+        first_node = _extract_hit_node_id(hits[0])
     record_spec_lookup_receipt(
         repo_root,
         config,
@@ -503,8 +754,10 @@ def evaluate_read_before_spec_hook(
 ) -> Optional[Dict[str, Any]]:
     """Strictly non-blocking `PreToolUse` read-tool advisory & telemetry hook (`#63`).
 
-    Returns `None` when disabled, outside governed `strict_src_dirs`, already covered by a session
-    spec lookup receipt, or within per-node cooldown. Never returns `decision="deny"`.
+    - Reading inside `spec/` marks this exact session as having consulted `spec/` (zero noise).
+    - Reading governed `strict_src_dirs` before any session `spec/` lookup emits a deduplicated
+      `[SdidDesignFirst]` advisory (`decision: "allow"`) and logs `code_fallback_read`.
+    - Strictly per-session isolated (zero global TTL files); never returns `decision="deny"`.
     """
     if not config.spec.spec_gap_telemetry:
         return None
@@ -540,44 +793,56 @@ def evaluate_read_before_spec_hook(
     skip_dirs = set(config.rule0.skip_dirs)
     if any(part in skip_dirs for part in Path(rel).parts):
         return None
+
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
+    raw_art = payload.get("artifactDirectoryPath")
+    artifact_dir = (
+        str(raw_art).strip()
+        if isinstance(raw_art, str) and raw_art.strip() and "\x00" not in raw_art
+        else None
+    )
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    now_ts = float(ref_now.timestamp())
+
     spec_rel = spec_dir.relative_to(root).as_posix()
+    # Direct Read/Grep/Glob into `spec/` counts as consulting `spec/` for this exact session!
+    if _is_under_any_prefix(rel, (spec_rel,)):
+        if conv_id or artifact_dir:
+            newly = _mark_session_lookup(
+                root, conversation_id=conv_id, artifact_dir=artifact_dir, now_ts=now_ts
+            )
+            if newly:
+                append_spec_gap_event(root, kind="spec_lookup", tool=tool_name, now=ref_now)
+        return None
+
     test_dirs = tuple(str(d).strip() for d in getattr(config.test_audit, "test_dirs", ("tests",)) if str(d).strip())
-    if _is_under_any_prefix(rel, (spec_rel, config.spec.pending_dir, *test_dirs)):
+    if _is_under_any_prefix(rel, (config.spec.pending_dir, *test_dirs)):
         return None
     if not _is_under_any_prefix(rel, config.rule0.strict_src_dirs):
         return None
 
-    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
-    raw_art = payload.get("artifactDirectoryPath")
-    artifact_dir = str(raw_art).strip() if isinstance(raw_art, str) and raw_art.strip() else None
-
     if _has_pre_edit_context_receipt(root, conversation_id=conv_id, artifact_dir=artifact_dir):
         return None
-
-    state_path = _resolve_lookup_state_path(root, conversation_id=conv_id, artifact_dir=artifact_dir)
-    state = _load_lookup_state(state_path) if state_path is not None else {
-        "has_lookup": False,
-        "last_lookup_ts": 0.0,
-        "advised_nodes": {},
-    }
-    if state.get("has_lookup"):
+    if _has_session_lookup(root, conversation_id=conv_id, artifact_dir=artifact_dir):
         return None
 
     matched_nodes = map_files_to_graph_nodes(root, config, [rel], base_dir=root)
     node_id = matched_nodes[0] if matched_nodes else None
     node_key = node_id or "__unmapped__"
 
-    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
-    now_ts = float(ref_now.timestamp())
-    advised_nodes: Dict[str, float] = dict(state.get("advised_nodes") or {})
-    prev_ts = safe_finite_float(advised_nodes.get(node_key))
-    if prev_ts is not None and (now_ts - prev_ts) < max(0.0, float(cooldown_seconds)):
-        return None
-
-    advised_nodes[node_key] = now_ts
-    state["advised_nodes"] = advised_nodes
+    state_path = _resolve_cooldown_state_path(root, conversation_id=conv_id, artifact_dir=artifact_dir)
     if state_path is not None:
-        _save_lookup_state(state_path, state)
+        with _lock_state_file(state_path):
+            state = _load_lookup_state(state_path)
+            if state.get("has_lookup") and (conv_id or artifact_dir):
+                return None
+            advised_nodes: Dict[str, float] = dict(state.get("advised_nodes") or {})
+            prev_ts = safe_finite_float(advised_nodes.get(node_key))
+            if prev_ts is not None and (now_ts - prev_ts) < max(0.0, float(cooldown_seconds)):
+                return None
+            advised_nodes[node_key] = now_ts
+            state["advised_nodes"] = advised_nodes
+            _save_lookup_state(state_path, state)
 
     append_spec_gap_event(
         root,
@@ -708,7 +973,7 @@ def summarize_spec_gaps(
 
     total_gaps = search_misses + code_fallback_reads + manual_gaps
     spec_answered = max(0, spec_lookups - search_misses)
-    total_design_queries = spec_lookups + code_fallback_reads + manual_gaps
+    total_design_queries = max(spec_lookups, search_misses) + code_fallback_reads + manual_gaps
     if total_design_queries > 0:
         self_suff = round(100.0 * spec_answered / total_design_queries, 1)
         fallback_rate = round(100.0 * (total_design_queries - spec_answered) / total_design_queries, 1)
@@ -780,7 +1045,8 @@ def advise_spec_backfill_gaps(
 
 
 def _strip_frontmatter_and_fences(raw_text: str) -> str:
-    lines = raw_text.splitlines()
+    text = raw_text.removeprefix("\ufeff")
+    lines = text.splitlines()
     start_idx = 0
     if lines and lines[0].strip() == "---":
         for idx in range(1, len(lines)):
@@ -789,19 +1055,24 @@ def _strip_frontmatter_and_fences(raw_text: str) -> str:
                 break
     out_lines: List[str] = []
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     for line in lines[start_idx:]:
         stripped = line.lstrip()
         if not in_fence:
-            if stripped.startswith("```") or stripped.startswith("~~~"):
+            m_open = _FENCE_OPEN_RE.match(stripped)
+            if m_open:
                 in_fence = True
-                fence_marker = stripped[:3]
+                run = m_open.group(1)
+                fence_char = run[0]
+                fence_len = len(run)
                 continue
             out_lines.append(line)
         else:
-            if stripped.startswith(fence_marker):
+            if stripped.startswith(fence_char * fence_len) and stripped.lstrip(fence_char).strip() == "":
                 in_fence = False
-                fence_marker = ""
+                fence_char = ""
+                fence_len = 0
     return "\n".join(out_lines)
 
 
@@ -830,22 +1101,32 @@ def advise_prose_code_ref_hygiene(
     strict_dirs = cfg.rule0.strict_src_dirs
     flagged: List[Dict[str, Any]] = []
 
-    for subdir_name, prefix in _PROSE_HYGIENE_TARGETS:
-        layer_dir = spec_dir / subdir_name
-        if layer_dir.is_symlink() or not layer_dir.is_dir():
+    target_dirs: List[Tuple[Path, str]] = [
+        (spec_dir / subdir_name, prefix) for subdir_name, prefix in _PROSE_HYGIENE_TARGETS
+    ]
+    if cfg.spec.hazards_dir:
+        try:
+            custom_haz = resolve_inside_root(cfg.spec.hazards_dir, root, field="hazards_dir", source="prose_code_ref_hygiene")
+            if all(existing.resolve() != custom_haz.resolve() for existing, _ in target_dirs):
+                target_dirs.append((custom_haz, "HAZ-"))
+        except SpecGuardError:
+            pass
+
+    for layer_dir, prefix in target_dirs:
+        if _is_symlink_or_junction(layer_dir) or not layer_dir.is_dir():
             continue
         for dirpath, dirnames, filenames in os.walk(layer_dir, followlinks=False):
             cur = Path(dirpath)
-            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not (cur / d).is_symlink())
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not _is_symlink_or_junction(cur / d))
             for fname in sorted(filenames):
                 if not (fname.startswith(prefix) and fname.endswith(".md")):
                     continue
                 fp = cur / fname
-                if fp.is_symlink() or not fp.is_file():
+                if _is_symlink_or_junction(fp) or not fp.is_file():
                     continue
                 try:
                     rel_doc = fp.resolve().relative_to(root).as_posix()
-                    raw_text = fp.read_text(encoding="utf-8")
+                    raw_text = fp.read_text(encoding="utf-8-sig")
                 except (OSError, UnicodeDecodeError, ValueError):
                     continue
                 prose = _strip_frontmatter_and_fences(raw_text)

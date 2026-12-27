@@ -2,6 +2,23 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.11.0 (2026-12-26)
+
+Minor feature release adding the **Design-First Q&A & Code-Fallback = Spec Gap** standard (`standards/SDID.md` §17), opt-in local metadata-only Spec-Gap telemetry (`--search` miss capture, `--record-gap`, strictly non-blocking `SdidPlugin.on_read_tool_use()` read-before-spec advisories, `[SdidBackfillGap]` in `on_advise()`, Spec Self-Sufficiency in `--scorecard`), opt-in prose code-reference hygiene (`#63`, paired with `rule0 v2.3.0`), and Pre-Release Zero-Context Cold Audit hardening.
+
+### Added
+- **Design-First Q&A Standard & Opt-In Spec-Gap Telemetry (`standards/SDID.md`, `sdid/_spec_gaps.py`, `sdid/config.py`, `sdid/spec.py`, `sdid/rule0_plugin.py`, `sdid/_spec_scorecard.py`, `spec/schemas/sdid_config.schema.json`, `tests/test_design_first_qa_spec_gaps.py` — PR #64, closes #63):**
+  - Codified the 3-step Design-First Q&A protocol and Code-Fallback = Spec Gap backfill rule in `standards/SDID.md` §17 (keep `spec/` behavioral and architectural, not a code mirror).
+  - Added three opt-in, default-off config keys with fail-closed validation: `spec.spec_gap_telemetry` (`bool`, default `false`), `spec.search_miss_score_threshold` (finite float `>= 0.0`, default `0.0`), and `spec.prose_code_ref_hygiene` (`bool`, default `false`).
+  - Wired `sdid spec --search` lookup & miss logging (attributing `owner_nodes` across all spec kinds), `sdid spec --context-for` lookup receipts, and `sdid spec --record-gap --topic "<topic>" [--files ...]` CLI mapped to `system_graph.json` `NODE-*` IDs — writing strictly metadata-only, path/secret-scrubbed, symlink-safe (`O_NOFOLLOW`) JSONL records to `<common_gitdir>/rule0_spec_gaps.jsonl`.
+  - Added strictly non-blocking `SdidPlugin.on_read_tool_use()` (and read-tool passthrough in `on_pre_tool_use()`), with file-locked per-session node cooldown/deduplication, exact per-session lookup propagation via `--session-id` / `RULE0_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID` / `CLAUDE_SESSION_ID`, `PreToolUse` shell-command & `spec/`-read lookup stamping (zero global TTL files or cross-tab bleed), and fail-open config/path guards.
+  - Added `[SdidBackfillGap]` (`sdid_backfill_gap`) and opt-in `sdid_prose_code_ref_hygiene` (BOM-safe, multi-backtick-fence-safe, custom `hazards_dir`-aware) to `SdidPlugin.on_advise()`, and added `spec_self_sufficiency` / `code_fallback_rate_pct` to `sdid spec --scorecard`.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.10.0` → `0.11.0`):** Zero breaking CLI, schema, or compiled-index changes. All new telemetry and hygiene features default to `false` with zero runtime overhead.
+- **Config placement with `rule0`:** In standalone `.agents/sdid.json`, set `spec_gap_telemetry`, `search_miss_score_threshold`, and `prose_code_ref_hygiene` under top-level `"spec": { ... }`. In shared `.agents/rule0.json`, place them under `"plugins": {"sdid": {"spec": { ... }}}` (or flat under `"plugins": {"sdid": { ... }}`) alongside `"rule0": {"pre_read_hook": true}`.
+- **Recommended companion pair:** Pair `rule0-sdid==0.11.0` with `rule0==2.3.0` (`pip install -U "rule0==2.3.0" "rule0-sdid==0.11.0" && rule0 sync --repo-root . --show-upgrade-notes`, or `git -C .sdid fetch --tags && git -C .sdid checkout v0.11.0`).
+
 ## 0.10.0 (2026-12-26)
 
 Minor feature release adding proactive `SdidPlugin.on_advise()` burn-down & unmapped-sibling signals (`#59`), ML hill-climbing unmined FP-gap & §7 gate advisories (`#60`), opt-in `EVAL-*.md` `requires_fp_error_audit` enforcement (`#60`), and Pre-Release Zero-Context Cold Audit hardening.

@@ -390,7 +390,9 @@ A healthy `spec/` is not only an edit-time guardrail — it is the **primary ans
 
 ### 17.2 Opt-In Local Spec-Gap Telemetry & Backfill Loop
 
-All telemetry and read-tool hooks are **opt-in and default-off** (zero overhead unless explicitly enabled) and write **strictly metadata-only** local JSONL records to `<common_gitdir>/rule0_spec_gaps.jsonl` (zero file contents, zero code snippets, zero raw prompts, zero absolute paths, zero secrets):
+All telemetry and read-tool hooks are **opt-in and default-off** (zero overhead unless explicitly enabled) and write **strictly metadata-only** local JSONL records to `<common_gitdir>/rule0_spec_gaps.jsonl` (zero file contents, zero code snippets, zero raw prompts, zero absolute paths, zero secrets).
+
+> **Config placement note:** In standalone `.agents/sdid.json`, place these keys under top-level `"spec": { ... }`. In a shared `.agents/rule0.json` (used by `rule0 guard`), place `pre_read_hook` under `"rule0": { "pre_read_hook": true }` and place the three SDID telemetry/hygiene keys under `"plugins": { "sdid": { "spec": { ... } } }` (or flat under `"plugins": { "sdid": { ... } }`) because `rule0`'s strict top-level `spec` schema rejects plugin-only keys.
 
 - **`spec.spec_gap_telemetry: true`** *(default `false`)*:
   - Records `spec_lookup` events and `search_miss` events (when `sdid spec --search` returns `0` hits or `top_score < spec.search_miss_score_threshold`, default `0.0`).

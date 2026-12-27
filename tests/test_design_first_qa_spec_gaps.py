@@ -279,6 +279,7 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
             )
 
             # Also verify SdidPlugin.on_read_tool_use & on_pre_tool_use read passthrough never block
+            # (Unrelated CLI search without --session-id does NOT leak across sessions!)
             payload_plugin = {
                 "hookEventName": "PreToolUse",
                 "conversationId": "conv-plugin-check",
@@ -448,6 +449,220 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
             sym_summary = summarize_spec_gaps(root, window_days=14)
             self.assertFalse(sym_summary["log_exists"])
             self.assertEqual(sym_summary["total_gap_events"], 0)
+
+    def test_cold_audit_hardening_cli_suppression_owner_nodes_secret_tails_bom_and_fences(self) -> None:
+        """Regression tests for Tier 2 Pre-Release Cold Audit P1/P2 findings (`v0.11.0`)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            _scaffold_sdid_repo(
+                root,
+                spec_gap_telemetry=True,
+                search_miss_score_threshold=9999.0,  # Force below-threshold miss on real CAP hit
+                prose_code_ref_hygiene=True,
+            )
+            _init_repo(root)
+            _commit_all(root, "initial")
+            cfg = load_config(root, require_config=True)
+
+            # P1 #3: >32-char secrets and 40-hex SHAs must never leak suffix tails
+            scrubbed = scrub_query_terms(
+                "check ghp_1234567890abcdef1234567890abcdef1234 "
+                "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890 "
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef retry"
+            )
+            self.assertEqual(scrubbed, ["check", "retry"])
+
+            # P1 #2: record_search_outcome extracts owner_nodes (plural list) on CAP hits
+            rc_s, out_s, err_s = _run_spec_cli(
+                ["--repo-root", str(root), "--search", "token verification", "--json"]
+            )
+            self.assertEqual(rc_s, 0, err_s)
+            self.assertTrue(len(json.loads(out_s)["search"]["hits"]) >= 1)
+            gap_lines = [
+                json.loads(ln)
+                for ln in (root / ".git" / SPEC_GAP_LOG_FILENAME).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            miss_events = [ev for ev in gap_lines if ev["kind"] == "search_miss"]
+            self.assertEqual(len(miss_events), 1)
+            self.assertEqual(miss_events[0]["node_id"], "auth_core")
+
+            # P1 #1 (clean per-session fix, zero TTL file):
+            # (a) CLI --search --session-id suppresses ONLY that exact session (never another parallel tab!)
+            now_live = datetime.now(timezone.utc)
+            rc_sid, _osid, esid = _run_spec_cli(
+                ["--repo-root", str(root), "--search", "token verification", "--session-id", "sess-tab-a", "--json"]
+            )
+            self.assertEqual(rc_sid, 0, esid)
+            payload_tab_a = {
+                "hookEventName": "PreToolUse",
+                "conversationId": "sess-tab-a",
+                "toolCall": {"name": "Read", "args": {"file_path": str(root / "src" / "auth.py")}},
+                "_rule0_hook_root": str(root),
+                "_rule0_repo_root": str(root),
+                "_rule0_cmd_worktree": str(root),
+            }
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    payload_tab_a, repo_root=root, hook_root=root, config=cfg, cmd_worktree=root, now=now_live
+                )
+            )
+            # Parallel tab B is completely unaffected (strict per-session isolation!)
+            payload_tab_b = {**payload_tab_a, "conversationId": "sess-tab-b"}
+            adv_tab_b = evaluate_read_before_spec_hook(
+                payload_tab_b, repo_root=root, hook_root=root, config=cfg, cmd_worktree=root, now=now_live
+            )
+            self.assertIsNotNone(adv_tab_b)
+            assert adv_tab_b is not None
+            self.assertEqual(adv_tab_b["decision"], "allow")
+
+            # (b) PreToolUse on Bash/run_command running `sdid spec --search` stamps that exact Claude Code / Antigravity session!
+            plugin_inst = SdidPlugin()
+            plugin_inst.on_pre_tool_use(
+                root,
+                cfg,
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "sess-claude-bash",
+                    "toolCall": {
+                        "name": "Bash",
+                        "args": {"CommandLine": "sdid spec --repo-root . --search 'token verification'"},
+                    },
+                    "_rule0_hook_root": str(root),
+                    "_rule0_repo_root": str(root),
+                    "_rule0_cmd_worktree": str(root),
+                },
+            )
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {**payload_tab_a, "conversationId": "sess-claude-bash"},
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                    now=now_live,
+                )
+            )
+
+            # (c) Direct Read into `spec/` marks that exact session as having consulted `spec/`!
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "sess-direct-spec-read",
+                        "toolCall": {"name": "Read", "args": {"file_path": str(root / "spec" / "capabilities" / "CAP-001.md")}},
+                        "_rule0_hook_root": str(root),
+                        "_rule0_repo_root": str(root),
+                        "_rule0_cmd_worktree": str(root),
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                    now=now_live,
+                )
+            )
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {**payload_tab_a, "conversationId": "sess-direct-spec-read"},
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                    now=now_live,
+                )
+            )
+
+            # (d) Antigravity env var ANTIGRAVITY_CONVERSATION_ID is picked up automatically by CLI `--search`
+            import os
+            prev_agy = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "sess-agy-env"
+            try:
+                rc_env, _oenv, eenv = _run_spec_cli(
+                    ["--repo-root", str(root), "--search", "token verification", "--json"]
+                )
+                self.assertEqual(rc_env, 0, eenv)
+            finally:
+                if prev_agy is None:
+                    os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+                else:
+                    os.environ["ANTIGRAVITY_CONVERSATION_ID"] = prev_agy
+            self.assertIsNone(
+                evaluate_read_before_spec_hook(
+                    {**payload_tab_a, "conversationId": "sess-agy-env"},
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                    now=now_live,
+                )
+            )
+
+            # P1 #4: Embedded NUL in artifactDirectoryPath & invalid plugins.sdid stay strictly non-blocking
+            bad_nul_payload = {
+                **payload_tab_a,
+                "conversationId": "conv-nul",
+                "artifactDirectoryPath": "/tmp/bad\x00dir",
+            }
+            res_nul = evaluate_read_before_spec_hook(
+                bad_nul_payload,
+                repo_root=root,
+                hook_root=root,
+                config=cfg,
+                cmd_worktree=root,
+                now=now_live + timedelta(seconds=3700),
+            )
+            self.assertIsNotNone(res_nul)
+            assert res_nul is not None
+            self.assertEqual(res_nul["decision"], "allow")
+
+            class _BadPluginConfig:
+                plugins = {"sdid": {"nonexistent_key_xyz": True}}
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                res_bad_cfg = SdidPlugin().on_read_tool_use(root, _BadPluginConfig(), payload_tab_a)
+            self.assertIsNone(res_bad_cfg)
+            self.assertIn("WARNING:", err_buf.getvalue())
+
+            # P2 #1: summarize_spec_gaps reports 0.0% self-sufficiency (not None) when search_misses > 0 and spec_lookups == 0
+            gap_log = root / ".git" / SPEC_GAP_LOG_FILENAME
+            gap_log.write_text(
+                json.dumps({"ts": now_live.strftime("%Y-%m-%dT%H:%M:%SZ"), "kind": "search_miss", "node_id": "auth_core"}) + "\n",
+                encoding="utf-8",
+            )
+            summ = summarize_spec_gaps(root, window_days=14, now=now_live + timedelta(seconds=10))
+            self.assertEqual(summ["spec_self_sufficiency_pct"], 0.0)
+            self.assertEqual(summ["code_fallback_rate_pct"], 100.0)
+
+            # P2 #2: UTF-8 BOM frontmatter & 4-backtick nested code fences are stripped cleanly in prose hygiene
+            (root / "spec" / "capabilities" / "CAP-002.md").write_bytes(
+                (
+                    "\ufeff---\n"
+                    "id: CAP-002\n"
+                    "title: BOM & 4-Backtick Fence\n"
+                    "status: active\n"
+                    "owner_node: billing_svc\n"
+                    "tier: service\n"
+                    "schemas: [spec/schemas/auth.schema.json]\n"
+                    "decisions: [DEC-001]\n"
+                    "contracts: []\n"
+                    "source_issues: [2]\n"
+                    "source_prs: []\n"
+                    "evidence_refs: [src/auth.py, src/router.py, src/billing.py]\n"
+                    "---\n\n"
+                    "## Purpose & Behavior\nClean behavioral description.\n\n"
+                    "````markdown\n"
+                    "```text\n"
+                    "example\n"
+                    "```\n"
+                    "src/auth.py src/router.py src/billing.py\n"
+                    "````\n\n"
+                    "## Fail-Closed Invariants\nRejects negatives.\n\n"
+                    "## Abstract Operator Affordances\nReturns receipt.\n"
+                ).encode("utf-8")
+            )
+            self.assertIsNone(advise_prose_code_ref_hygiene(root, cfg))
 
 
 if __name__ == "__main__":

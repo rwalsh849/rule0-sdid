@@ -35,6 +35,7 @@ from sdid._spec_gaps import (
     advise_prose_code_ref_hygiene,
     advise_spec_backfill_gaps,
     evaluate_read_before_spec_hook,
+    record_spec_command_lookup_from_hook,
 )
 from sdid._spec_parity import parse_test_ref
 from sdid._spec_pr_backstop import audit_spec_first_pr_backstop, resolve_spec_first_diff_base
@@ -1304,17 +1305,26 @@ class SdidPlugin(_Rule0PluginBase):
         hook_root = Path(str(payload.get("_rule0_hook_root") or repo_root)).resolve()
         orig_root = Path(str(payload.get("_rule0_repo_root") or repo_root)).resolve()
         cmd_wt = Path(str(payload.get("_rule0_cmd_worktree") or hook_root)).resolve()
-        config = coerce_project_config(config, hook_root)
         tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), Mapping) else {}
         tool_name = str(tool_call.get("name") or payload.get("tool_name") or payload.get("tool") or "").strip().lower()
         if tool_name in READ_TOOL_NAMES:
+            try:
+                read_cfg = coerce_project_config(config, hook_root)
+            except ValueError as exc:
+                sys.stderr.write(f"WARNING: sdid read-tool advisory skipped (invalid config): {exc}\n")
+                return None
             return evaluate_read_before_spec_hook(
                 payload,
                 repo_root=orig_root,
                 hook_root=hook_root,
-                config=config,
+                config=read_cfg,
                 cmd_worktree=cmd_wt,
             )
+        config = coerce_project_config(config, hook_root)
+        try:
+            record_spec_command_lookup_from_hook(payload, hook_root=hook_root, config=config)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"WARNING: sdid spec-command lookup stamp skipped: {exc}\n")
         issue_targets = payload.get("_rule0_issue_create_targets")
         targets_seq: Sequence[str] = issue_targets if isinstance(issue_targets, (list, tuple)) else ()
         reason = evaluate_pre_edit_context_gate(
@@ -1338,7 +1348,11 @@ class SdidPlugin(_Rule0PluginBase):
         hook_root = Path(str(payload.get("_rule0_hook_root") or repo_root)).resolve()
         orig_root = Path(str(payload.get("_rule0_repo_root") or repo_root)).resolve()
         cmd_wt = Path(str(payload.get("_rule0_cmd_worktree") or hook_root)).resolve()
-        cfg = coerce_project_config(config, hook_root)
+        try:
+            cfg = coerce_project_config(config, hook_root)
+        except ValueError as exc:
+            sys.stderr.write(f"WARNING: sdid read-tool advisory skipped (invalid config): {exc}\n")
+            return None
         return evaluate_read_before_spec_hook(
             payload,
             repo_root=orig_root,

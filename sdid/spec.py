@@ -69,6 +69,7 @@ from sdid._spec_gaps import (
     record_manual_spec_gap,
     record_search_outcome,
     record_spec_lookup_receipt,
+    resolve_session_id,
 )
 from sdid._spec_numeric import (
     audit_boundary_schemas_and_parity,
@@ -1085,6 +1086,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="With --record-gap, optional repo-relative file path(s) mapped to owning system_graph.json NODE-* ID(s)",
     )
+    parser.add_argument(
+        "--session-id",
+        default=None,
+        help="Optional session/conversation ID for --search or --context-for lookup state (defaults to RULE0_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID)",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return parser
@@ -1163,6 +1169,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--topic requires --record-gap")
     if args.files and not args.record_gap:
         parser.error("--files requires --record-gap")
+    if args.session_id is not None and not (args.search is not None or args.context_for):
+        parser.error("--session-id requires --search or --context-for")
     if args.budget_bytes is not None and args.budget_bytes < 1024:
         parser.error("--budget-bytes must be >= 1024")
     validate_snapshot_args(parser, args)
@@ -1667,7 +1675,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not sr_res["ok"]:
             exit_code = 1
         else:
-            record_search_outcome(root, cfg, query=args.search, hits=sr_res.get("hits") or ())
+            record_search_outcome(
+                root,
+                cfg,
+                query=args.search,
+                hits=sr_res.get("hits") or (),
+                conversation_id=resolve_session_id(args.session_id),
+            )
         if args.json:
             json_payload["search"] = sr_res
         elif sr_res["ok"]:
@@ -1697,6 +1711,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cfg,
                 kind="context_for",
                 node_ids=[str(n.get("id") or "") for n in (ctx.get("nodes") or ()) if isinstance(n, dict)],
+                conversation_id=resolve_session_id(args.session_id),
             )
         if args.json:
             if ctx["ok"] and (args.compact or args.budget_bytes is not None):
