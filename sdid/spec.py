@@ -38,8 +38,10 @@ from sdid._spec_assurance import (
     write_assurance_brief_atomic,
 )
 from sdid._spec_contracts import (
+    audit_contract_behavior_coverage as audit_contract_behavior_coverage,
     audit_contracts_diff,
     export_contract_lock as export_contract_lock_impl,
+    resolve_contract_companion_refs as resolve_contract_companion_refs,
     validate_governed_contracts,
     verify_contract_lock as verify_contract_lock_impl,
 )
@@ -52,6 +54,7 @@ from sdid._spec_diff_audits import (
     audit_accepted_spec_amendments_impl,
     audit_spec_api_drift_impl,
     audit_spec_first_diff_impl,
+    compute_accepted_spec_diff_sha256 as compute_accepted_spec_diff_sha256,
 )
 from sdid._spec_advise import validate_eval_fp_error_audits
 from sdid._spec_evals import (
@@ -66,6 +69,8 @@ from sdid._spec_evals import (
     validate_evals,
 )
 from sdid._spec_gaps import (
+    ack_spec_gaps,
+    audit_prose_code_ref_hygiene as audit_prose_code_ref_hygiene,
     record_manual_spec_gap,
     record_search_outcome,
     record_spec_lookup_receipt,
@@ -101,12 +106,15 @@ from sdid._spec_validators import (
     collect_pending_decisions,
     resolve_ledger_paths,
     audit_interface_raw_ingest_imports,
+    audit_leaf_doc_size as audit_leaf_doc_size,
+    audit_spec_links as audit_spec_links,
     validate_capabilities,
     validate_cross_links,
     validate_decisions,
     validate_hazards,
     validate_logic_first_decision_scope,
     validate_schemas,
+    validate_stale_decision_links,
     validate_system_graph,
 )
 from sdid._spec_analysis import (
@@ -158,7 +166,13 @@ from sdid._spec_yaml import (
     parse_yaml_subset_frontmatter as parse_yaml_subset_frontmatter,
     resolve_inside_root,
 )
-from sdid.config import ProjectConfig, infer_friction_source, load_config, record_friction_event
+from sdid.config import (
+    ProjectConfig,
+    infer_friction_source,
+    load_config,
+    record_friction_event,
+    resolve_prose_code_ref_hygiene_policy,
+)
 
 
 def validate_spec(
@@ -260,6 +274,14 @@ def validate_spec(
             errors.extend(tier_inversion_findings)
         else:
             warnings.extend(tier_inversion_findings)
+    stale_dec_policy = getattr(cfg.spec, "stale_decision_link_policy", "warn")
+    if stale_dec_policy != "off":
+        stale_dec_findings = validate_stale_decision_links(caps, decs)
+        if stale_dec_findings:
+            if stale_dec_policy == "enforce":
+                errors.extend(stale_dec_findings)
+            else:
+                warnings.extend(stale_dec_findings)
     validate_eval_warmstart_exports(
         root,
         decs,
@@ -286,6 +308,19 @@ def validate_spec(
         audit_boundary_schemas_and_parity(spec_path, root, spec_rel, cfg, errors)
     if getattr(cfg.spec, "enforce_si_units", False):
         audit_spec_markdown_numeric_units(spec_path, root, spec_rel, cfg, errors)
+    if resolve_prose_code_ref_hygiene_policy(cfg.spec) == "enforce":
+        errors.extend(
+            audit_prose_code_ref_hygiene(
+                root,
+                cfg,
+                spec_dir=eff_spec_dir,
+                hazards_dir=eff_hazards_dir,
+            )
+        )
+    if getattr(cfg.spec, "leaf_doc_max_bytes_policy", "advise") == "enforce":
+        errors.extend(audit_leaf_doc_size(root, cfg, spec_dir=eff_spec_dir))
+    if getattr(cfg.spec, "check_spec_links", False):
+        errors.extend(audit_spec_links(root, cfg, spec_dir=eff_spec_dir, hazards_dir=eff_hazards_dir))
     coverage = build_coverage(caps, decs)
     pending_decisions = collect_pending_decisions(decs)
 
@@ -678,11 +713,25 @@ def scaffold_missing_caps(
 
 
 def audit_accepted_spec_amendments(
-    repo_root: Path, *, base_ref: str, spec_dir: Optional[str] = None, hazards_dir: Optional[str] = None, config: Optional[ProjectConfig] = None, fail_on_unacked: bool = False,
+    repo_root: Path,
+    *,
+    base_ref: str,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+    fail_on_unacked: bool = False,
+    editorial_amendment_manifest: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Audit `provisional -> accepted` / `open -> mitigated` promotions and already-`accepted` spec amendments."""
     return audit_accepted_spec_amendments_impl(
-        repo_root, base_ref=base_ref, validate_spec_fn=validate_spec, spec_dir=spec_dir, hazards_dir=hazards_dir, config=config, fail_on_unacked=fail_on_unacked,
+        repo_root,
+        base_ref=base_ref,
+        validate_spec_fn=validate_spec,
+        spec_dir=spec_dir,
+        hazards_dir=hazards_dir,
+        config=config,
+        fail_on_unacked=fail_on_unacked,
+        editorial_amendment_manifest=editorial_amendment_manifest,
     )
 
 
@@ -834,6 +883,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check-spec-first", action="store_true", help="In spec.workflow_mode='spec_first', fail closed if new strict_src_dirs modules or public symbols lack a pre-existing spec at --base-ref")
     parser.add_argument("--check-accepted-amendments", action="store_true", help="Audit provisional->accepted/open->mitigated verification_tests promotions and surface amended already-accepted specs against --base-ref")
     parser.add_argument("--fail-on-unacked-accepted-amendment", action="store_true", help="With --check-accepted-amendments, fail closed if an already-accepted spec changed without evidence-backed rationale")
+    parser.add_argument(
+        "--editorial-amendment-manifest",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="With --check-accepted-amendments, path to a diff-SHA-256-bound editorial_hygiene JSON manifest verified by Mode B cold audit (p0=0, p1=0)",
+    )
+    parser.add_argument("--check-prose-code-ref-hygiene", action="store_true", help="Fail closed when CAP-*/DEC-*/HAZ-* prose exceeds max_prose_code_refs_per_doc mapped strict_src_dirs refs/globs")
+    parser.add_argument("--max-prose-code-refs-per-doc", type=int, default=None, metavar="N", help="Maximum mapped strict_src_dirs code refs allowed per spec prose doc (integer >= 0, default from config or 2)")
+    parser.add_argument("--check-leaf-doc-size", action="store_true", help="Fail closed when any CAP-*.md, DEC-*.md, or CONTRACT-*.md exceeds leaf_doc_max_bytes (excluding spec/references/*-REF.md)")
+    parser.add_argument("--max-leaf-doc-bytes", type=int, default=None, metavar="N", help="Maximum UTF-8 byte size for CAP-*/DEC-*/CONTRACT-* leaf docs (integer >= 1, default from config or 16384)")
+    parser.add_argument("--check-spec-links", action="store_true", help="Fail closed on broken relative Markdown links or dead spec/... / scripts/... / probes/... local paths across spec/**/*.md")
     parser.add_argument("--base-ref", type=str, default=None, help="Base git ref for --check (transition gate), --check-api-drift, --check-spec-first, --check-accepted-amendments, --check-pending-fragments, or --defrag (resolved via git merge-base <ref> HEAD)")
     parser.add_argument("--no-spec-change-manifest", type=str, default=None, help="Optional diff-SHA-256-bound JSON manifest acknowledging no_spec_change (default: <spec_dir>/.sdid_ack.json)")
     parser.add_argument("--check-polyglot-roots", action="store_true", help="Fail closed when top-level polyglot source roots contain unmapped non-Python source files")
@@ -938,8 +999,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--node",
-        default=None,
-        help="Scope --stale-decisions or --design-maturity to a single system_graph.json node ID",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="NODE_ID",
+        help="Scope --stale-decisions/--design-maturity/--hill-climb to a single node ID, or specify node ID(s) for --ack-gaps",
     )
     parser.add_argument(
         "--check-numeric-bounds",
@@ -1071,6 +1135,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --scorecard, rolling reporting window in days (default: 30)",
     )
     parser.add_argument(
+        "--fail-on-budget-breach",
+        action="store_true",
+        help="With --scorecard, exit non-zero when spec_self_sufficiency_pct falls below configured spec.min_self_sufficiency_pct",
+    )
+    parser.add_argument(
+        "--ack-gaps",
+        action="store_true",
+        help="Append metadata-only gap_backfilled watermark event(s) to <common_gitdir>/rule0_spec_gaps.jsonl (requires --node NODE_ID ... or --all)",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="With --ack-gaps, acknowledge all prior spec gaps across all nodes (writes node_id='*' watermark)",
+    )
+    parser.add_argument(
         "--record-gap",
         action="store_true",
         help="Record an explicit metadata-only Spec Gap event into <common_gitdir>/rule0_spec_gaps.jsonl (requires --topic)",
@@ -1112,6 +1191,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--check-accepted-amendments requires --base-ref")
     if args.fail_on_unacked_accepted_amendment and not args.check_accepted_amendments:
         parser.error("--fail-on-unacked-accepted-amendment requires --check-accepted-amendments")
+    if args.editorial_amendment_manifest is not None and not args.check_accepted_amendments:
+        parser.error("--editorial-amendment-manifest requires --check-accepted-amendments")
+    if args.max_prose_code_refs_per_doc is not None:
+        if args.max_prose_code_refs_per_doc < 0:
+            parser.error("--max-prose-code-refs-per-doc must be >= 0")
+        if not (args.check_prose_code_ref_hygiene or args.check):
+            parser.error("--max-prose-code-refs-per-doc requires --check-prose-code-ref-hygiene or --check")
+    if args.max_leaf_doc_bytes is not None:
+        if args.max_leaf_doc_bytes < 1:
+            parser.error("--max-leaf-doc-bytes must be >= 1")
+        if not (args.check_leaf_doc_size or args.check):
+            parser.error("--max-leaf-doc-bytes requires --check-leaf-doc-size or --check")
+    if args.fail_on_budget_breach and not args.scorecard:
+        parser.error("--fail-on-budget-breach requires --scorecard")
+    if args.all and not args.ack_gaps:
+        parser.error("--all requires --ack-gaps")
+    if args.ack_gaps:
+        if args.all and args.node:
+            parser.error("--ack-gaps accepts either --all or --node, not both")
+        if not args.all and not args.node:
+            parser.error("--ack-gaps requires --all or at least one --node NODE_ID")
     if args.check_contracts and not args.base_ref:
         parser.error("--check-contracts requires --base-ref")
     if args.base_ref and not (
@@ -1139,8 +1239,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--fail-on-unverified-assumptions requires --design-maturity")
     if args.fail_on_goal_gap and not args.hill_climb:
         parser.error("--fail-on-goal-gap requires --hill-climb")
-    if args.node is not None and not (args.stale_decisions or args.design_maturity or args.hill_climb):
-        parser.error("--node requires --stale-decisions, --design-maturity, or --hill-climb")
+    if args.node and not (args.stale_decisions or args.design_maturity or args.hill_climb or args.ack_gaps):
+        parser.error("--node requires --stale-decisions, --design-maturity, --hill-climb, or --ack-gaps")
+    if len(args.node) > 1 and (args.stale_decisions or args.design_maturity or args.hill_climb):
+        parser.error("--node may only specify a single NODE_ID with --stale-decisions, --design-maturity, or --hill-climb")
+    single_node_filter: Optional[str] = args.node[0] if args.node else None
     if args.forbid_terms_file is not None and not args.export_assurance_brief:
         parser.error("--forbid-terms-file requires --export-assurance-brief")
     if args.assurance_output is not None and not (args.export_assurance_brief or args.export_contract_lock):
@@ -1216,6 +1319,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.diff_external_lock is not None,
             args.scorecard,
             args.record_gap,
+            args.ack_gaps,
+            args.check_prose_code_ref_hygiene,
+            args.check_leaf_doc_size,
+            args.check_spec_links,
         ]
     ):
         parser.error(
@@ -1230,7 +1337,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(args.repo_root).resolve()
     cfg = load_config(root, config_path=Path(args.config) if args.config else None)
     eff_spec_dir = args.spec_dir if args.spec_dir is not None else cfg.spec.spec_dir
-    if args.check_numeric_bounds or args.check_si_units:
+    if (
+        args.check_numeric_bounds
+        or args.check_si_units
+        or args.max_prose_code_refs_per_doc is not None
+        or args.max_leaf_doc_bytes is not None
+    ):
         from dataclasses import replace
 
         cfg = replace(
@@ -1239,6 +1351,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cfg.spec,
                 enforce_numeric_bounds=cfg.spec.enforce_numeric_bounds or bool(args.check_numeric_bounds),
                 enforce_si_units=cfg.spec.enforce_si_units or bool(args.check_si_units),
+                max_prose_code_refs_per_doc=(
+                    args.max_prose_code_refs_per_doc
+                    if args.max_prose_code_refs_per_doc is not None
+                    else cfg.spec.max_prose_code_refs_per_doc
+                ),
+                leaf_doc_max_bytes=(
+                    args.max_leaf_doc_bytes
+                    if args.max_leaf_doc_bytes is not None
+                    else cfg.spec.leaf_doc_max_bytes
+                ),
             ),
         )
     exit_code = 0
@@ -1411,7 +1533,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 st_res: Dict[str, Any] = {"ok": False, "errors": res["errors"]}
             else:
                 try:
-                    st_res = analyze_stale_decisions(root, res, cfg, node_filter=args.node)
+                    st_res = analyze_stale_decisions(root, res, cfg, node_filter=single_node_filter)
                 except SpecGuardError as exc:
                     st_res = {"ok": False, "errors": [str(exc)]}
                     exit_code = 1
@@ -1432,7 +1554,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         root,
                         res,
                         cfg,
-                        node_filter=args.node,
+                        node_filter=single_node_filter,
                         fail_on_unverified_assumptions=args.fail_on_unverified_assumptions,
                     )
                     if not dm_res["ok"]:
@@ -1457,7 +1579,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         root,
                         res,
                         cfg,
-                        node_filter=args.node,
+                        node_filter=single_node_filter,
                         stagnation_threshold=args.stagnation_threshold,
                         fail_on_goal_gap=args.fail_on_goal_gap,
                     )
@@ -1557,6 +1679,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hazards_dir=args.hazards_dir,
             config=cfg,
             fail_on_unacked=args.fail_on_unacked_accepted_amendment,
+            editorial_amendment_manifest=args.editorial_amendment_manifest,
         )
         if not am_res["ok"]:
             exit_code = 1
@@ -1579,6 +1702,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "check_polyglot_roots",
             audit_unmapped_source_roots(root, spec_dir=eff_spec_dir, config=cfg),
             f"OK: 0 unmapped polyglot source root violations in {root}",
+        )
+    if args.check_prose_code_ref_hygiene:
+        _record_audit(
+            "check_prose_code_ref_hygiene",
+            audit_prose_code_ref_hygiene(
+                root,
+                cfg,
+                spec_dir=eff_spec_dir,
+                hazards_dir=args.hazards_dir,
+                max_refs_per_doc=args.max_prose_code_refs_per_doc,
+                force=True,
+            ),
+            f"OK: 0 prose code-ref hygiene violations in {root}",
+        )
+    if args.check_leaf_doc_size:
+        _record_audit(
+            "check_leaf_doc_size",
+            audit_leaf_doc_size(
+                root,
+                cfg,
+                spec_dir=eff_spec_dir,
+                threshold_bytes=args.max_leaf_doc_bytes,
+                force=True,
+            ),
+            f"OK: 0 leaf spec doc bloat violations in {root}",
+        )
+    if args.check_spec_links:
+        _record_audit(
+            "check_spec_links",
+            audit_spec_links(
+                root,
+                cfg,
+                spec_dir=eff_spec_dir,
+                hazards_dir=args.hazards_dir,
+                force=True,
+            ),
+            f"OK: 0 broken spec link violations in {root}",
         )
     if args.check_module_coverage:
         _record_audit(
@@ -1912,6 +2072,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for err in errs:
                 print(f"SPEC VIOLATION: {err}")
 
+    if args.ack_gaps:
+        try:
+            ack_res = ack_spec_gaps(root, cfg, node_ids=args.node, ack_all=args.all)
+        except ValueError as exc:
+            exit_code = 1
+            ack_res = {"ok": False, "errors": [str(exc)]}
+        if not ack_res.get("ok"):
+            exit_code = 1
+        if args.json:
+            json_payload["ack_gaps"] = ack_res
+        elif ack_res.get("ok"):
+            nodes_s = ", ".join(ack_res.get("acked_nodes") or ())
+            print(f"OK: Recorded {ack_res['recorded_events']} gap_backfilled watermark(s) (nodes: {nodes_s}).")
+        else:
+            errs = ack_res.get("errors") or ["Failed writing gap_backfilled watermark (not a Git repository, symlinked log, or telemetry disabled)."]
+            for err in errs:
+                print(f"SPEC VIOLATION: {err}")
+
     if args.scorecard:
         sc_window = args.window_days if args.window_days is not None else 30
         try:
@@ -1928,10 +2106,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 print(f"SPEC VIOLATION: {exc}")
         else:
+            budget_info = sc_res.get("self_sufficiency_budget") or {}
+            if args.fail_on_budget_breach and budget_info.get("breached"):
+                exit_code = 1
             if args.json:
                 json_payload["scorecard"] = sc_res
             else:
                 print(render_sdid_scorecard_markdown(sc_res).rstrip())
+                if args.fail_on_budget_breach and budget_info.get("breached"):
+                    print(
+                        f"SPEC VIOLATION: [SpecSelfSufficiencyBudget] spec_self_sufficiency_pct="
+                        f"{budget_info.get('actual_self_sufficiency_pct')}% < "
+                        f"min_self_sufficiency_pct={budget_info.get('min_self_sufficiency_pct')}%"
+                    )
 
     if args.json:
         json_payload["ok"] = exit_code == 0

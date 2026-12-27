@@ -892,8 +892,15 @@ def build_spec_context_from_validated(
         if not cap:
             continue
         matched_dec_ids.update(cap["decisions"])
+        matched_dec_ids.update(cap.get("retired_decisions") or ())
         matched_schema_paths.update(cap["schemas"])
         matched_contract_paths.update(cap["contracts"])
+    # Option B (#73): retired (rejected/superseded) decisions declaring capabilities: [...]
+    # stay wired into --context-for so their anti_specs remain visible even when omitted from active CAP.decisions.
+    for did, dec in decs.items():
+        if str(dec.get("status") or "").strip() in ("rejected", "superseded"):
+            if set(dec.get("capabilities") or ()) & matched_cap_ids:
+                matched_dec_ids.add(did)
 
     # Automatically inject all hazards linked to matched nodes or capabilities
     for hid, haz in hazards.items():

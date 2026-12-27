@@ -38,11 +38,13 @@ from sdid._spec_gaps import (
     READ_TOOL_NAMES,
     advise_prose_code_ref_hygiene,
     advise_spec_backfill_gaps,
+    audit_prose_code_ref_hygiene,
     evaluate_read_before_spec_hook,
     record_spec_command_lookup_from_hook,
 )
 from sdid._spec_parity import parse_test_ref
 from sdid._spec_pr_backstop import audit_spec_first_pr_backstop, resolve_spec_first_diff_base
+from sdid._spec_validators import audit_leaf_doc_size, scan_bloated_leaf_spec_docs
 from sdid._spec_yaml import SpecGuardError, parse_yaml_subset_frontmatter
 from sdid.config import (
     DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS,
@@ -52,6 +54,7 @@ from sdid.config import (
     infer_friction_source,
     load_config,
     record_friction_event,
+    resolve_prose_code_ref_hygiene_policy,
 )
 
 try:
@@ -79,11 +82,6 @@ from sdid.spec import (
 )
 
 DEFAULT_LEAF_SPEC_DOC_ADVISE_BYTES = 16384
-_LEAF_SPEC_DOC_TARGETS: Tuple[Tuple[str, str], ...] = (
-    ("capabilities", "CAP-"),
-    ("decisions", "DEC-"),
-    ("contracts", "CONTRACT-"),
-)
 _PRE_EDIT_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "edit_file",
@@ -559,65 +557,34 @@ def advise_leaf_spec_doc_bloat(
     repo_root: Path,
     config: Optional[ProjectConfig] = None,
     *,
-    threshold_bytes: int = DEFAULT_LEAF_SPEC_DOC_ADVISE_BYTES,
+    threshold_bytes: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return a read-only `--advise` recommendation when any `CAP-*`/`DEC-*`/`CONTRACT-*` leaf doc exceeds ``threshold_bytes``."""
-    if isinstance(threshold_bytes, bool) or not isinstance(threshold_bytes, int) or threshold_bytes <= 0:
-        raise ValueError(f"threshold_bytes must be a positive integer, got {threshold_bytes!r}")
-
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
-    spec_dir = resolve_inside_root(cfg.spec.spec_dir, root, field="spec_dir", source="advise_leaf_spec_doc_bloat")
-    if not spec_dir.is_dir():
+    if getattr(cfg.spec, "leaf_doc_max_bytes_policy", "advise") == "off" and threshold_bytes is None:
         return None
+    eff_threshold = int(cfg.spec.leaf_doc_max_bytes) if threshold_bytes is None else threshold_bytes
+    if isinstance(eff_threshold, bool) or not isinstance(eff_threshold, int) or eff_threshold <= 0:
+        raise ValueError(f"threshold_bytes must be a positive integer, got {eff_threshold!r}")
 
-    skip_dirs = set(cfg.rule0.skip_dirs)
-    bloated_docs: List[Dict[str, Any]] = []
-    for subdir_name, prefix in _LEAF_SPEC_DOC_TARGETS:
-        layer_dir = spec_dir / subdir_name
-        if layer_dir.is_symlink() or not layer_dir.is_dir():
-            continue
-        for dirpath, dirnames, filenames in os.walk(layer_dir, followlinks=False):
-            cur_dir = Path(dirpath)
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in skip_dirs and not (cur_dir / d).is_symlink()
-            )
-            for fname in sorted(filenames):
-                if not (fname.startswith(prefix) and fname.endswith(".md")):
-                    continue
-                fp = cur_dir / fname
-                if fp.is_symlink() or not fp.is_file():
-                    continue
-                resolved_fp = fp.resolve()
-                try:
-                    rel_posix = resolved_fp.relative_to(root).as_posix()
-                except ValueError:
-                    continue
-                try:
-                    size_bytes = int(resolved_fp.stat().st_size)
-                except OSError as exc:
-                    sys.stderr.write(f"WARNING: failed stat on {rel_posix}: {exc}\n")
-                    continue
-                if size_bytes > threshold_bytes:
-                    bloated_docs.append({"file": rel_posix, "bytes": size_bytes})
-
+    bloated_docs = scan_bloated_leaf_spec_docs(root, cfg, threshold_bytes=eff_threshold)
     if not bloated_docs:
         return None
 
-    bloated_docs.sort(key=lambda item: str(item["file"]))
     summary = ", ".join(f"{item['file']} ({item['bytes']} bytes)" for item in bloated_docs[:5])
     if len(bloated_docs) > 5:
         summary += f" (+{len(bloated_docs) - 5} more)"
     return {
         "id": "sdid_leaf_doc_bloat",
         "level": 2,
-        "reason": f"Spec leaf doc(s) exceed {threshold_bytes} bytes ({summary}).",
+        "reason": f"Spec leaf doc(s) exceed {eff_threshold} bytes ({summary}).",
         "suggestion": (
             "Keep leaf `CAP-*.md`, `DEC-*.md`, and `CONTRACT-*.md` docs focused by spinning "
-            "detailed protocols, schemas, or payload tables into linked `CONTRACT-*` docs or "
-            "`*.schema.json` pointers."
+            "detailed tables, derivations, or payload examples into linked `spec/references/*-REF.md` "
+            "companions, `CONTRACT-*` docs, or `*.schema.json` pointers."
         ),
-        "threshold_bytes": threshold_bytes,
+        "threshold_bytes": eff_threshold,
         "files": bloated_docs,
     }
 
@@ -1285,6 +1252,18 @@ class SdidPlugin(_Rule0PluginBase):
                         if err not in seen_c:
                             seen_c.add(err)
                             violations.append(err)
+        if diff_files:
+            seen_d = set(violations)
+            if resolve_prose_code_ref_hygiene_policy(config.spec) == "enforce":
+                for pv in audit_prose_code_ref_hygiene(root, config, only_files=diff_files):
+                    if pv not in seen_d:
+                        seen_d.add(pv)
+                        violations.append(pv)
+            if getattr(config.spec, "leaf_doc_max_bytes_policy", "advise") == "enforce":
+                for bv in audit_leaf_doc_size(root, config, only_files=diff_files):
+                    if bv not in seen_d:
+                        seen_d.add(bv)
+                        violations.append(bv)
         return violations
 
     def on_pre_tool_use(
@@ -1553,6 +1532,12 @@ class SdidPlugin(_Rule0PluginBase):
         if spec_path is not None:
             verify_ledger = bool(config.spec.ledger_paths) or (root / config.ledger.default_ledger_relpath).is_file()
             spec_checks_run.append("check")
+            if resolve_prose_code_ref_hygiene_policy(config.spec) == "enforce":
+                spec_checks_run.append("check_prose_code_ref_hygiene")
+            if getattr(config.spec, "leaf_doc_max_bytes_policy", "advise") == "enforce":
+                spec_checks_run.append("check_leaf_doc_size")
+            if getattr(config.spec, "check_spec_links", False):
+                spec_checks_run.append("check_spec_links")
             res = validate_spec(
                 root, spec_dir=config.spec.spec_dir, verify_ledger=verify_ledger, config=config, use_cache=use_cache
             )

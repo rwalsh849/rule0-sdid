@@ -28,7 +28,15 @@
         "index_max_bytes": { "type": "integer", "minimum": 2048 },
         "spec_gap_telemetry": { "type": "boolean", "default": false },
         "search_miss_score_threshold": { "type": "number", "minimum": 0, "default": 0 },
-        "prose_code_ref_hygiene": { "type": "boolean", "default": false }
+        "prose_code_ref_hygiene": { "type": "boolean", "default": false },
+        "prose_code_ref_hygiene_policy": { "type": ["string", "null"], "enum": ["off", "advise", "enforce", null] },
+        "max_prose_code_refs_per_doc": { "type": "integer", "minimum": 0, "default": 2 },
+        "min_self_sufficiency_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "leaf_doc_max_bytes_policy": { "type": "string", "enum": ["off", "advise", "enforce"], "default": "advise" },
+        "leaf_doc_max_bytes": { "type": "integer", "minimum": 1, "default": 16384 },
+        "stale_decision_link_policy": { "type": "string", "enum": ["off", "warn", "enforce"], "default": "warn" },
+        "check_spec_links": { "type": "boolean", "default": false },
+        "behavior_coverage_include_companion_refs": { "type": "boolean", "default": false }
       }
     },
     "ledger": {

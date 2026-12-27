@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import ast
 import difflib
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_brownfield import (
     build_spec_first_diff_segments,
@@ -25,6 +27,7 @@ from sdid._spec_brownfield import (
     match_module_glob,
     read_worktree_or_git_text,
 )
+from sdid._spec_contracts import resolve_contract_companion_refs
 from sdid._spec_evals import (
     audit_probe_to_production_distillation,
     audit_research_to_engineering_graduation,
@@ -546,6 +549,10 @@ def audit_spec_api_drift_impl(
             hint_ids.append(cid)
             paths.add(cap["path"])
             paths.update(cap.get("contracts") or ())
+            if getattr(cfg.spec, "behavior_coverage_include_companion_refs", False):
+                for c_rel in cap.get("contracts") or ():
+                    for ref_p in resolve_contract_companion_refs(root, c_rel, spec_rel=spec_rel):
+                        paths.add(ref_p.relative_to(root).as_posix())
             for sp in cap.get("schemas") or ():
                 if sp not in shared_schema_paths and len(schema_nodes.get(sp, ())) == 1:
                     paths.add(sp)
@@ -971,6 +978,197 @@ def _find_amendment_rationale_signals(
     return signals
 
 
+def _is_symlink_or_junction_diff(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+
+
+def _extract_h2_section_body(markdown_body: str, heading: str) -> str:
+    lines = markdown_body.splitlines()
+    collecting = False
+    captured: List[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped == heading:
+            collecting = True
+            continue
+        if collecting and stripped.startswith("## "):
+            break
+        if collecting:
+            captured.append(stripped)
+    return "\n".join(x for x in captured if x)
+
+
+def _compute_files_merge_base_diff_sha256(
+    root: Path,
+    merge_base: str,
+    files: Sequence[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    clean_files = sorted({str(p).replace("\\", "/").removeprefix("./").strip() for p in files if str(p).strip()})
+    if not clean_files:
+        return None, "Editorial amendment manifest 'files' must be a non-empty list of repo-relative paths"
+    cmd = [
+        "git",
+        "-C",
+        str(root),
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-ext-diff",
+        "--binary",
+        merge_base,
+        "--",
+        *clean_files,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=30.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"Failed computing editorial diff SHA-256 against {merge_base[:12]}: {exc}"
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        return None, f"git diff failed computing editorial diff SHA-256 against {merge_base[:12]}: {detail}"
+    return hashlib.sha256(proc.stdout).hexdigest(), None
+
+
+def compute_accepted_spec_diff_sha256(
+    repo_root: Path,
+    base_ref: str,
+    files: Sequence[str],
+) -> str:
+    """Compute canonical SHA-256 of `<merge-base>..working-tree` diff over ``files`` for `--editorial-amendment-manifest` (`#74`)."""
+    root = Path(repo_root).resolve()
+    merge_base, mb_err = resolve_merge_base(root, base_ref)
+    if mb_err is not None or merge_base is None:
+        raise SpecGuardError(mb_err or f"Unable to resolve merge-base for {base_ref!r}")
+    norm_files: List[str] = []
+    for raw_f in files:
+        resolved = resolve_inside_root(str(raw_f), root, field="files", source="EditorialManifest")
+        norm_files.append(resolved.relative_to(root).as_posix())
+    digest, err = _compute_files_merge_base_diff_sha256(root, merge_base, norm_files)
+    if err is not None or digest is None:
+        raise SpecGuardError(err or "Failed computing editorial diff SHA-256")
+    return digest
+
+
+def _load_editorial_amendment_manifest(
+    root: Path,
+    merge_base: str,
+    manifest_arg: Path | str,
+) -> Dict[str, Any]:
+    raw_mp = Path(manifest_arg)
+    if raw_mp.is_absolute():
+        if _is_symlink_or_junction_diff(raw_mp):
+            raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest: {manifest_arg}")
+        cand = raw_mp.resolve()
+        label = str(manifest_arg)
+    else:
+        raw_joined = root / raw_mp
+        if _is_symlink_or_junction_diff(raw_joined):
+            raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest: {manifest_arg}")
+        try:
+            cand = resolve_inside_root(str(manifest_arg), root, field="editorial_amendment_manifest", source="SpecAmendments")
+        except SpecGuardError as exc:
+            raise SpecGuardError(f"[SpecEditorialManifest] {exc}") from exc
+        label = cand.relative_to(root).as_posix()
+
+    if _is_symlink_or_junction_diff(cand):
+        raise SpecGuardError(f"[SpecEditorialManifest] Refusing symlinked manifest: {label}")
+    if not cand.is_file():
+        raise SpecGuardError(f"[SpecEditorialManifest] Manifest file does not exist: {label}")
+
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"), parse_constant=_reject_non_finite_json)
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise SpecGuardError(f"[SpecEditorialManifest] Failed parsing {label}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise SpecGuardError(f"[SpecEditorialManifest] {label} must contain a JSON object")
+
+    if data.get("manifest_type") != "editorial_hygiene":
+        raise SpecGuardError(
+            f"[SpecEditorialManifest] {label}: 'manifest_type' must be 'editorial_hygiene', got {data.get('manifest_type')!r}"
+        )
+
+    raw_files = data.get("files")
+    if not isinstance(raw_files, list) or not raw_files or not all(isinstance(f, str) and f.strip() for f in raw_files):
+        raise SpecGuardError(
+            f"[SpecEditorialManifest] {label}: 'files' must be a non-empty list of repo-relative spec file paths"
+        )
+    allowed_files: Set[str] = set()
+    for f_item in raw_files:
+        if Path(f_item.strip()).is_absolute():
+            raise SpecGuardError(
+                f"[SpecEditorialManifest] {label}: 'files' entry {f_item!r} must be repo-relative"
+            )
+        raw_fp = root / f_item.strip()
+        if _is_symlink_or_junction_diff(raw_fp):
+            raise SpecGuardError(
+                f"[SpecEditorialManifest] {label}: refusing symlinked file {f_item!r} in 'files'"
+            )
+        try:
+            resolved_f = resolve_inside_root(f_item.strip(), root, field="files", source=label)
+        except SpecGuardError as exc:
+            raise SpecGuardError(f"[SpecEditorialManifest] {label}: {exc}") from exc
+        allowed_files.add(resolved_f.relative_to(root).as_posix())
+
+    cold_audit = data.get("cold_audit")
+    if not isinstance(cold_audit, Mapping):
+        raise SpecGuardError(
+            f"[SpecEditorialManifest] {label}: missing required 'cold_audit' attestation object"
+        )
+    if cold_audit.get("mode") != "B":
+        raise SpecGuardError(
+            f"[SpecEditorialManifest] {label}: cold_audit.mode must be 'B', got {cold_audit.get('mode')!r}"
+        )
+    p0 = cold_audit.get("p0")
+    p1 = cold_audit.get("p1")
+    if isinstance(p0, bool) or p0 != 0 or isinstance(p1, bool) or p1 != 0:
+        raise SpecGuardError(
+            f"[SpecEditorialManifest] {label}: cold_audit requires integer p0=0 and p1=0, got p0={p0!r}, p1={p1!r}"
+        )
+    auditor = cold_audit.get("auditor")
+    summary = cold_audit.get("summary")
+    if not isinstance(auditor, str) or not auditor.strip():
+        raise SpecGuardError(f"[SpecEditorialManifest] {label}: cold_audit.auditor must be a non-empty string")
+    if not isinstance(summary, str) or not summary.strip():
+        raise SpecGuardError(f"[SpecEditorialManifest] {label}: cold_audit.summary must be a non-empty string")
+
+    expected_sha, sha_err = _compute_files_merge_base_diff_sha256(root, merge_base, sorted(allowed_files))
+    if sha_err is not None or expected_sha is None:
+        raise SpecGuardError(f"[SpecEditorialManifest] {label}: {sha_err}")
+
+    raw_sha = data.get("diff_sha256")
+    if not isinstance(raw_sha, str) or not SHA256_HEX_RE.match(raw_sha.strip()):
+        raise SpecGuardError(
+            f"[SpecEditorialManifest] {label}: missing valid 64-char lowercase hex 'diff_sha256' (expected {expected_sha})"
+        )
+    actual_sha = raw_sha.strip()
+    if actual_sha != expected_sha:
+        raise SpecGuardError(
+            f"[SpecEditorialManifest] {label}: stale or mismatched diff_sha256: "
+            f"manifest has {actual_sha}, expected {expected_sha}"
+        )
+
+    return {
+        "source": label,
+        "manifest_type": "editorial_hygiene",
+        "diff_sha256": actual_sha,
+        "files": allowed_files,
+        "cold_audit": {
+            "mode": "B",
+            "p0": 0,
+            "p1": 0,
+            "auditor": auditor.strip(),
+            "summary": summary.strip(),
+        },
+    }
+
+
 def audit_accepted_spec_amendments_impl(
     repo_root: Path,
     *,
@@ -980,6 +1178,7 @@ def audit_accepted_spec_amendments_impl(
     hazards_dir: Optional[str] = None,
     config: Optional[ProjectConfig] = None,
     fail_on_unacked: bool = False,
+    editorial_amendment_manifest: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Audit `provisional -> accepted` / `open -> mitigated` promotions and already-`accepted` amendments."""
     root = Path(repo_root).resolve()
@@ -1015,6 +1214,13 @@ def audit_accepted_spec_amendments_impl(
     if ns_err is not None:
         return _fail([f"[SpecAmendments] {ns_err}"], mb=merge_base)
 
+    editorial_manifest: Optional[Dict[str, Any]] = None
+    if editorial_amendment_manifest is not None:
+        try:
+            editorial_manifest = _load_editorial_amendment_manifest(root, merge_base, editorial_amendment_manifest)
+        except SpecGuardError as exc:
+            return _fail([str(exc)], mb=merge_base)
+
     new_to_old: Dict[str, Optional[str]] = {new_p: old_p for _st, old_p, new_p in diff_entries}
     pending_by_target = _collect_pending_rationale_by_target(root, cfg, eff_spec_dir)
     decs_by_id, caps_by_id, hazards_by_id = validated["decisions"], validated["capabilities"], validated.get("hazards") or {}
@@ -1041,11 +1247,17 @@ def audit_accepted_spec_amendments_impl(
         if cur_text == old_text:
             continue
         try:
-            old_fm = parse_yaml_subset_frontmatter(
+            old_parsed = parse_yaml_subset_frontmatter(
                 old_text,
                 source=f"{merge_base[:12]}:{old_rel}",
                 flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if kind == "decision" else (),
-            ).frontmatter
+            )
+            old_fm = old_parsed.frontmatter
+            cur_parsed = parse_yaml_subset_frontmatter(
+                cur_text,
+                source=rel,
+                flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if kind == "decision" else (),
+            )
         except SpecGuardError as exc:
             errors.append(f"[SpecAmendments] {exc}")
             continue
@@ -1107,14 +1319,43 @@ def audit_accepted_spec_amendments_impl(
             signals = _find_amendment_rationale_signals(
                 root=root, old_text=old_text, cur_text=cur_text, known_triggers=known_triggers, pending_hits=pending_by_target.get(doc_id, ()),
             )
+            editorial_ack_blocked: List[str] = []
+            if editorial_manifest is not None and rel in editorial_manifest["files"]:
+                # STRICT FAIL-CLOSED INVARIANT (#74): editorial hygiene manifest can NEVER cover
+                # status, reopen_triggers, or anti_specs mutations!
+                if old_status != new_status:
+                    editorial_ack_blocked.append(f"status ({old_status!r} -> {new_status!r})")
+                if kind == "decision":
+                    old_trigs = list(old_fm.get("reopen_triggers") or ())
+                    new_trigs = list(entry.get("reopen_triggers") or ())
+                    if old_trigs != new_trigs:
+                        editorial_ack_blocked.append("reopen_triggers")
+                    old_antis = list(old_fm.get("anti_specs") or ())
+                    new_antis = list(entry.get("anti_specs") or ())
+                    old_anti_body = _extract_h2_section_body(old_parsed.body, "## Anti-Specs (Do Not Rebuild)")
+                    cur_anti_body = _extract_h2_section_body(cur_parsed.body, "## Anti-Specs (Do Not Rebuild)")
+                    if old_antis != new_antis or old_anti_body != cur_anti_body:
+                        editorial_ack_blocked.append("anti_specs")
+                if editorial_ack_blocked:
+                    errors.append(
+                        f"[SpecEditorialManifestViolation] {rel} ({doc_id}): editorial hygiene manifest "
+                        f"`{editorial_manifest['source']}` cannot acknowledge protected semantic change(s): "
+                        f"{', '.join(editorial_ack_blocked)}"
+                    )
+                else:
+                    signals.append(
+                        f"editorial_hygiene_manifest:{editorial_manifest['source']} (cold_audit=Mode B, p0=0, p1=0)"
+                    )
+
             has_rationale = bool(signals)
             amended_accepted_specs.append(
                 {"id": doc_id, "kind": kind, "path": rel, "from_status": "accepted", "to_status": new_status, "has_evidence_rationale": has_rationale, "rationale_signals": signals}
             )
-            if fail_on_unacked and not has_rationale:
+            if fail_on_unacked and not has_rationale and not editorial_ack_blocked:
                 errors.append(
                     f"[SpecAcceptedAmendment] {rel} ({doc_id}): already-accepted spec modified since {base_ref} "
-                    "without evidence-backed rationale (cite run:<id>, existing test:<path>, or a reopen_trigger)"
+                    "without evidence-backed rationale (cite run:<id>, existing test:<path>, a reopen_trigger, "
+                    "or a diff-SHA-256-bound --editorial-amendment-manifest verified by Mode B cold audit)"
                 )
 
     cap_prefix, dec_prefix = f"{spec_rel}/capabilities/CAP-", f"{spec_rel}/decisions/DEC-"
@@ -1135,6 +1376,10 @@ def audit_accepted_spec_amendments_impl(
         if str(old_fm.get("status") or "").strip() == "accepted":
             doc_id = str(old_fm.get("id") or Path(old_p).stem).strip()
             kind = "capability" if old_p.startswith(cap_prefix) else "decision"
+            if editorial_manifest is not None and old_p in editorial_manifest["files"]:
+                errors.append(
+                    f"[SpecEditorialManifestViolation] {old_p} ({doc_id}): editorial hygiene manifest cannot acknowledge deletion of an accepted spec"
+                )
             amended_accepted_specs.append(
                 {"id": doc_id, "kind": kind, "path": old_p, "from_status": "accepted", "to_status": "deleted", "has_evidence_rationale": False, "rationale_signals": []}
             )
@@ -1163,7 +1408,7 @@ def audit_accepted_spec_amendments_impl(
     if distill_errors:
         errors.extend(distill_errors)
 
-    return {
+    res_out: Dict[str, Any] = {
         "ok": not errors,
         "errors": errors,
         "base_ref": base_ref,
@@ -1172,6 +1417,14 @@ def audit_accepted_spec_amendments_impl(
         "amended_accepted_specs": amended_accepted_specs,
         "track_graduations": grad_res["track_graduations"],
     }
+    if editorial_manifest is not None:
+        res_out["editorial_amendment_manifest"] = {
+            "source": editorial_manifest["source"],
+            "diff_sha256": editorial_manifest["diff_sha256"],
+            "files": sorted(editorial_manifest["files"]),
+            "cold_audit": editorial_manifest["cold_audit"],
+        }
+    return res_out
 
 
 

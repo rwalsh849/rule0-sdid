@@ -508,6 +508,18 @@ def validate_capabilities(
         neg_vtests = _validate_optional_negative_tests(
             fm, repo_root=repo_root, rel=rel, prefix="[Capabilities]", errors=errors
         )
+        has_retired_decs = "retired_decisions" in fm and fm["retired_decisions"] is not None
+        retired_decision_refs: List[str] = []
+        if has_retired_decs:
+            _ok_ret, retired_decision_refs = _collect_field(
+                _require_str_list,
+                fm["retired_decisions"],
+                field="retired_decisions",
+                source=rel,
+                errors=errors,
+                prefix="[Capabilities]",
+                default=[],
+            )
 
         cap_entry: Dict[str, Any] = {
             "id": cid,
@@ -522,6 +534,8 @@ def validate_capabilities(
             "source_issues": sorted(set(source_issues)),
             "source_prs": sorted(set(source_prs)),
         }
+        if has_retired_decs:
+            cap_entry["retired_decisions"] = sorted(set(retired_decision_refs))
         if vtests is not None:
             cap_entry["verification_tests"] = vtests
         if neg_vtests is not None:
@@ -866,17 +880,64 @@ def validate_cross_links(
                     f"[CrossLink] Capability {cid!r} references decision {did!r}, "
                     f"but {did!r} omits {cid!r} from capabilities"
                 )
+        active_dec_set = set(cap["decisions"])
+        for did in cap.get("retired_decisions") or ():
+            if did not in decs:
+                errors.append(f"[CrossLink] Capability {cid!r} retired_decisions references unknown decision {did!r}")
+            elif did in active_dec_set:
+                errors.append(
+                    f"[CrossLink] Capability {cid!r} lists decision {did!r} in both decisions and retired_decisions"
+                )
+            elif str(decs[did].get("status") or "").strip() not in ("rejected", "superseded"):
+                errors.append(
+                    f"[CrossLink] Capability {cid!r} retired_decisions lists non-retired decision {did!r} "
+                    f"(status={decs[did].get('status')!r}); only 'rejected' or 'superseded' decisions belong in retired_decisions"
+                )
+            elif cid not in decs[did]["capabilities"]:
+                errors.append(
+                    f"[CrossLink] Capability {cid!r} retired_decisions references decision {did!r}, "
+                    f"but {did!r} omits {cid!r} from capabilities"
+                )
 
     for did, dec in sorted(decs.items()):
+        dec_status = str(dec.get("status") or "").strip()
         for cid in dec["capabilities"]:
             if cid not in caps:
                 errors.append(f"[CrossLink] Decision {did!r} references unknown capability {cid!r}")
+            elif dec_status in ("rejected", "superseded"):
+                # Option A (CAP.retired_decisions) and Option B (one-way DEC.capabilities omitted from active CAP.decisions)
+                # are both valid so rejected/superseded anti_specs stay wired to --context-for without polluting active CAP.decisions.
+                continue
             elif did not in caps[cid]["decisions"]:
                 errors.append(
                     f"[CrossLink] Decision {did!r} references capability {cid!r}, "
                     f"but {cid!r} omits {did!r} from decisions"
                 )
     validate_decision_lineage(decs, errors)
+
+
+def validate_stale_decision_links(
+    caps: Mapping[str, Mapping[str, Any]],
+    decs: Mapping[str, Mapping[str, Any]],
+) -> List[str]:
+    """Flag active `CAP-*.md` docs listing `rejected` or `superseded` `DEC-*` IDs in active `decisions:` (`#73`)."""
+    findings: List[str] = []
+    for cid, cap in sorted(caps.items()):
+        cap_status = str(cap.get("status") or "").strip().lower()
+        if cap_status in ("deprecated", "retired"):
+            continue
+        for did in cap.get("decisions") or ():
+            if did not in decs:
+                continue
+            dec_status = str(decs[did].get("status") or "").strip()
+            if dec_status in ("rejected", "superseded"):
+                findings.append(
+                    f"[SpecStaleDecisionLink] {cap['path']} ({cid}, status={cap.get('status')!r}): "
+                    f"active 'decisions' lists {dec_status} decision {did} ({decs[did]['path']}); "
+                    f"move {did} to 'retired_decisions' (or omit it from active 'decisions' while keeping "
+                    f"{did}.capabilities for anti_specs) so agents do not treat a {dec_status} design as active"
+                )
+    return findings
 
 
 def resolve_ledger_paths(
@@ -1310,4 +1371,315 @@ def audit_interface_raw_ingest_imports(
         spec_dir=spec_dir,
         config=config,
     )
+
+
+_LEAF_SPEC_DOC_TARGETS: Tuple[Tuple[str, str], ...] = (
+    ("capabilities", "CAP-"),
+    ("decisions", "DEC-"),
+    ("contracts", "CONTRACT-"),
+)
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_LOCAL_REPO_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])((?:spec|scripts|probes)/[A-Za-z0-9_./*?\[\]<>{}-]+)(?![A-Za-z0-9_./*?\[\]<>{}-])"
+)
+_EXTERNAL_SCHEME_PREFIXES: Tuple[str, ...] = (
+    "http://",
+    "https://",
+    "mailto:",
+    "ftp://",
+    "tel:",
+    "data:",
+    "file://",
+    "conversation://",
+)
+_LINK_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+
+
+def scan_bloated_leaf_spec_docs(
+    repo_root: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    spec_dir: Optional[str] = None,
+    threshold_bytes: Optional[int] = None,
+    only_files: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Scan `CAP-*.md`, `DEC-*.md`, and `CONTRACT-*.md` leaf docs exceeding `threshold_bytes` (`#72`).
+
+    Explicitly excludes `spec/references/*-REF.md` companions.
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_threshold = int(cfg.spec.leaf_doc_max_bytes) if threshold_bytes is None else threshold_bytes
+    if isinstance(eff_threshold, bool) or not isinstance(eff_threshold, int) or eff_threshold <= 0:
+        raise ValueError(f"threshold_bytes must be a positive integer, got {eff_threshold!r}")
+
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="leaf_doc_size")
+    if not spec_path.is_dir():
+        return []
+
+    only_set: Optional[Set[str]] = None
+    if only_files is not None:
+        only_set = {str(p).replace("\\", "/").removeprefix("./").strip("/") for p in only_files if str(p).strip()}
+        if not only_set:
+            return []
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    bloated_docs: List[Dict[str, Any]] = []
+    for subdir_name, prefix in _LEAF_SPEC_DOC_TARGETS:
+        layer_dir = spec_path / subdir_name
+        if _is_symlink_or_junction(layer_dir) or not layer_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(layer_dir, followlinks=False):
+            cur_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in skip_dirs and not _is_symlink_or_junction(cur_dir / d)
+            )
+            for fname in sorted(filenames):
+                if not (fname.startswith(prefix) and fname.endswith(".md")) or fname.endswith("-REF.md"):
+                    continue
+                fp = cur_dir / fname
+                if _is_symlink_or_junction(fp) or not fp.is_file():
+                    continue
+                resolved_fp = fp.resolve()
+                try:
+                    rel_posix = resolved_fp.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if only_set is not None and rel_posix not in only_set:
+                    continue
+                try:
+                    size_bytes = int(resolved_fp.stat().st_size)
+                except OSError:
+                    continue
+                if size_bytes > eff_threshold:
+                    bloated_docs.append({"file": rel_posix, "bytes": size_bytes, "threshold_bytes": eff_threshold})
+
+    bloated_docs.sort(key=lambda item: str(item["file"]))
+    return bloated_docs
+
+
+def audit_leaf_doc_size(
+    repo_root: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    spec_dir: Optional[str] = None,
+    threshold_bytes: Optional[int] = None,
+    only_files: Optional[Sequence[str]] = None,
+    force: bool = False,
+) -> List[str]:
+    """Fail closed with `[SpecLeafDocBloat]` when any `CAP-*`/`DEC-*`/`CONTRACT-*` exceeds `leaf_doc_max_bytes` (`#72`)."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    if not force and cfg.spec.leaf_doc_max_bytes_policy != "enforce":
+        return []
+    eff_threshold = int(cfg.spec.leaf_doc_max_bytes) if threshold_bytes is None else threshold_bytes
+    bloated = scan_bloated_leaf_spec_docs(
+        root,
+        cfg,
+        spec_dir=spec_dir,
+        threshold_bytes=eff_threshold,
+        only_files=only_files,
+    )
+    return [
+        (
+            f"[SpecLeafDocBloat] {item['file']}: {item['bytes']} bytes exceeds "
+            f"leaf_doc_max_bytes={item['threshold_bytes']} (move detailed tables/derivations/citations into a "
+            "linked `spec/references/*-REF.md` companion or `*.schema.json`)"
+        )
+        for item in bloated
+    ]
+
+
+def _iter_non_fenced_markdown_lines(raw_text: str) -> List[Tuple[int, str]]:
+    text = raw_text.removeprefix("\ufeff")
+    lines = text.splitlines()
+    start_idx = 0
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                start_idx = idx + 1
+                break
+    out: List[Tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        stripped = line.lstrip()
+        if not in_fence:
+            m_open = _LINK_FENCE_OPEN_RE.match(stripped)
+            if m_open:
+                in_fence = True
+                run = m_open.group(1)
+                fence_char = run[0]
+                fence_len = len(run)
+                continue
+            out.append((idx + 1, line))
+        else:
+            if stripped.startswith(fence_char * fence_len) and stripped.lstrip(fence_char).strip() == "":
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+    return out
+
+
+def _clean_markdown_link_target(raw_inside: str) -> str:
+    val = raw_inside.strip()
+    if val.startswith("<") and ">" in val:
+        val = val[1 : val.index(">")].strip()
+    else:
+        # Strip optional title after whitespace: [text](path "title")
+        val = val.split()[0].strip() if val else ""
+    return val
+
+
+def _has_template_or_glob_chars(target: str) -> bool:
+    return any(ch in target for ch in ("*", "?", "[", "<", ">", "{", "}")) or "..." in target
+
+
+def audit_spec_links(
+    repo_root: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    force: bool = False,
+) -> List[str]:
+    """Fail closed with `[SpecBrokenLink]` on dead relative Markdown links & local repo paths across `spec/**/*.md` (`#73`)."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    if not force and not cfg.spec.check_spec_links:
+        return []
+
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="check_spec_links")
+    except SpecGuardError as exc:
+        return [f"[SpecBrokenLink] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecBrokenLink] Spec directory does not exist: {eff_spec_dir}"]
+
+    scan_roots: List[Path] = [spec_path]
+    eff_haz_dir = hazards_dir if hazards_dir is not None else cfg.spec.hazards_dir
+    if eff_haz_dir:
+        try:
+            haz_path = resolve_inside_root(eff_haz_dir, root, field="hazards_dir", source="check_spec_links")
+            if haz_path.is_dir() and all(haz_path.resolve() != sr.resolve() for sr in scan_roots):
+                scan_roots.append(haz_path)
+        except SpecGuardError as exc:
+            return [f"[SpecBrokenLink] {exc}"]
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    generated_names = {"SPEC_INDEX.md", "SDID_SNAPSHOT.md"}
+    violations: List[str] = []
+    seen_files: Set[Path] = set()
+
+    for base_dir in scan_roots:
+        for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in skip_dirs and not _is_symlink_or_junction(cur / d)
+            )
+            for fname in sorted(filenames):
+                if not fname.endswith(".md") or fname in generated_names:
+                    continue
+                fp = cur / fname
+                if _is_symlink_or_junction(fp) or not fp.is_file():
+                    continue
+                resolved_fp = fp.resolve()
+                if resolved_fp in seen_files:
+                    continue
+                try:
+                    rel_doc = resolved_fp.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                seen_files.add(resolved_fp)
+                try:
+                    raw_text = resolved_fp.read_text(encoding="utf-8-sig")
+                except (OSError, UnicodeDecodeError) as exc:
+                    violations.append(f"[SpecBrokenLink] {rel_doc}: unreadable Markdown file ({exc})")
+                    continue
+
+                for lineno, line in _iter_non_fenced_markdown_lines(raw_text):
+                    checked_spans: List[Tuple[int, int]] = []
+                    reported_on_line: Set[str] = set()
+
+                    # 1. Relative Markdown links [label](target)
+                    for m in _MD_LINK_RE.finditer(line):
+                        checked_spans.append(m.span())
+                        target = _clean_markdown_link_target(m.group(1))
+                        if not target or target.startswith("#"):
+                            continue
+                        low = target.lower()
+                        if low.startswith(_EXTERNAL_SCHEME_PREFIXES):
+                            continue
+                        path_part = target.split("#", 1)[0].split("?", 1)[0].strip()
+                        if not path_part or _has_template_or_glob_chars(path_part):
+                            continue
+                        if Path(path_part).is_absolute():
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: Markdown link target {target!r} must be repo-relative"
+                            )
+                            reported_on_line.add(path_part)
+                            continue
+                        cand = (resolved_fp.parent / path_part).resolve()
+                        if not cand.is_relative_to(root):
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: Markdown link target {target!r} escapes repo_root"
+                            )
+                            reported_on_line.add(path_part)
+                            continue
+                        if not cand.exists():
+                            cand_rel = cand.relative_to(root).as_posix()
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: broken relative Markdown link {target!r} "
+                                f"(resolved {cand_rel!r} does not exist)"
+                            )
+                            reported_on_line.add(cand_rel)
+
+                    # 2. Explicit repo-relative spec/... / scripts/... / probes/... paths
+                    for m in _LOCAL_REPO_PATH_RE.finditer(line):
+                        # Avoid double-checking the link target inside (...) already handled above
+                        if any(s <= m.start() and m.end() <= e for s, e in checked_spans):
+                            continue
+                        raw_tok = m.group(1).rstrip(".,;:")
+                        if not raw_tok or raw_tok.endswith("/"):
+                            continue
+                        if _has_template_or_glob_chars(raw_tok):
+                            continue
+                        # Strip optional :line or :start-end or #anchor
+                        path_part = raw_tok.split("#", 1)[0]
+                        if ":" in path_part:
+                            left, right = path_part.rsplit(":", 1)
+                            if re.fullmatch(r"\d+(?:-\d+)?", right):
+                                path_part = left
+                        if not path_part or path_part in ("spec", "scripts", "probes"):
+                            continue
+                        if path_part in reported_on_line:
+                            continue
+                        cand = (root / path_part).resolve()
+                        if not cand.is_relative_to(root):
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: local path reference {raw_tok!r} escapes repo_root"
+                            )
+                            reported_on_line.add(path_part)
+                            continue
+                        if not cand.exists():
+                            violations.append(
+                                f"[SpecBrokenLink] {rel_doc}:{lineno}: dead local path reference {path_part!r} does not exist on disk"
+                            )
+                            reported_on_line.add(path_part)
+
+    return violations
 

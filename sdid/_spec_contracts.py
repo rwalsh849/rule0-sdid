@@ -12,6 +12,7 @@ Pure Python standard library (`0s` startup). Supports:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -31,6 +32,7 @@ from sdid._spec_yaml import (
     require_str_list,
     resolve_inside_root,
 )
+from sdid.config import ProjectConfig, load_config
 
 CONTRACT_LOCK_SCHEMA_VERSION = "1.0"
 _SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
@@ -1136,3 +1138,265 @@ def verify_contract_lock(
                     )
 
     return {"ok": not errors, "errors": errors, "verified_contracts": len(entries)}
+
+
+_COMPANION_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_COMPANION_REF_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]*CONTRACT-[A-Za-z0-9._-]+-REF\.md)(?![A-Za-z0-9_.-])")
+_UPPER_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
+
+
+def _is_symlink_or_junction_contract(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+
+
+def resolve_contract_companion_refs(
+    repo_root: Path,
+    contract_rel: str,
+    *,
+    spec_rel: str = "spec",
+) -> List[Path]:
+    """Return directly linked `spec/references/CONTRACT-*-REF.md` companion files for ``contract_rel`` (`#73`).
+
+    Refuses symlinks/junctions and path escapes outside ``repo_root``.
+    """
+    root = Path(repo_root).resolve()
+    try:
+        contract_fp = resolve_inside_root(contract_rel, root, field="contract_path", source="BehaviorCoverage")
+    except SpecGuardError:
+        return []
+    if _is_symlink_or_junction_contract(contract_fp) or not contract_fp.is_file():
+        return []
+    try:
+        raw_text = contract_fp.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return []
+
+    refs_dir = (root / spec_rel.rstrip("/") / "references").resolve()
+    if not refs_dir.is_relative_to(root) or not refs_dir.is_dir() or _is_symlink_or_junction_contract(refs_dir):
+        return []
+
+    found: List[Path] = []
+    seen: Set[Path] = set()
+
+    def _try_add(cand: Path) -> None:
+        if _is_symlink_or_junction_contract(cand) or not cand.is_file():
+            return
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            return
+        if not resolved.is_relative_to(refs_dir):
+            return
+        if not (resolved.name.startswith("CONTRACT-") and resolved.name.endswith("-REF.md")):
+            return
+        if resolved not in seen:
+            seen.add(resolved)
+            found.append(resolved)
+
+    for m in _COMPANION_MD_LINK_RE.finditer(raw_text):
+        raw_target = m.group(1).strip()
+        if raw_target.startswith("<") and ">" in raw_target:
+            raw_target = raw_target[1 : raw_target.index(">")].strip()
+        else:
+            raw_target = raw_target.split()[0].strip() if raw_target else ""
+        path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+        if not path_part or path_part.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        if Path(path_part).is_absolute():
+            continue
+        _try_add(contract_fp.parent / path_part)
+
+    for m in _COMPANION_REF_PATH_RE.finditer(raw_text):
+        tok = m.group(1).strip()
+        if not tok or Path(tok).is_absolute():
+            continue
+        _try_add(root / tok)
+        _try_add(contract_fp.parent / tok)
+
+    return sorted(found, key=lambda p: p.as_posix())
+
+
+def _extract_python_public_symbols(py_path: Path) -> List[str]:
+    try:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=py_path.as_posix())
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return []
+    syms: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(name: str) -> None:
+        if name not in seen:
+            seen.add(name)
+            syms.append(name)
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not stmt.name.startswith("_"):
+                _add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and _UPPER_CONST_RE.match(tgt.id):
+                    _add(tgt.id)
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and _UPPER_CONST_RE.match(stmt.target.id):
+                _add(stmt.target.id)
+    return syms
+
+
+def _doc_mentions_symbol(text: str, symbol: str) -> bool:
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(symbol)}(?![A-Za-z0-9_])", text))
+
+
+def audit_contract_behavior_coverage(
+    repo_root: Path,
+    *,
+    config: Optional[ProjectConfig] = None,
+    spec_dir: Optional[str] = None,
+    required_symbols_by_contract: Optional[Mapping[str, Sequence[str]]] = None,
+    validated: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Audit public-symbol behavior coverage in `CONTRACT-*.md` with opt-in companion `*-REF.md` policy (`#73`).
+
+    - When `spec.behavior_coverage_include_companion_refs` is `True`, directly linked
+      `spec/references/CONTRACT-*-REF.md` companions satisfy symbol coverage alongside `CONTRACT-*.md`.
+    - When `False` (default), symbols moved into `spec/references/CONTRACT-*-REF.md` fail closed with
+      `[BehaviorCoverageUndocumented]` and an actionable hint explaining that AST-tracked public symbols
+      must remain in `CONTRACT-*.md` while tables/derivations/citations move to `spec/references/*-REF.md`
+      (or opt into `behavior_coverage_include_companion_refs: true`).
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="BehaviorCoverage")
+    except SpecGuardError as exc:
+        return {"ok": False, "errors": [f"[BehaviorCoverageUndocumented] {exc}"], "checked_contracts": []}
+    spec_rel = spec_path.relative_to(root).as_posix()
+    include_refs = bool(getattr(cfg.spec, "behavior_coverage_include_companion_refs", False))
+
+    symbols_map: Dict[str, List[str]] = {}
+    if required_symbols_by_contract is not None:
+        for c_rel, syms in sorted(required_symbols_by_contract.items()):
+            norm_c = str(c_rel).replace("\\", "/").removeprefix("./").strip()
+            symbols_map[norm_c] = [str(s).strip() for s in syms if str(s).strip()]
+    else:
+        if validated is None:
+            from sdid.spec import validate_spec as validate_spec_fn
+
+            validated = validate_spec_fn(root, spec_dir=eff_spec_dir, config=cfg)
+        nodes_by_id = validated.get("nodes") or {}
+        caps_by_id = validated.get("capabilities") or {}
+        gov_contracts = validated.get("governed_contracts") or {}
+        from sdid._spec_brownfield import match_module_glob
+
+        contract_nodes: Dict[str, Set[str]] = {}
+        for _cid, gov in gov_contracts.items():
+            c_rel = str(gov.get("path") or "").strip()
+            prod = str(gov.get("producer_node") or "").strip()
+            if c_rel and prod in nodes_by_id:
+                contract_nodes.setdefault(c_rel, set()).add(prod)
+        for cap in caps_by_id.values():
+            owner = str(cap.get("owner_node") or "").strip()
+            if owner not in nodes_by_id:
+                continue
+            for c_rel in cap.get("contracts") or ():
+                c_key = str(c_rel).strip()
+                if c_key and Path(c_key).name.startswith("CONTRACT-") and c_key.endswith(".md"):
+                    contract_nodes.setdefault(c_key, set()).add(owner)
+
+        skip_dirs = set(cfg.rule0.skip_dirs)
+        py_files: List[Tuple[str, Path]] = []
+        for raw_dir in cfg.rule0.strict_src_dirs:
+            base = (root / raw_dir).resolve()
+            if not base.is_dir():
+                continue
+            for dp, dnames, fnames in os.walk(base, followlinks=False):
+                cur = Path(dp)
+                dnames[:] = sorted(d for d in dnames if d not in skip_dirs and not _is_symlink_or_junction_contract(cur / d))
+                for fn in sorted(fnames):
+                    if not fn.endswith(".py") or fn == "__init__.py":
+                        continue
+                    fp = cur / fn
+                    if _is_symlink_or_junction_contract(fp) or not fp.is_file():
+                        continue
+                    try:
+                        py_files.append((fp.resolve().relative_to(root).as_posix(), fp.resolve()))
+                    except ValueError:
+                        continue
+
+        for c_rel, nids in sorted(contract_nodes.items()):
+            syms: List[str] = []
+            seen_s: Set[str] = set()
+            for nid in sorted(nids):
+                globs = tuple(nodes_by_id[nid].get("module_globs") or ())
+                for rel_py, abs_py in py_files:
+                    if any(match_module_glob(rel_py, g) for g in globs):
+                        for sym in _extract_python_public_symbols(abs_py):
+                            if sym not in seen_s:
+                                seen_s.add(sym)
+                                syms.append(sym)
+            symbols_map[c_rel] = syms
+
+    errors: List[str] = []
+    checked: List[Dict[str, Any]] = []
+    for c_rel, req_syms in sorted(symbols_map.items()):
+        try:
+            c_fp = resolve_inside_root(c_rel, root, field="contract_path", source="BehaviorCoverage")
+        except SpecGuardError as exc:
+            errors.append(f"[BehaviorCoverageUndocumented] {exc}")
+            continue
+        if _is_symlink_or_junction_contract(c_fp) or not c_fp.is_file():
+            errors.append(f"[BehaviorCoverageUndocumented] {c_rel}: contract file does not exist")
+            continue
+        c_text = c_fp.read_text(encoding="utf-8-sig")
+        companion_paths = resolve_contract_companion_refs(root, c_rel, spec_rel=spec_rel)
+        companion_texts: Dict[str, str] = {}
+        for ref_p in companion_paths:
+            ref_rel = ref_p.relative_to(root).as_posix()
+            try:
+                companion_texts[ref_rel] = ref_p.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+
+        undocumented: List[str] = []
+        for sym in req_syms:
+            if _doc_mentions_symbol(c_text, sym):
+                continue
+            ref_hit = next((r_rel for r_rel, r_txt in companion_texts.items() if _doc_mentions_symbol(r_txt, sym)), None)
+            if include_refs and ref_hit is not None:
+                continue
+            undocumented.append(sym)
+            if ref_hit is not None:
+                errors.append(
+                    f"[BehaviorCoverageUndocumented] {c_rel}: public symbol `{sym}` is undocumented in {c_rel} "
+                    f"(found only in companion `{ref_hit}`); AST-tracked public symbols must remain in "
+                    f"`CONTRACT-*.md` while tables/derivations/citations move to `spec/references/*-REF.md`, "
+                    "or opt into `spec.behavior_coverage_include_companion_refs: true`"
+                )
+            else:
+                errors.append(
+                    f"[BehaviorCoverageUndocumented] {c_rel}: public symbol `{sym}` is undocumented in {c_rel} "
+                    "(keep AST-tracked public symbols in `CONTRACT-*.md` while tables/derivations/citations move "
+                    "to `spec/references/*-REF.md`, or opt into `spec.behavior_coverage_include_companion_refs: true`)"
+                )
+        checked.append(
+            {
+                "contract": c_rel,
+                "companion_refs": sorted(companion_texts.keys()),
+                "include_companion_refs": include_refs,
+                "undocumented_symbols": undocumented,
+            }
+        )
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "include_companion_refs": include_refs,
+        "checked_contracts": checked,
+    }

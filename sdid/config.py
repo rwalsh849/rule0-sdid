@@ -42,6 +42,10 @@ DEFAULT_SPEC_SOURCE_EXTENSIONS: Tuple[str, ...] = (".py",)
 VALID_SPEC_WORKFLOW_MODES: Tuple[str, ...] = ("iterative", "spec_first")
 VALID_SPEC_INDEX_MODES: Tuple[str, ...] = ("auto", "full", "compact")
 DEFAULT_SPEC_INDEX_MAX_BYTES: int = 24_000
+VALID_HYGIENE_POLICIES: Tuple[str, ...] = ("off", "advise", "enforce")
+VALID_STALE_DECISION_LINK_POLICIES: Tuple[str, ...] = ("off", "warn", "enforce")
+DEFAULT_MAX_PROSE_CODE_REFS_PER_DOC: int = 2
+DEFAULT_LEAF_DOC_MAX_BYTES: int = 16_384
 
 
 class ConfigError(ValueError):
@@ -217,6 +221,22 @@ class SpecConfig:
     spec_gap_telemetry: bool = False
     search_miss_score_threshold: float = 0.0
     prose_code_ref_hygiene: bool = False
+    prose_code_ref_hygiene_policy: Optional[str] = None
+    max_prose_code_refs_per_doc: int = DEFAULT_MAX_PROSE_CODE_REFS_PER_DOC
+    min_self_sufficiency_pct: Optional[float] = None
+    leaf_doc_max_bytes_policy: str = "advise"
+    leaf_doc_max_bytes: int = DEFAULT_LEAF_DOC_MAX_BYTES
+    stale_decision_link_policy: str = "warn"
+    check_spec_links: bool = False
+    behavior_coverage_include_companion_refs: bool = False
+
+
+def resolve_prose_code_ref_hygiene_policy(spec_cfg: SpecConfig) -> str:
+    """Resolve effective `prose_code_ref_hygiene_policy` with backwards-compat for boolean `prose_code_ref_hygiene`."""
+    explicit = spec_cfg.prose_code_ref_hygiene_policy
+    if explicit is not None:
+        return explicit
+    return "advise" if spec_cfg.prose_code_ref_hygiene else "off"
 
 
 @dataclass(frozen=True)
@@ -298,6 +318,14 @@ _KNOWN_SPEC_KEYS = frozenset(
         "spec_gap_telemetry",
         "search_miss_score_threshold",
         "prose_code_ref_hygiene",
+        "prose_code_ref_hygiene_policy",
+        "max_prose_code_refs_per_doc",
+        "min_self_sufficiency_pct",
+        "leaf_doc_max_bytes_policy",
+        "leaf_doc_max_bytes",
+        "stale_decision_link_policy",
+        "check_spec_links",
+        "behavior_coverage_include_companion_refs",
     }
 )
 
@@ -577,6 +605,64 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
                 f"Config field 'spec.search_miss_score_threshold' must be a finite number >= 0, got {raw_thr!r}"
             )
         search_miss_score_threshold = thr_val
+    prose_code_ref_hygiene_policy: Optional[str] = defaults.prose_code_ref_hygiene_policy
+    if "prose_code_ref_hygiene_policy" in raw and raw["prose_code_ref_hygiene_policy"] is not None:
+        prose_code_ref_hygiene_policy = _require_str(
+            raw["prose_code_ref_hygiene_policy"], "spec.prose_code_ref_hygiene_policy"
+        )
+        if prose_code_ref_hygiene_policy not in VALID_HYGIENE_POLICIES:
+            raise ConfigError(
+                f"Config field 'spec.prose_code_ref_hygiene_policy' must be one of {VALID_HYGIENE_POLICIES}, "
+                f"got {prose_code_ref_hygiene_policy!r}"
+            )
+    max_prose_code_refs_per_doc = (
+        _require_int(raw["max_prose_code_refs_per_doc"], "spec.max_prose_code_refs_per_doc", minimum=0)
+        if "max_prose_code_refs_per_doc" in raw
+        else defaults.max_prose_code_refs_per_doc
+    )
+    min_self_sufficiency_pct: Optional[float] = defaults.min_self_sufficiency_pct
+    if "min_self_sufficiency_pct" in raw and raw["min_self_sufficiency_pct"] is not None:
+        raw_min_ss = raw["min_self_sufficiency_pct"]
+        if isinstance(raw_min_ss, bool) or not isinstance(raw_min_ss, (int, float)):
+            raise ConfigError(
+                f"Config field 'spec.min_self_sufficiency_pct' must be a finite number in [0, 100], got {raw_min_ss!r}"
+            )
+        try:
+            min_ss_val = float(raw_min_ss)
+        except OverflowError as exc:
+            raise ConfigError(
+                f"Config field 'spec.min_self_sufficiency_pct' out of float range: {raw_min_ss!r}"
+            ) from exc
+        if not math.isfinite(min_ss_val) or min_ss_val < 0.0 or min_ss_val > 100.0:
+            raise ConfigError(
+                f"Config field 'spec.min_self_sufficiency_pct' must be a finite number in [0, 100], got {raw_min_ss!r}"
+            )
+        min_self_sufficiency_pct = min_ss_val
+    leaf_doc_max_bytes_policy = (
+        _require_str(raw["leaf_doc_max_bytes_policy"], "spec.leaf_doc_max_bytes_policy")
+        if "leaf_doc_max_bytes_policy" in raw
+        else defaults.leaf_doc_max_bytes_policy
+    )
+    if leaf_doc_max_bytes_policy not in VALID_HYGIENE_POLICIES:
+        raise ConfigError(
+            f"Config field 'spec.leaf_doc_max_bytes_policy' must be one of {VALID_HYGIENE_POLICIES}, "
+            f"got {leaf_doc_max_bytes_policy!r}"
+        )
+    leaf_doc_max_bytes = (
+        _require_int(raw["leaf_doc_max_bytes"], "spec.leaf_doc_max_bytes", minimum=1)
+        if "leaf_doc_max_bytes" in raw
+        else defaults.leaf_doc_max_bytes
+    )
+    stale_decision_link_policy = (
+        _require_str(raw["stale_decision_link_policy"], "spec.stale_decision_link_policy")
+        if "stale_decision_link_policy" in raw
+        else defaults.stale_decision_link_policy
+    )
+    if stale_decision_link_policy not in VALID_STALE_DECISION_LINK_POLICIES:
+        raise ConfigError(
+            f"Config field 'spec.stale_decision_link_policy' must be one of {VALID_STALE_DECISION_LINK_POLICIES}, "
+            f"got {stale_decision_link_policy!r}"
+        )
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -672,6 +758,21 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         prose_code_ref_hygiene=_require_bool(raw["prose_code_ref_hygiene"], "spec.prose_code_ref_hygiene")
         if "prose_code_ref_hygiene" in raw
         else defaults.prose_code_ref_hygiene,
+        prose_code_ref_hygiene_policy=prose_code_ref_hygiene_policy,
+        max_prose_code_refs_per_doc=max_prose_code_refs_per_doc,
+        min_self_sufficiency_pct=min_self_sufficiency_pct,
+        leaf_doc_max_bytes_policy=leaf_doc_max_bytes_policy,
+        leaf_doc_max_bytes=leaf_doc_max_bytes,
+        stale_decision_link_policy=stale_decision_link_policy,
+        check_spec_links=_require_bool(raw["check_spec_links"], "spec.check_spec_links")
+        if "check_spec_links" in raw
+        else defaults.check_spec_links,
+        behavior_coverage_include_companion_refs=_require_bool(
+            raw["behavior_coverage_include_companion_refs"],
+            "spec.behavior_coverage_include_companion_refs",
+        )
+        if "behavior_coverage_include_companion_refs" in raw
+        else defaults.behavior_coverage_include_companion_refs,
     )
 
 
