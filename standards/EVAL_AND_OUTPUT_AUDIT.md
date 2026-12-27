@@ -41,4 +41,14 @@ Do **not** stop after Pass 1 assertions or error-rate summaries:
    - Partial-match entity pollution or backwards ranking order,
    - **Visual-contrast honesty:** Check that dynamic scaling/normalization never stretches a flat noise floor to appear like meaningful signal (enforce a minimum signal span or fixed reference scale).
 2. **Separate Symptom Bugs vs. Missing Capabilities:** Explicitly distinguish immediate implementation bugs from missing underlying product/system capabilities, and file separate properly labeled GitHub issues for **both** ([`GITHUB_WORKFLOW.md`](GITHUB_WORKFLOW.md)).
-3. **Freeze the Evidence:** Persist the run artifact/JSON, record findings in the experiment ledger (`rule0/ledger.py`) when evaluating model/ranking/tool quality, and verify integrity before closing the audit.
+3. **Freeze the Evidence:** Persist the run artifact/JSON, record findings in the experiment ledger (`sdid ledger` / `rule0/ledger.py`) when evaluating model/ranking/tool quality, and verify integrity before closing the audit.
+
+---
+
+## 3. Test-Until-Failure Boundary Sweeps & Honest-Harness Provenance
+
+Pairs with [`rwalsh849/rule0`](https://github.com/rwalsh849/rule0) (`standards/RULE0.md` §7 — *Test-Until-Failure & Honest-Harness Principle* and `standards/LOOKING_FOR_TROUBLE.md` §6):
+
+1. **Sweep Until Failure (Not Just Nominal Points):** For safety-critical, control-loop, concurrency, rate-limiting, memory, and boundary-envelope evaluations, sweep governing stress axes monotonically past nominal bounds (cumulative inputs, speed/load/latency, finite actuator/physical inertia, adversarial fault/dropout modes) until the system fails or hits a proven physical/mathematical invariant, recording **BEFORE vs. AFTER** failure thresholds and failure rates.
+2. **Honest-Harness Calibration (`negative_verification_tests`):** Simulators, emulators, and stateful test doubles MUST NOT silently clamp, auto-correct, retry, or mask violations owned by the System Under Test (SUT). Pair every simulator or boundary harness with a **negative calibration test** feeding a known-illegal input directly into the harness (bypassing the SUT guard) to prove the harness itself emits a fault/collision, and register it under `negative_verification_tests` in the governing `CAP-*`/`DEC-*`/`EVAL-*` spec.
+3. **Default Ledger Persistence & `anti_specs` Lock-In:** Stress harnesses MUST persist BEFORE and AFTER baseline/candidate curves and thresholds to the append-only experiment ledger (`sdid ledger`, [`EXPERIMENT_LEDGER.md`](EXPERIMENT_LEDGER.md)) by default — never stranding baselines in ephemeral scratch files. Record every discovered harness-masking shortcut or boundary failure class in `DEC-*` `anti_specs` (tamper-guarded at Tier 2 by `rule0 review-pack`) and `docs/agents/DOMAIN_PROBES.md`.
