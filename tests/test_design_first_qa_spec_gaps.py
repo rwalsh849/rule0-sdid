@@ -664,6 +664,22 @@ class TestDesignFirstQaAndSpecGaps(unittest.TestCase):
             )
             self.assertIsNone(advise_prose_code_ref_hygiene(root, cfg))
 
+            # RULE0_DISABLE_TELEMETRY=1 suppresses spec_gap JSONL writes even when spec_gap_telemetry=True
+            from unittest import mock
+            from sdid._spec_gaps import record_search_outcome
+
+            gap_log.unlink()
+            with mock.patch.dict(os.environ, {"RULE0_DISABLE_TELEMETRY": "1"}, clear=False):
+                self.assertFalse(
+                    record_spec_lookup_receipt(root, cfg, kind="context_for", node_ids=["auth_core"], now=now_live)
+                )
+                self.assertFalse(
+                    record_search_outcome(
+                        root, cfg, query="missing topic", hits=[], now=now_live
+                    )
+                )
+                self.assertFalse(gap_log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

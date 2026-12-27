@@ -406,6 +406,11 @@ def map_files_to_graph_nodes(
     return matched
 
 
+def is_spec_gap_telemetry_disabled() -> bool:
+    """Return True when ``RULE0_DISABLE_TELEMETRY=1`` explicitly suppresses telemetry writes."""
+    return os.environ.get("RULE0_DISABLE_TELEMETRY") == "1"
+
+
 def append_spec_gap_event(
     repo_root: Path,
     *,
@@ -418,6 +423,8 @@ def append_spec_gap_event(
     now: Optional[datetime] = None,
 ) -> bool:
     """Append one metadata-only JSONL record to `<common_gitdir>/rule0_spec_gaps.jsonl`."""
+    if is_spec_gap_telemetry_disabled():
+        return False
     log_path = resolve_spec_gap_log_path(repo_root)
     if log_path is None:
         return False
