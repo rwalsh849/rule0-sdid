@@ -9,7 +9,7 @@
 | `cli_entrypoint` | Standalone SDID CLI | `adapter` | `engineering` | spec_engine, ledger_engine | - | CAP-006 | Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`. |
 | `config_core` | SDID Configuration Loader | `core` | `engineering` | - | spec_engine, ledger_engine, cli_entrypoint | CAP-001 | Pure-stdlib configuration loader supporting standalone .agents/sdid.json and rule0 interoperability via .agents/rule0.json and plugins.sdid overlays. |
 | `ledger_engine` | Empirical Experiment Ledger & Split Audit Engine | `domain` | `engineering` | - | spec_engine, cli_entrypoint | CAP-003 | Append-only JSONL experiment ledger, checkpoint vault integrity, environment provenance hashing, and train/eval split-disjointness auditing. |
-| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | `engineering` | config_core, ledger_engine | cli_entrypoint | CAP-002, CAP-004, CAP-005 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
+| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | `engineering` | config_core, ledger_engine | cli_entrypoint | CAP-002, CAP-004, CAP-005, CAP-007 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
 
 ## Schemas
 
@@ -27,6 +27,7 @@
 | `CAP-004` | IP-Safe Requirements Assurance Brief & Allowlist Redaction Engine | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-003 | - |
 | `CAP-005` | Governed Cross-Component & Cross-Team Contracts, Breaking-Change Classifier, and Cross-Repo Contract Lockfiles | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-004 | - |
 | `CAP-006` | Standalone Unified SDID CLI Entrypoint | `implemented` | `cli_entrypoint` | `adapter` | - | - | - |
+| `CAP-007` | Cross-Repo Abstract Base & Concrete Specialization Inheritance, Zero-Leak Purity, and SemVer Upgrade-Diff Engine | `implemented` | `spec_engine` | `domain` | spec/schemas/sdid_config.schema.json | DEC-005 | - |
 
 ## Decisions & Reopen Triggers
 
@@ -36,6 +37,7 @@
 | `DEC-002` | Optional Node-Level `development_track` Scoping in `system_graph.json` for Mixed Engineering and Research Repos | `accepted` | CAP-002 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#4, test:tests/test_design_development.py | Empirical mixed-repo usage shows a single architectural node routinely requires a distinct `hybrid` track instead of splitting across a `CONTRACT-*` boundary |
 | `DEC-003` | Allowlist-Only Redaction Tiers, Cryptographic Binding & Post-Render Leak Guard for IP-Safe Assurance Briefs | `accepted` | CAP-004 | doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#8, test:tests/test_assurance_brief.py | Enterprise compliance audits require a machine-verifiable zero-knowledge or Merkle-tree selective disclosure proof over individual CAP-*/HAZ-* leaves beyond a top-level spec_tree_sha256 commitment; External stakeholders require an additional redaction tier between partner and auditor |
 | `DEC-004` | Opt-In Governed CONTRACT-* Frontmatter, Option A Breaking-Change Gate, Zero rule0 Core Bloat, and Cross-Repo Contract Lockfiles | `accepted` | CAP-005 | doc:spec/capabilities/CAP-005.md, doc:standards/SDID.md, issue:rwalsh849/rule0-sdid#13, test:tests/test_contracts.py | A real multi-team consumer repository begins enforcing GitHub CODEOWNERS routing and needs a thin required_reviewers / CODEOWNERS pass-through in rwalsh849/rule0 core; Multi-team deployments require hard expand-and-contract prohibition on in-place breaking changes (Option B) even when major SemVer, producer/consumer tests, and consumer_acks are all satisfied; Cross-repo contract lockfiles require cryptographic publisher signatures (e.g., Sigstore/DSSE) beyond deterministic SHA-256 content digests |
+| `DEC-005` | Opt-In Cross-Repo Abstract/Specialization Inheritance, Zero-Leak Purity & SemVer Upgrade-Diff Engine | `accepted` | CAP-007 | doc:spec/capabilities/CAP-007.md, doc:standards/SDID.md, test:tests/test_specialization.py | Cross-repo base_spec.lock.json distribution requires cryptographic publisher signatures (e.g., Sigstore/DSSE) beyond deterministic SHA-256 content digests; A polyglot non-Python base package requires a non-importlib package-version resolver for --verify-installed-base |
 
 ### Decision Lineage & Operating Envelopes
 
@@ -44,6 +46,7 @@
 | `DEC-002` | DEC-001 | - | - |
 | `DEC-003` | DEC-001 | - | - |
 | `DEC-004` | DEC-001 | - | - |
+| `DEC-005` | DEC-004 | - | - |
 
 ### Decision Alternatives & Tradeoffs
 
@@ -57,6 +60,9 @@
 | `DEC-004` | Add a thin CODEOWNERS / required_reviewers routing hook directly inside rwalsh849/rule0 core alongside contract governance | `rejected` | Enables native GitHub CODEOWNERS validation from rule0 core, but adds speculative surface area when empirical audit across active repositories shows 0% CODEOWNERS usage and SdidPlugin.on_review_pack() already escalates breaking diffs to Tier 2. | Defer via falsifiable reopen_trigger until a real multi-team repository enforces CODEOWNERS routing. |
 | `DEC-004` | Option B — Forbid in-place breaking changes by default unless a prior version deprecated the field/behavior or an accepted DEC-* waives it | `rejected` | Strongest multi-release migration discipline, but heavy ceremony for small/medium multi-component repos coordinating lockstep producer+consumer changes in a single PR or sprint. | Selected Option A as the primary gate while supporting optional expand-and-contract deprecations metadata for teams that want phased cutovers. |
 | `DEC-004` | Option A — Keep 100% of cross-component contract governance & cross-repo lockfiles inside rule0-sdid; zero-migration implicit blast radius for plain Markdown contracts + opt-in governed CONTRACT-* frontmatter requiring major SemVer + producer/consumer tests + consumer_acks on breaking changes | `selected` | Zero migration tax for existing repositories, zero bloat in rule0 core, immediate blast-radius visibility on shared contracts, and strict fail-closed protection for breaking cross-component and cross-repo schema/behavior changes. | - |
+| `DEC-005` | Commit forbidden_domain_terms denylist inside abstract repo system_graph.json | `rejected` | Simple single-repo regex check, but forces abstract base repos to hardcode downstream concrete repo vocabulary. | Violates abstraction direction and leaks private concrete repo content if abstract specs or lockfiles are shared. |
+| `DEC-005` | Reuse peer contracts.lock.json verbatim without abstract-slot exhaustiveness or Liskov envelope narrowing | `rejected` | Zero new schema, but cannot enforce 100% implementation of required abstract extension points or bounded parameter specialization. | Peer wire-contract SHA-256 parity cannot express OOP-style base-to-specialization embodiment. |
+| `DEC-005` | Dedicated pure-stdlib sdid/_spec_specialization.py with base_spec.lock.json, exhaustive slot_bindings, Liskov envelope narrowing, multi-level inheritance, zero-leak structural purity + private-side --audit-base-leaks, and SemVer upgrade-diff | `selected` | Cleanly separates abstract-vs-concrete governance from peer wire contracts while staying 100% opt-in and zero-dependency. | - |
 
 ## Pending Decisions & Open Questions
 
@@ -82,6 +88,10 @@
 | `DEC-004` | `accepted` | Never allow a node, team, or external consumer listed in forbidden_consumers to bind to a contract or contradict system_graph.json forbidden_deps without failing closed |
 | `DEC-004` | `accepted` | Never leak internal producer source code, file paths, or private spec bodies into exported cross-repo contracts.lock.json files |
 | `DEC-004` | `accepted` | Never require existing plain-Markdown CONTRACT-*.md files to add YAML frontmatter before sdid spec --check passes (zero migration tax) |
+| `DEC-005` | `accepted` | Never allow a concrete specialization to weaken, bypass, or mark overridable an inherited final invariant, hazard (HAZ-*), or anti-spec |
+| `DEC-005` | `accepted` | Never allow envelope_overrides to widen base narrow_only [min, max] bounds or add values outside subset_only allowlists |
+| `DEC-005` | `accepted` | Never alter compiled spec_graph.json or SPEC_INDEX.md bytes for standalone repositories that omit repo_role and spec/specializations/ |
+| `DEC-005` | `accepted` | Never commit downstream concrete domain denylist terms (e.g., forbidden_domain_terms) inside an abstract repository's spec/ where they would invert abstraction or leak private repo content |
 
 ## Historical PR / Issue Reconstruction Traceability
 

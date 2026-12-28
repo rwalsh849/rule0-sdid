@@ -74,6 +74,26 @@
       "anti_spec": "Never require existing plain-Markdown CONTRACT-*.md files to add YAML frontmatter before sdid spec --check passes (zero migration tax)",
       "decision_id": "DEC-004",
       "status": "accepted"
+    },
+    {
+      "anti_spec": "Never allow a concrete specialization to weaken, bypass, or mark overridable an inherited final invariant, hazard (HAZ-*), or anti-spec",
+      "decision_id": "DEC-005",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never allow envelope_overrides to widen base narrow_only [min, max] bounds or add values outside subset_only allowlists",
+      "decision_id": "DEC-005",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never alter compiled spec_graph.json or SPEC_INDEX.md bytes for standalone repositories that omit repo_role and spec/specializations/",
+      "decision_id": "DEC-005",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never commit downstream concrete domain denylist terms (e.g., forbidden_domain_terms) inside an abstract repository's spec/ where they would invert abstraction or leak private repo content",
+      "decision_id": "DEC-005",
+      "status": "accepted"
     }
   ],
   "capabilities": [
@@ -307,6 +327,32 @@
       "title": "Standalone Unified SDID CLI Entrypoint",
       "verification_tests": [
         "tests/test_cli.py::TestSdidCliAndConfig::test_cli_version_and_standalone_dispatch"
+      ]
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-005"
+      ],
+      "id": "CAP-007",
+      "negative_verification_tests": [
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_fail_closed_unimplemented_slot_envelope_tamper_conformance_and_version_skew",
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_zero_leak_denylist_rejection_and_private_side_leak_audit"
+      ],
+      "owner_node": "spec_engine",
+      "path": "spec/capabilities/CAP-007.md",
+      "schemas": [
+        "spec/schemas/sdid_config.schema.json"
+      ],
+      "source_issues": [],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "domain",
+      "title": "Cross-Repo Abstract Base & Concrete Specialization Inheritance, Zero-Leak Purity, and SemVer Upgrade-Diff Engine",
+      "verification_tests": [
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_abstract_export_concrete_specialization_and_inherited_context",
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_multilevel_abstract_inheritance_transitivity",
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_upgrade_diff_and_upstream_semver_release_gate"
       ]
     }
   ],
@@ -708,6 +754,63 @@
         "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_cross_repo_contract_lock_export_and_verify",
         "tests/test_contracts.py::TestGovernedCrossComponentContracts::test_governed_contract_lifecycle_option_a_gate_and_context_blast_radius"
       ]
+    },
+    {
+      "alternatives_considered": [
+        {
+          "option": "Commit forbidden_domain_terms denylist inside abstract repo system_graph.json",
+          "rejected_reason": "Violates abstraction direction and leaks private concrete repo content if abstract specs or lockfiles are shared.",
+          "status": "rejected",
+          "tradeoffs": "Simple single-repo regex check, but forces abstract base repos to hardcode downstream concrete repo vocabulary."
+        },
+        {
+          "option": "Reuse peer contracts.lock.json verbatim without abstract-slot exhaustiveness or Liskov envelope narrowing",
+          "rejected_reason": "Peer wire-contract SHA-256 parity cannot express OOP-style base-to-specialization embodiment.",
+          "status": "rejected",
+          "tradeoffs": "Zero new schema, but cannot enforce 100% implementation of required abstract extension points or bounded parameter specialization."
+        },
+        {
+          "option": "Dedicated pure-stdlib sdid/_spec_specialization.py with base_spec.lock.json, exhaustive slot_bindings, Liskov envelope narrowing, multi-level inheritance, zero-leak structural purity + private-side --audit-base-leaks, and SemVer upgrade-diff",
+          "status": "selected",
+          "tradeoffs": "Cleanly separates abstract-vs-concrete governance from peer wire contracts while staying 100% opt-in and zero-dependency."
+        }
+      ],
+      "anti_specs": [
+        "Never commit downstream concrete domain denylist terms (e.g., forbidden_domain_terms) inside an abstract repository's spec/ where they would invert abstraction or leak private repo content",
+        "Never allow a concrete specialization to weaken, bypass, or mark overridable an inherited final invariant, hazard (HAZ-*), or anti-spec",
+        "Never allow envelope_overrides to widen base narrow_only [min, max] bounds or add values outside subset_only allowlists",
+        "Never alter compiled spec_graph.json or SPEC_INDEX.md bytes for standalone repositories that omit repo_role and spec/specializations/"
+      ],
+      "capabilities": [
+        "CAP-007"
+      ],
+      "evidence_refs": [
+        "doc:spec/capabilities/CAP-007.md",
+        "doc:standards/SDID.md",
+        "test:tests/test_specialization.py"
+      ],
+      "extends": [
+        "DEC-004"
+      ],
+      "id": "DEC-005",
+      "negative_verification_tests": [
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_fail_closed_unimplemented_slot_envelope_tamper_conformance_and_version_skew",
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_zero_leak_denylist_rejection_and_private_side_leak_audit"
+      ],
+      "path": "spec/decisions/DEC-005.md",
+      "reopen_triggers": [
+        "Cross-repo base_spec.lock.json distribution requires cryptographic publisher signatures (e.g., Sigstore/DSSE) beyond deterministic SHA-256 content digests",
+        "A polyglot non-Python base package requires a non-importlib package-version resolver for --verify-installed-base"
+      ],
+      "source_issues": [],
+      "source_prs": [],
+      "status": "accepted",
+      "title": "Opt-In Cross-Repo Abstract/Specialization Inheritance, Zero-Leak Purity & SemVer Upgrade-Diff Engine",
+      "verification_tests": [
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_abstract_export_concrete_specialization_and_inherited_context",
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_multilevel_abstract_inheritance_transitivity",
+        "tests/test_specialization.py::TestCrossRepoSpecialization::test_upgrade_diff_and_upstream_semver_release_gate"
+      ]
     }
   ],
   "nodes": [
@@ -772,7 +875,8 @@
       "capabilities": [
         "CAP-002",
         "CAP-004",
-        "CAP-005"
+        "CAP-005",
+        "CAP-007"
       ],
       "depends_on": [
         "config_core",

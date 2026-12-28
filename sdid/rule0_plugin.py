@@ -69,6 +69,7 @@ except ImportError:  # Standalone mode without `rule0` installed
     class _Rule0PluginBase:  # type: ignore[no-redef]
         name: str = ""
 
+from sdid._spec_specialization import audit_abstract_purity
 from sdid.spec import (
     audit_accepted_spec_amendments,
     audit_probe_dir_imports,
@@ -1823,6 +1824,11 @@ class SdidPlugin(_Rule0PluginBase):
             if not res["ok"]:
                 spec_violations.extend(res["errors"])
             else:
+                if (res.get("repo_inheritance") or {}).get("repo_role") == "abstract":
+                    spec_checks_run.append("check_abstract_purity")
+                    purity = audit_abstract_purity(root, res)
+                    if not purity["ok"]:
+                        spec_violations.extend(purity["errors"])
                 if base_ref is not None:
                     spec_checks_run.append("accepted_amendments")
                     trans = audit_accepted_spec_amendments(
