@@ -32,6 +32,7 @@ from sdid._spec_brownfield import match_module_glob
 from sdid._spec_gaps import summarize_sim_coverage_from_disk, summarize_spec_gaps
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
     SpecGuardError,
     parse_yaml_subset_frontmatter,
     resolve_inside_root,
@@ -508,6 +509,7 @@ def _compute_dec_survival_and_blast_radius(
                     raw_text,
                     source=f"{sha[:8]}:{fpath}",
                     flat_mapping_keys=DEC_FLAT_MAPPING_KEYS,
+                    structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
                 )
             except SpecGuardError as exc:
                 sys.stderr.write(f"WARNING: skipping malformed historical DEC {sha[:8]}:{fpath}: {exc}\n")

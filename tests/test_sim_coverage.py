@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+import ast
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
+from sdid._spec_review_pillars import compute_sdid_review_pack_pillars
+from sdid._spec_scorecard import build_sdid_scorecard
 from sdid.config import ConfigError, load_config
 from sdid.ledger import upsert_experiment_run, verify_ledger_file
-from sdid.spec import compile_index, main as spec_main, query_spec_context, validate_spec
+from sdid.spec import (
+    audit_accepted_spec_amendments,
+    compile_index,
+    defrag_pending_fragments,
+    export_assurance_brief,
+    main as spec_main,
+    query_spec_context,
+    validate_spec,
+)
 
 
 def _init_sim_repo(
@@ -486,6 +498,172 @@ class TestSimCoverageAndUncalibratedGate(unittest.TestCase):
             _init_sim_repo(root, spec_cfg={"forbid_uncalibrated_sim_for_accepted": "yes"})
             with self.assertRaises(ConfigError):
                 load_config(root)
+
+    def test_sim_coverage_frontmatter_supported_across_all_six_spec_surfaces(self) -> None:
+        """Issue #90: sim_coverage on DEC-*/HAZ-*.md works across amendments, context bodies, assurance, defrag, review-pack, and scorecard."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dec_sim = (
+                "sim_coverage:\n"
+                "  mode: sim_executable\n"
+                "  sim_tests:\n"
+                '    - "tests/test_sim_contract.py::test_sim_step"\n'
+            )
+            haz_sim = (
+                "sim_coverage:\n"
+                "  mode: sim_modeled_uncalibrated\n"
+                "  sim_tests:\n"
+                '    - "tests/test_sim_contract.py::test_sim_reject_oob"\n'
+                "  hw_gate_refs:\n"
+                '    - "doc:docs/BENCHTOP_TESTING.md"\n'
+                '  calibration_flag: "uncalibrated thermal model"\n'
+            )
+            _init_sim_repo(
+                root,
+                dec_status="accepted",
+                dec_evidence_refs=["test:tests/test_sim_contract.py"],
+                dec_extra_fm=dec_sim,
+                haz_extra_fm="",
+            )
+            compile_index(root)
+
+            def _git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(root), *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15.0,
+                )
+                return proc.stdout.strip()
+
+            _git("init", "-b", "main")
+            _git("config", "user.email", "test@example.com")
+            _git("config", "user.name", "Test")
+            _git("add", "-A")
+            _git("commit", "-m", "init with accepted DEC sim_coverage")
+            base_sha = _git("rev-parse", "HEAD")
+
+            # Commit 2: add sim_coverage to HAZ-001.md AND edit DEC-001.md anti_specs + HAZ-001.md reopen_triggers
+            haz_path = root / "spec" / "hazards" / "HAZ-001.md"
+            haz_text = haz_path.read_text(encoding="utf-8")
+            self.assertIn('  - "Hardware benchtop thermal drift exceeds 10C"\n', haz_text)
+            haz_text = haz_text.replace(
+                '  - "Hardware benchtop thermal drift exceeds 10C"\n',
+                f'  - "Hardware benchtop thermal drift exceeds 10C"\n  - "Thermal model drift exceeds 5%"\n{haz_sim}',
+            )
+            haz_path.write_text(haz_text, encoding="utf-8")
+
+            dec_path = root / "spec" / "decisions" / "DEC-001.md"
+            dec_text = dec_path.read_text(encoding="utf-8")
+            self.assertIn('  - "Never disable fault latch"\n', dec_text)
+            dec_text = dec_text.replace(
+                '  - "Never disable fault latch"\n',
+                '  - "Never disable fault latch"\n  - "Never disable watchdog"\n',
+            )
+            dec_path.write_text(dec_text, encoding="utf-8")
+            compile_index(root)
+            _git("add", "-A")
+            _git("commit", "-m", "add sim_coverage to HAZ-001 and update triggers/anti_specs")
+            head_sha = _git("rev-parse", "HEAD")
+
+            cfg = load_config(root)
+
+            # 1. _spec_diff_audits.py: audit_accepted_spec_amendments parses both DEC & HAZ sim_coverage cleanly
+            amend_res = audit_accepted_spec_amendments(
+                root, base_ref=base_sha, config=cfg, fail_on_unacked=False
+            )
+            self.assertEqual(
+                [e for e in amend_res.get("errors", ()) if "[SpecAmendments]" in e],
+                [],
+                amend_res,
+            )
+
+            # 2. _spec_analysis.py: --context-for --include-bodies succeeds on DEC + HAZ with sim_coverage
+            ctx = query_spec_context(root, ["src/controller.py"], include_bodies=True, config=cfg)
+            self.assertTrue(ctx["ok"], ctx)
+            self.assertTrue(any(d["id"] == "DEC-001" and d.get("body") for d in ctx["decisions"]))
+            self.assertTrue(any(h["id"] == "HAZ-001" and h.get("body") for h in ctx["hazards"]))
+
+            # 3. _spec_assurance.py: --export-assurance-brief leak screening succeeds on DEC + HAZ with sim_coverage
+            brief_res = export_assurance_brief(root, redaction_level="public", config=cfg)
+            self.assertTrue(brief_res["ok"], brief_res)
+
+            # 4. _spec_review_pillars.py: anti_spec / reopen_trigger edits on sim_coverage docs are NOT silently skipped
+            pillars = compute_sdid_review_pack_pillars(
+                root,
+                cfg,
+                {
+                    "eff_base_ref": base_sha,
+                    "merge_base_sha": base_sha,
+                    "git_head_sha": head_sha,
+                    "diff_entries": [
+                        ("M", "spec/decisions/DEC-001.md", "spec/decisions/DEC-001.md"),
+                        ("M", "spec/hazards/HAZ-001.md", "spec/hazards/HAZ-001.md"),
+                    ],
+                },
+            )
+            pillar_design = pillars.get("pillar_design") or {}
+            tamper_alerts = pillar_design.get("tamper_alerts") or {}
+            anti_edits = tamper_alerts.get("anti_spec_or_trigger_edits") or []
+            self.assertTrue(any("DEC-001" in e for e in anti_edits), pillar_design)
+            self.assertTrue(any("HAZ-001" in e for e in anti_edits), pillar_design)
+
+            # 5. _spec_scorecard.py: historical DEC-001 with sim_coverage parses with 0 stderr warnings
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                sc = build_sdid_scorecard(root, config=cfg)
+            self.assertNotIn("skipping malformed historical DEC", err_buf.getvalue())
+            self.assertGreaterEqual(sc["design_survival"]["total_decisions_tracked"], 1)
+
+            # 6. _spec_pending.py: --defrag appends structured fields to DEC-001 & HAZ-001 while preserving sim_coverage
+            pending_dir = root / "spec" / "pending"
+            pending_dir.mkdir(parents=True, exist_ok=True)
+            (pending_dir / "001_dec_delta.md").write_text(
+                "---\n"
+                "kind: delta\n"
+                "targets: [DEC-001]\n"
+                "source_pr: 10\n"
+                "evidence_refs: [issue:90]\n"
+                "reopen_triggers: [If hardware revision changes]\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            (pending_dir / "002_haz_delta.md").write_text(
+                "---\n"
+                "kind: delta\n"
+                "targets: [HAZ-001]\n"
+                "source_pr: 10\n"
+                "reopen_triggers: [If enclosure airflow changes]\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            defrag_res = defrag_pending_fragments(root, dry_run=False, config=cfg)
+            self.assertTrue(defrag_res["ok"], defrag_res)
+            self.assertIn("If hardware revision changes", dec_path.read_text(encoding="utf-8"))
+            self.assertIn("sim_coverage:", dec_path.read_text(encoding="utf-8"))
+            self.assertIn("If enclosure airflow changes", haz_path.read_text(encoding="utf-8"))
+            self.assertIn("sim_coverage:", haz_path.read_text(encoding="utf-8"))
+            val_after = validate_spec(root, use_cache=False)
+            self.assertTrue(val_after["ok"], val_after["errors"])
+
+    def test_ast_guard_all_dec_frontmatter_callers_pass_structured_mapping_keys(self) -> None:
+        """Issue #90 defense-loop guard: every parse_yaml_subset_frontmatter() caller passing flat_mapping_keys must also pass structured_mapping_keys."""
+        sdid_dir = Path(__file__).resolve().parent.parent / "sdid"
+        missing: list[str] = []
+        for py_path in sorted(sdid_dir.glob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if name != "parse_yaml_subset_frontmatter":
+                    continue
+                kw_names = {kw.arg for kw in node.keywords if kw.arg}
+                if "flat_mapping_keys" in kw_names and "structured_mapping_keys" not in kw_names:
+                    missing.append(f"{py_path.name}:{node.lineno}")
+        self.assertEqual(missing, [], f"DEC/HAZ frontmatter callers missing structured_mapping_keys: {missing}")
 
 
 if __name__ == "__main__":

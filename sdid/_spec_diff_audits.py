@@ -44,6 +44,7 @@ from sdid._spec_pending import (
 )
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
     SpecGuardError,
     parse_yaml_subset_frontmatter,
     resolve_inside_root,
@@ -1342,12 +1343,14 @@ def audit_accepted_spec_amendments_impl(
                 old_text,
                 source=f"{merge_base[:12]}:{old_rel}",
                 flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if kind == "decision" else (),
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS if kind in ("decision", "hazard") else (),
             )
             old_fm = old_parsed.frontmatter
             cur_parsed = parse_yaml_subset_frontmatter(
                 cur_text,
                 source=rel,
                 flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if kind == "decision" else (),
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS if kind in ("decision", "hazard") else (),
             )
         except SpecGuardError as exc:
             errors.append(f"[SpecAmendments] {exc}")
@@ -1461,6 +1464,7 @@ def audit_accepted_spec_amendments_impl(
                 old_text,
                 source=f"{merge_base[:12]}:{old_p}",
                 flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if old_p.startswith(dec_prefix) else (),
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS if old_p.startswith(dec_prefix) else (),
             ).frontmatter
         except SpecGuardError:
             continue

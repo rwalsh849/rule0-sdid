@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
     SpecGuardError,
     ensure_path_inside_root,
     normalize_ref_list,
@@ -502,6 +503,7 @@ def _simulate_merge_order_target_mutations(
                 orig_text,
                 source=t_rel,
                 flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if t_kind == "decision" else (),
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS if t_kind in ("decision", "hazard") else (),
             )
             init_map: Dict[str, List[str]] = {}
             cur_map: Dict[str, List[str]] = {}
@@ -859,7 +861,13 @@ def _rewrite_yaml_frontmatter_lists(
     """Surgically rewrite modified YAML-subset frontmatter list fields (0/2-indented block & inline `[...]`)."""
     cleaned = text[1:] if text.startswith("\ufeff") else text
     flat_keys = DEC_FLAT_MAPPING_KEYS if Path(source).name.startswith("DEC-") else ()
-    parse_yaml_subset_frontmatter(cleaned, source=source, flat_mapping_keys=flat_keys)
+    struct_keys = SIM_COVERAGE_STRUCTURED_KEYS if Path(source).name.startswith(("DEC-", "HAZ-")) else ()
+    parse_yaml_subset_frontmatter(
+        cleaned,
+        source=source,
+        flat_mapping_keys=flat_keys,
+        structured_mapping_keys=struct_keys,
+    )
     lines = cleaned.splitlines()
     close_idx = next(i for i in range(1, len(lines)) if lines[i].rstrip() == "---")
     fm_lines = list(lines[1:close_idx])
@@ -924,7 +932,12 @@ def _rewrite_yaml_frontmatter_lists(
     if not changed:
         return text, False
     new_text = "\n".join(["---", *fm_lines, "---", *body_lines]) + ("\n" if had_trailing_nl else "")
-    parse_yaml_subset_frontmatter(new_text, source=source, flat_mapping_keys=flat_keys)
+    parse_yaml_subset_frontmatter(
+        new_text,
+        source=source,
+        flat_mapping_keys=flat_keys,
+        structured_mapping_keys=struct_keys,
+    )
     return new_text, True
 
 
