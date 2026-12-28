@@ -396,10 +396,20 @@ def collect_abstract_declarations(
             if hbad:
                 errors.append(f"[SpecAbstractDenylistLeak] {rel}: forbidden denylist keys {hbad} in spec")
             inh = hfm.get("inheritance")
-            if inh is not None and str(inh).strip() != "final":
-                errors.append(
-                    f"[SpecFinalInvariantTamper] {rel}: hazards are always non-overridable ('final'); got inheritance={inh!r}"
-                )
+            if inh is not None:
+                if str(inh).strip() != "final":
+                    errors.append(
+                        f"[SpecFinalInvariantTamper] {rel}: hazards are always non-overridable ('final'); got inheritance={inh!r}"
+                    )
+                else:
+                    final_invariants.append(
+                        {
+                            "kind": "hazard",
+                            "id": str(hfm.get("id") or hf.stem),
+                            "title": str(hfm.get("title") or "").strip(),
+                            "sha256": _sha256_text(res_hf.read_text(encoding="utf-8")),
+                        }
+                    )
 
     decs_dir = spec_path / "decisions"
     if decs_dir.is_dir():
@@ -941,8 +951,13 @@ def build_base_spec_lock_payload(
     conformance_suites: Set[str] = set(decl.get("conformance_suites") or ())
     deprecations: List[Dict[str, Any]] = list(header.get("deprecations") or ())
 
+    explicit_final_hazards = {f["id"] for f in (decl.get("final_invariants") or ()) if f.get("kind") == "hazard"}
+    explicit_final_decisions = {f["id"] for f in (decl.get("final_invariants") or ()) if f.get("kind") == "decision"}
+
     inherited_hazards: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for hid, haz in sorted((validated.get("hazards") or {}).items()):
+        if explicit_final_hazards and hid not in explicit_final_hazards:
+            continue
         inherited_hazards[(eff_repo, hid)] = {
             "id": hid,
             "severity": str(haz.get("severity") or ""),
@@ -953,6 +968,8 @@ def build_base_spec_lock_payload(
 
     inherited_anti_specs: Set[Tuple[str, str, str]] = set()
     for did, dec in sorted((validated.get("decisions") or {}).items()):
+        if explicit_final_decisions and did not in explicit_final_decisions:
+            continue
         if dec.get("status") in ("accepted", "provisional"):
             for anti in dec.get("anti_specs") or ():
                 inherited_anti_specs.add((eff_repo, did, str(anti)))
@@ -1593,7 +1610,18 @@ def audit_base_leaks(
                 "checked_files": 0,
                 "errors": [f"[SpecAbstractConcreteLeak] target_base_dir does not exist: {target_base_dir}"],
             }
-        skip = {".git", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache", "node_modules", "build", "dist", "target"}
+        skip = {
+            ".git",
+            "__pycache__",
+            ".venv",
+            ".local_env",
+            ".pytest_cache",
+            ".ruff_cache",
+            "node_modules",
+            "build",
+            "dist",
+            "target",
+        }
         for dp, dnames, fnames in os.walk(base_root, followlinks=False):
             dnames[:] = sorted(d for d in dnames if d not in skip and not (Path(dp) / d).is_symlink())
             for fn in sorted(fnames):
