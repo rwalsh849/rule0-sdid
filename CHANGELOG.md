@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.13.4 (2026-12-28)
+
+Drop-in patch release scoping `[SpecPreEditContext]` session and CLI receipt invalidation per node instead of a single global `spec/` tree fingerprint (so editing `spec/` leaves for Node A keeps unchanged Node B warm) and upgrading `--context-for` to accept multiple targets in one batch invocation (`#93`, PR #94).
+
+### Fixed & Added
+- **Per-Node Receipt Digests & Batch `--context-for` Pre-Warming (`sdid/_spec_decision_meta.py`, `sdid/rule0_plugin.py`, `sdid/spec.py`, `sdid/_spec_gaps.py`, `spec/capabilities/CAP-002.md`, `tests/test_pre_edit_context_receipts.py` — PR #94, closes #93):**
+  - Added `compute_node_spec_fingerprints()` and `compute_path_receipt_digest()` with backward-compatible schema v2 receipts (`rule0_context_receipts*.json`) hashing each node's `system_graph.json` slice, direct neighbor topology, and only its linked `CAP-*`, `DEC-*`, `HAZ-*` (including `sim_coverage:`), `CONTRACT-*` (plain and YAML-governed), and schema files; unparseable leaves, corrupt/duplicate/NaN graph entries, and symlinked `spec/architecture` fail closed across all nodes.
+  - Upgraded `sdid spec --context-for` to `action="extend", nargs="+"` (preserving repeatable flag syntax), updated `_extract_context_for_targets_from_command()` so spec-gap telemetry tracks all batch targets, and added a concise 1-line multi-path pre-warming tip (`sdid spec --repo-root . --context-for <path1> <path2> ...`) to `[SpecPreEditContext]`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.13.3` → `0.13.4`):** Zero breaking CLI, config, schema, or compiled-index changes. Existing schema v1 receipt files remain readable and upgrade transparently to v2 on write.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.10" "rule0-sdid==0.13.4" "rule0-poweruser==0.2.10"`.
+
 ## 0.13.3 (2026-12-27)
 
 Drop-in patch release passing `structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS` across all remaining `DEC-*/HAZ-*.md` frontmatter callers so repositories adopting `sim_coverage:` never crash with `ValueError: Nested YAML mappings are not supported` in amendments, `--context-for --include-bodies`, `--export-assurance-brief`, `--defrag`, `review-pack`, or `--scorecard` (`#90`, PR #91).
