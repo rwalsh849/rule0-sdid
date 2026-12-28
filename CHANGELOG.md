@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.13.3 (2026-12-27)
+
+Drop-in patch release passing `structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS` across all remaining `DEC-*/HAZ-*.md` frontmatter callers so repositories adopting `sim_coverage:` never crash with `ValueError: Nested YAML mappings are not supported` in amendments, `--context-for --include-bodies`, `--export-assurance-brief`, `--defrag`, `review-pack`, or `--scorecard` (`#90`, PR #91).
+
+### Fixed
+- **`sim_coverage` Frontmatter Support Across All 6 Spec Surfaces (`sdid/_spec_diff_audits.py`, `sdid/_spec_analysis.py`, `sdid/_spec_assurance.py`, `sdid/_spec_pending.py`, `sdid/_spec_review_pillars.py`, `sdid/_spec_scorecard.py`, `spec/capabilities/CAP-002.md`, `tests/test_sim_coverage.py` — PR #91, closes #90):**
+  - Passed `structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS` to every `parse_yaml_subset_frontmatter()` call that parses `DEC-*.md` or `HAZ-*.md` files across all six modules, preserving `sim_coverage:` blocks verbatim during `--defrag` frontmatter rewrites.
+  - Added end-to-end regression coverage across all six surfaces plus a mechanical AST guard test (`test_ast_guard_all_dec_frontmatter_callers_pass_structured_mapping_keys`) preventing future `DEC-*/HAZ-*` frontmatter callers from omitting `structured_mapping_keys`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.13.2` → `0.13.3`):** Zero breaking CLI, config, schema, or compiled-index changes. Strongly recommended for any repository using `sim_coverage:` on `DEC-*.md` or `HAZ-*.md` records.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.7" "rule0-sdid==0.13.3" "rule0-poweruser==0.2.7"`.
+
 ## 0.13.2 (2026-12-27)
 
 Drop-in patch release supporting unborn-`HEAD` (0-commit) repository empty-tree base SHAs (SHA-1 and SHA-256) passed by `rule0>=2.3.7` across `spec_first` diff, PR backstop, and contract-diff gates while keeping non-git and corrupt-`HEAD` repositories strictly fail-closed (`#87`, PR #88).
