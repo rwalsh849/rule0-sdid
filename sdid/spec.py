@@ -87,6 +87,7 @@ from sdid._spec_scorecard import (
     build_sdid_scorecard,
     render_sdid_scorecard_markdown,
 )
+import sdid._spec_specialization as _spec_spec
 from sdid._spec_search import (
     VALID_SEARCH_KINDS as VALID_SEARCH_KINDS,
     render_search_markdown,
@@ -189,6 +190,7 @@ def validate_spec(
     verify_ledger: bool = False,
     config: Optional[ProjectConfig] = None,
     use_cache: bool = True,
+    verify_installed_base: bool = False,
 ) -> Dict[str, Any]:
     """Validate all 5 core layers (plus optional Layer 6 `hazards/`) of `spec/` fail-closed."""
     root = Path(repo_root).resolve()
@@ -317,6 +319,9 @@ def validate_spec(
     governed_contracts, contract_blast_radius = validate_governed_contracts(
         spec_path, root, spec_rel, nodes_by_id, schemas_by_path, caps, errors
     )
+    repo_inh = _spec_spec.load_repo_inheritance_header(spec_path, root, spec_rel, errors)
+    abs_decl = _spec_spec.collect_abstract_declarations(spec_path, root, spec_rel, errors, hazards_dir=eff_hazards_dir) if (repo_inh.get("repo_role") == "abstract" or (spec_path / "specializations").is_dir()) else {}
+    specializations = _spec_spec.validate_specializations(spec_path, root, spec_rel, nodes_by_id, caps, decs, errors, repo_role=str(repo_inh.get("repo_role") or "standalone"), verify_installed_base=verify_installed_base)
     validate_brownfield_spec_ratchet(nodes_by_id, caps, decs, cfg, errors)
     if getattr(cfg.spec, "enforce_numeric_bounds", False) or getattr(cfg.spec, "enforce_si_units", False):
         audit_schema_numeric_bounds_and_units(spec_path, root, spec_rel, cfg, errors)
@@ -360,6 +365,12 @@ def validate_spec(
         result["governed_contracts"] = {k: governed_contracts[k] for k in sorted(governed_contracts)}
     if contract_blast_radius:
         result["contract_blast_radius"] = {k: contract_blast_radius[k] for k in sorted(contract_blast_radius)}
+    if repo_inh:
+        result["repo_inheritance"] = repo_inh
+    if abs_decl and (abs_decl.get("abstract_slots") or abs_decl.get("final_invariants")):
+        result["abstract_declarations"] = abs_decl
+    if specializations:
+        result["specializations"] = specializations
     if warnings:
         result["warnings"] = warnings
     return result
@@ -835,6 +846,7 @@ def query_reopen_triggers(
     verify_ledger: bool = False,
     config: Optional[ProjectConfig] = None,
     use_cache: bool = True,
+    verify_installed_base: bool = False,
 ) -> Dict[str, Any]:
     """Return active `DEC-*` and Layer-6 `HAZ-*` `reopen_triggers` (optionally scoped to `--context-for` targets)."""
     root = Path(repo_root).resolve()
@@ -850,6 +862,7 @@ def query_reopen_triggers(
         verify_ledger=verify_ledger,
         config=cfg,
         use_cache=use_cache,
+        verify_installed_base=verify_installed_base,
     )
     return build_reopen_triggers_from_validated(
         root, validated, targets=targets, context_builder=build_spec_context_from_validated
@@ -1193,6 +1206,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional session/conversation ID for --search or --context-for lookup state (defaults to RULE0_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID)",
     )
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_spec_parity_cache.json for cold AST test-node verification")
+    _spec_spec.register_specialization_cli_args(parser)
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     return parser
 
@@ -1243,6 +1257,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.check_accepted_amendments
         or args.check_pending_fragments
         or args.check_contracts
+        or args.check_base_release
         or args.defrag
     ):
         parser.error(
@@ -1266,18 +1281,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if len(args.node) > 1 and (args.stale_decisions or args.design_maturity or args.hill_climb):
         parser.error("--node may only specify a single NODE_ID with --stale-decisions, --design-maturity, or --hill-climb")
     single_node_filter: Optional[str] = args.node[0] if args.node else None
-    if args.forbid_terms_file is not None and not args.export_assurance_brief:
-        parser.error("--forbid-terms-file requires --export-assurance-brief")
-    if args.assurance_output is not None and not (args.export_assurance_brief or args.export_contract_lock):
-        parser.error("--output requires --export-assurance-brief or --export-contract-lock")
+    if args.forbid_terms_file is not None and not (args.export_assurance_brief or args.audit_base_leaks):
+        parser.error("--forbid-terms-file requires --export-assurance-brief or --audit-base-leaks")
+    if args.assurance_output is not None and not (args.export_assurance_brief or args.export_contract_lock or args.export_base_spec):
+        parser.error("--output requires --export-assurance-brief, --export-contract-lock, or --export-base-spec")
     if args.contract and not args.export_contract_lock:
         parser.error("--contract requires --export-contract-lock")
     if args.consumer_id is not None and not args.verify_contract_lock:
         parser.error("--consumer-id requires --verify-contract-lock")
     if args.diff_external_lock is not None and not args.candidate:
         parser.error("--diff-external-lock requires --candidate")
-    if args.candidate is not None and args.diff_external_lock is None:
-        parser.error("--candidate requires --diff-external-lock")
+    if args.candidate is not None and args.diff_external_lock is None and args.diff_base_upgrade is None:
+        parser.error("--candidate requires --diff-external-lock or --diff-base-upgrade")
     if args.extractor is not None and args.diff_external_lock is None:
         parser.error("--extractor requires --diff-external-lock")
     if args.external_lock is not None and not (args.check_external_locks or args.diff_external_lock is not None):
@@ -1299,6 +1314,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.budget_bytes is not None and args.budget_bytes < 1024:
         parser.error("--budget-bytes must be >= 1024")
     validate_snapshot_args(parser, args)
+    _spec_spec.validate_specialization_cli_args(parser, args)
 
     if not any(
         [
@@ -1346,6 +1362,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.check_prose_code_ref_hygiene,
             args.check_leaf_doc_size,
             args.check_spec_links,
+            _spec_spec.has_specialization_action(args),
         ]
     ):
         parser.error(
@@ -1411,6 +1428,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             verify_ledger=args.verify_ledger,
             config=cfg,
             use_cache=not args.no_cache,
+            verify_installed_base=bool(getattr(args, "verify_installed_base", False)),
         )
         if args.check and args.base_ref and res["ok"]:
             trans = audit_accepted_spec_amendments(
@@ -1832,6 +1850,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             verify_ledger=args.verify_ledger,
             config=cfg,
             use_cache=not args.no_cache,
+            verify_installed_base=bool(getattr(args, "verify_installed_base", False)),
         )
         if not rt_res["ok"]:
             exit_code = 1
@@ -2062,6 +2081,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"SPEC VIOLATION: {err}")
         else:
             print(f"OK: 0 Logic-First / Presentation-as-Projection tier-inversion violations in {root}")
+
+    if _spec_spec.has_specialization_action(args):
+        if _spec_spec.dispatch_specialization_cli(args, repo_root=root, cfg=cfg, spec_dir=eff_spec_dir, json_payload=json_payload, validate_spec_fn=validate_spec):
+            exit_code = 1
 
     if args.verify_spec_version or args.export_snapshot or args.verify_snapshot_ledger is not None:
         snap_rc = handle_snapshot_cli(

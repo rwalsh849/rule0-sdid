@@ -2,6 +2,23 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.14.0 (2026-12-28)
+
+Opt-in cross-repo abstract base & concrete specialization SDID primitives (`CAP-007`, `DEC-005`), enabling OOP-style base-to-specialization inheritance, zero-leak abstraction purity, and software-engineering SemVer upgrade management across repositories while remaining 100% backward-compatible and byte-identical for standalone repositories.
+
+### Added
+- **Cross-Repo Abstract Base & Concrete Specialization Engine (`sdid/_spec_specialization.py`, `sdid/spec.py`, `sdid/_spec_analysis.py`, `sdid/_spec_snapshot.py`, `sdid/rule0_plugin.py`, `spec/capabilities/CAP-007.md`, `spec/decisions/DEC-005.md`, `standards/SDID.md` §18, `tests/test_specialization.py`):**
+  - Opt-in `system_graph.json` inheritance metadata (`repo_role: "standalone" | "abstract" | "concrete"`, `component_id`, `base_repo`, `package_name`, `package_version`, `overridable_envelopes`, `deprecations`) and leaf `CAP-*/DEC-*/HAZ-*` `inheritance: final | abstract | overridable` & `abstract_slots` declarations.
+  - Content-addressed `base_spec.lock.json` exporter (`--export-base-spec [--output <path>] [--allow-dirty]`) with multi-level transitive inheritance (`abstract -> abstract -> concrete`) preserving Liskov envelope narrowing and parent `final` invariants/hazards/anti-specs.
+  - Automatic fail-closed concrete specialization verification (`--check-specialization [--verify-installed-base]`) checking 100% required `abstract_slots` binding with polyglot `handler_ref` + positive/negative verification tests (`[SpecAbstractUnimplemented]`), Liskov envelope narrowing (`[SpecOverrideOutOfEnvelope]`), immutable inherited `final` invariants/hazards (`[SpecFinalInvariantTamper]`), conformance suite coverage (`[SpecConformanceMissing]`), and installed package version parity (`[SpecBaseVersionSkew]`).
+  - Zero-leak abstraction purity (`--check-abstract-purity`, wired into `SdidPlugin.on_verify` for abstract repos) that rejects committed concrete-term denylists inside `spec/` (`[SpecAbstractDenylistLeak]`), paired with private concrete-side leak auditing (`--audit-base-leaks --forbid-terms-file <private_path> [--target-base-dir <dir>]`) with SHA-256-redacted violation diagnostics.
+  - Software-engineering change management gates: downstream upgrade classifier (`--diff-base-upgrade <base_id> --candidate <new_lock.json>` classifying `patch_safe | minor_compatible | major_breaking` with `[SpecUpgradeBreaking]`) and upstream SemVer release gate (`--check-base-release --base-ref <ref>` with `[SpecBaseSemverViolation]`).
+  - Inherited base context projection into `--context-for` and compiled `spec_graph.json` / `SPEC_INDEX.md` (100% opt-in; zero byte change for standalone repositories).
+
+### Upgrade Notes
+- **Drop-in minor release (`0.13.4` → `0.14.0`):** Zero breaking CLI, config, schema, or compiled-index changes for standalone repositories.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.10" "rule0-sdid==0.14.0" "rule0-poweruser==0.2.10"`.
+
 ## 0.13.4 (2026-12-28)
 
 Drop-in patch release scoping `[SpecPreEditContext]` session and CLI receipt invalidation per node instead of a single global `spec/` tree fingerprint (so editing `spec/` leaves for Node A keeps unchanged Node B warm) and upgrading `--context-for` to accept multiple targets in one batch invocation (`#93`, PR #94).

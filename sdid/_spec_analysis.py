@@ -19,6 +19,10 @@ from sdid._spec_decision_meta import (
     render_decision_lineage_and_alternatives_index_lines,
     render_decision_metadata_context_lines,
 )
+from sdid._spec_specialization import (
+    build_inherited_context_entries,
+    render_inherited_context_markdown,
+)
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
     SIM_COVERAGE_STRUCTURED_KEYS,
@@ -1028,6 +1032,9 @@ def build_spec_context_from_validated(
         ctx_payload["evals"] = eval_list
     if contract_details:
         ctx_payload["contract_blast_radius"] = contract_details
+    inherited_bases = build_inherited_context_entries(validated)
+    if inherited_bases:
+        ctx_payload["inherited_bases"] = inherited_bases
     return ctx_payload
 
 
@@ -1198,6 +1205,8 @@ def _render_context_markdown_pass(
                 lines.append(f"- Contract `{ctr}` (implicit cross-node blast radius: [{refs}])")
             else:
                 lines.append(f"- Contract `{ctr}`")
+
+    lines.extend(render_inherited_context_markdown(ctx.get("inherited_bases") or ()))
 
     if compact_decisions or trim_non_invariants:
         lines.extend(
@@ -1620,6 +1629,13 @@ def render_compiled_index(
         graph_payload["hazards"] = hazards_list
     if evals_list:
         graph_payload["evals"] = evals_list
+    if validated.get("repo_inheritance"):
+        graph_payload["repo_inheritance"] = validated["repo_inheritance"]
+    if validated.get("abstract_declarations"):
+        graph_payload["abstract_declarations"] = validated["abstract_declarations"]
+    inherited_index = build_inherited_context_entries(validated)
+    if inherited_index:
+        graph_payload["specializations"] = inherited_index
     graph_json = json.dumps(graph_payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
 
     has_any_track = any("development_track" in node for node in nodes)

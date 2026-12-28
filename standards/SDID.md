@@ -423,3 +423,21 @@ All telemetry and read-tool hooks are **opt-in and default-off** (zero overhead 
 
 
 
+
+---
+
+## 18. Opt-In Cross-Repo Abstract Base & Concrete Specialization Inheritance (`CAP-007`, `DEC-005`)
+
+For component families split into an **abstract base repository** (`repo_role: "abstract"`) and one or more **concrete specialization repositories** (`repo_role: "concrete"`), `sdid/_spec_specialization.py` enforces OOP-style behavioral subtyping and SemVer upgrade hygiene across repository boundaries (100% opt-in; zero byte change for standalone repos):
+
+- **Abstract Base Declarations (`system_graph.json`, `CAP-*`, `DEC-*`, `HAZ-*`):**
+  - Declare optional `"repo_role": "abstract"`, `"component_id"`, `"package_name"`, `"package_version"`, `"base_repo"`, `"overridable_envelopes"` (`narrow_only` `[min, max]` or `subset_only` `allowed_values`), and `"deprecations"` in `system_graph.json`.
+  - Mark `CAP-*` / `DEC-*` frontmatter with `inheritance: "final" | "abstract" | "overridable"` (hazards `HAZ-*` are always `final`; attempting any other value fails closed with `[SpecFinalInvariantTamper]`), and declare `abstract_slots` (`slot_id`, `required_protocol` / `required_schema`, `conformance_suite`, `required`).
+  - Export content-addressed `base_spec.lock.json` via `sdid spec --export-base-spec [--output base_spec.lock.json]` (supports multi-level `abstract -> abstract -> concrete` transitivity).
+  - **Zero-Leak Purity (`--check-abstract-purity` & `--audit-base-leaks`):** Abstract repos MUST NEVER commit downstream concrete denylist keys (`forbidden_domain_terms`, etc. → `[SpecAbstractDenylistLeak]`). Instead, concrete repos run `sdid spec --audit-base-leaks --forbid-terms-file <private_path> [--target-base-dir <dir>]` from their own private environment to catch any accidental upstream leak (`[SpecAbstractConcreteLeak]`).
+- **Concrete Specialization Binding (`spec/specializations/<base_id>.md` + `<base_id>.lock.json`):**
+  - Auto-validated during `sdid spec --check` and `--check-specialization`: 100% exhaustiveness on required `abstract_slots` with polyglot `handler_ref` + positive/negative test verification (`[SpecAbstractUnimplemented]`), Liskov narrowing on `envelope_overrides` (`[SpecOverrideOutOfEnvelope]`), zero tampering with `final` invariants/hazards (`[SpecFinalInvariantTamper]`), conformance suite wiring (`[SpecConformanceMissing]`), and installed package version parity via `--verify-installed-base` (`[SpecBaseVersionSkew]`).
+  - `sdid spec --context-for <path_or_id>` automatically projects inherited `final` invariants, `HAZ-*`, and `anti_specs` from pinned `spec/specializations/*.lock.json` without duplicating base prose.
+- **Software-Engineering Change Management Gates:**
+  - Upstream PRs: `sdid spec --check-base-release --base-ref <ref>` fails closed (`[SpecBaseSemverViolation]`) if breaking slot/envelope/final changes lack a MAJOR SemVer bump.
+  - Downstream upgrades: `sdid spec --diff-base-upgrade <base_id> --candidate <new_base_spec.lock.json>` classifies changes into `patch_safe` | `minor_compatible` | `major_breaking`, exiting non-zero (`[SpecUpgradeBreaking]`) with a concrete migration checklist on breaking updates.
