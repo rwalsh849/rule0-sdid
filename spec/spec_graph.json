@@ -153,7 +153,8 @@
         "rwalsh849/rule0-sdid#74",
         "rwalsh849/rule0-sdid#82",
         "rwalsh849/rule0-sdid#87",
-        "rwalsh849/rule0-sdid#90"
+        "rwalsh849/rule0-sdid#90",
+        "rwalsh849/rule0-sdid#93"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -184,6 +185,7 @@
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_node_level_session_receipt_covers_siblings_and_cli_prewarm_dual_profile",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_parallel_pre_edit_receipts_preserve_all_concurrent_entries",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_parallel_same_node_edits_deduplicate_and_prevent_blind_mutation",
+        "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_per_node_receipt_invalidation_and_batch_cli_prewarm_dual_profile",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_read_file_prewarm_stamps_node_receipt_and_prevents_edit_deny_dual_profile",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_calibration_bulk_hygiene_in_place_contract_clarification_and_affected_nodes_blast",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_contract_schema_survival_system_graph_stability_coupling_and_hill_climbing_yield",
@@ -309,7 +311,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 26,
+    "issue_count": 27,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -473,6 +475,12 @@
           "CAP-002"
         ],
         "decisions": []
+      },
+      "rwalsh849/rule0-sdid#93": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
       }
     },
     "pr_count": 0,
@@ -503,7 +511,8 @@
       "rwalsh849/rule0-sdid#8",
       "rwalsh849/rule0-sdid#82",
       "rwalsh849/rule0-sdid#87",
-      "rwalsh849/rule0-sdid#90"
+      "rwalsh849/rule0-sdid#90",
+      "rwalsh849/rule0-sdid#93"
     ],
     "source_prs": []
   },
