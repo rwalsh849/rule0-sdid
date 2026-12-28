@@ -26,6 +26,7 @@ from sdid._spec_snapshot import (
 )
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
     SpecGuardError,
     ensure_path_inside_root,
     parse_yaml_subset_frontmatter,
@@ -515,11 +516,13 @@ def _collect_sensitive_leak_corpus(
         if rel:
             fp = resolve_inside_root(rel, root, field="doc_path", source="AssuranceLeakGuard")
             flat_keys = DEC_FLAT_MAPPING_KEYS if kind == "dec" else ()
+            struct_keys = SIM_COVERAGE_STRUCTURED_KEYS if kind in ("dec", "haz") else ()
             try:
                 parsed = parse_yaml_subset_frontmatter(
                     fp.read_text(encoding="utf-8"),
                     source=rel,
                     flat_mapping_keys=flat_keys,
+                    structured_mapping_keys=struct_keys,
                 )
             except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
                 raise SpecGuardError(f"[AssuranceLeakGuard] Cannot read spec document for leak screening: {rel}") from exc

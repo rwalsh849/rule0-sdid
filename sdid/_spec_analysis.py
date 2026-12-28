@@ -21,6 +21,7 @@ from sdid._spec_decision_meta import (
 )
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
     SpecGuardError,
     ensure_path_inside_root,
     parse_yaml_subset_frontmatter,
@@ -954,7 +955,10 @@ def build_spec_context_from_validated(
         if include_bodies:
             d_path = resolve_inside_root(d_copy["path"], root, field="decision_path", source="ContextQuery")
             d_copy["body"] = parse_yaml_subset_frontmatter(
-                d_path.read_text(encoding="utf-8"), source=d_copy["path"], flat_mapping_keys=DEC_FLAT_MAPPING_KEYS
+                d_path.read_text(encoding="utf-8"),
+                source=d_copy["path"],
+                flat_mapping_keys=DEC_FLAT_MAPPING_KEYS,
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
             ).body.strip()
         dec_list.append(d_copy)
 
@@ -969,7 +973,11 @@ def build_spec_context_from_validated(
     def _attach_body(copy_obj: Dict[str, Any], field_name: str) -> Dict[str, Any]:
         if include_bodies:
             p = resolve_inside_root(copy_obj["path"], root, field=field_name, source="ContextQuery")
-            copy_obj["body"] = parse_yaml_subset_frontmatter(p.read_text(encoding="utf-8"), source=copy_obj["path"]).body.strip()
+            copy_obj["body"] = parse_yaml_subset_frontmatter(
+                p.read_text(encoding="utf-8"),
+                source=copy_obj["path"],
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS if field_name == "hazard_path" else (),
+            ).body.strip()
         return copy_obj
 
     haz_list = [

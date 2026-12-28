@@ -152,7 +152,8 @@
         "rwalsh849/rule0-sdid#73",
         "rwalsh849/rule0-sdid#74",
         "rwalsh849/rule0-sdid#82",
-        "rwalsh849/rule0-sdid#87"
+        "rwalsh849/rule0-sdid#87",
+        "rwalsh849/rule0-sdid#90"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -189,6 +190,8 @@
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_dec_survival_lifecycle_vs_triggered_vs_unplanned_right_censoring_and_blast_radius",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_four_quadrant_diagnosis_cli_and_sdid_plugin_on_scorecard",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_all_three_sim_coverage_modes_compile_and_surface_in_context_scorecard_audit_gaps",
+        "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_ast_guard_all_dec_frontmatter_callers_pass_structured_mapping_keys",
+        "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_sim_coverage_frontmatter_supported_across_all_six_spec_surfaces",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_compact_spec_index_auto_diet_and_hub_node_budget_pins_invariants",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_lexical_search_ranking_section_ranges_kind_filter_and_self_chaining",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_properly_layered_service_to_interface_and_advisory_only_pass",
@@ -306,7 +309,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 25,
+    "issue_count": 26,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -464,6 +467,12 @@
           "CAP-002"
         ],
         "decisions": []
+      },
+      "rwalsh849/rule0-sdid#90": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
       }
     },
     "pr_count": 0,
@@ -493,7 +502,8 @@
       "rwalsh849/rule0-sdid#74",
       "rwalsh849/rule0-sdid#8",
       "rwalsh849/rule0-sdid#82",
-      "rwalsh849/rule0-sdid#87"
+      "rwalsh849/rule0-sdid#87",
+      "rwalsh849/rule0-sdid#90"
     ],
     "source_prs": []
   },

@@ -20,7 +20,12 @@ from sdid._spec_pending import (
     compute_merge_base_diff_sha256,
     resolve_pending_dir,
 )
-from sdid._spec_yaml import DEC_FLAT_MAPPING_KEYS, SpecGuardError, parse_yaml_subset_frontmatter
+from sdid._spec_yaml import (
+    DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
+    SpecGuardError,
+    parse_yaml_subset_frontmatter,
+)
 from sdid.config import ProjectConfig
 from sdid.ledger import compare_ledger_runs, load_ledger_entries, verify_split_audit_block
 from sdid.spec import (
@@ -566,6 +571,7 @@ def _detect_anti_spec_and_hazard_tampering(
                 old_text,
                 source=f"{merge_base_sha[:12]}:{lookup_old}",
                 flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if is_dec else (),
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS if (is_dec or is_haz) else (),
             )
         except SpecGuardError:
             continue
@@ -600,6 +606,7 @@ def _detect_anti_spec_and_hazard_tampering(
                 new_text,
                 source=new_p,
                 flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if is_dec else (),
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS if (is_dec or is_haz) else (),
             )
         except SpecGuardError:
             continue
