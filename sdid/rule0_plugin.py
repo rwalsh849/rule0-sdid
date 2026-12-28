@@ -31,6 +31,8 @@ from sdid._spec_advise import (
 )
 from sdid._spec_brownfield import build_spec_first_unspecd_advice
 from sdid._spec_decision_meta import (
+    compute_node_spec_fingerprints,
+    compute_path_receipt_digest,
     load_context_receipts,
     load_context_receipts_unlocked,
     lock_receipt_file_with_contention,
@@ -965,12 +967,19 @@ def evaluate_pre_edit_context_gate(
     except ValueError as exc:
         return f"[SpecPreEditContext] {exc}"
 
-    fingerprint = compute_spec_fingerprint(root_res, spec_dir=spec_rel, hazards_dir=getattr(config.spec, "hazards_dir", None))
+    haz_dir = getattr(config.spec, "hazards_dir", None)
+    fingerprint = compute_spec_fingerprint(root_res, spec_dir=spec_rel, hazards_dir=haz_dir)
+    node_fingerprints = compute_node_spec_fingerprints(root_res, spec_dir=spec_rel, hazards_dir=haz_dir)
+    eff_node_fps = node_fingerprints or None
     cli_paths: Dict[str, str] = {}
     cli_nodes: Dict[str, str] = {}
     common_git = _resolve_common_git_dir_fs(root_res)
     if common_git is not None:
-        cli_paths, cli_nodes = load_context_receipts(common_git / "rule0_context_receipts_cli.json", fingerprint)
+        cli_paths, cli_nodes = load_context_receipts(
+            common_git / "rule0_context_receipts_cli.json",
+            fingerprint,
+            node_fingerprints=eff_node_fps,
+        )
 
     def _is_target_cached(
         rel: str,
@@ -980,15 +989,22 @@ def evaluate_pre_edit_context_gate(
     ) -> bool:
         if not matched_nodes:
             return False
-        if s_paths.get(rel) == fingerprint or cli_paths.get(rel) == fingerprint:
+        exp_path_fp = compute_path_receipt_digest(matched_nodes, node_fingerprints, fingerprint)
+        valid_path_fps = (exp_path_fp, fingerprint)
+        if s_paths.get(rel) in valid_path_fps or cli_paths.get(rel) in valid_path_fps:
             return True
         return all(
-            s_nodes.get(nid) == fingerprint or cli_nodes.get(nid) == fingerprint
+            s_nodes.get(nid) == node_fingerprints.get(nid, fingerprint)
+            or cli_nodes.get(nid) == node_fingerprints.get(nid, fingerprint)
             for nid in matched_nodes
         )
 
     # Fast lock-free pre-check for already-warmed nodes (atomic os.replace guarantees snapshot consistency).
-    pre_paths, pre_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+    pre_paths, pre_nodes = load_context_receipts_unlocked(
+        receipt_path,
+        fingerprint,
+        node_fingerprints=eff_node_fps,
+    )
     pre_uncached: List[Tuple[str, Tuple[str, ...]]] = [
         (rel, matched_nodes)
         for rel, matched_nodes in scoped_targets
@@ -1003,7 +1019,11 @@ def evaluate_pre_edit_context_gate(
     # (and without allowing blind mutation before the model sees the first call's context).
     try:
         with lock_receipt_file_with_contention(receipt_path):
-            session_paths, session_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+            session_paths, session_nodes = load_context_receipts_unlocked(
+                receipt_path,
+                fingerprint,
+                node_fingerprints=eff_node_fps,
+            )
             uncached: List[Tuple[str, Tuple[str, ...]]] = [
                 (rel, matched_nodes)
                 for rel, matched_nodes in scoped_targets
@@ -1023,7 +1043,7 @@ def evaluate_pre_edit_context_gate(
             validated = validate_spec(
                 root_res,
                 spec_dir=spec_rel,
-                hazards_dir=getattr(config.spec, "hazards_dir", None),
+                hazards_dir=haz_dir,
                 config=config,
             )
             if not validated.get("ok"):
@@ -1040,6 +1060,8 @@ def evaluate_pre_edit_context_gate(
                 fingerprint,
                 paths=mapped,
                 nodes=mapped_nodes,
+                node_fingerprints=eff_node_fps,
+                path_nodes={rel: list(mnodes) for rel, mnodes in uncached},
             )
     except OSError as exc:
         return f"[SpecPreEditContext] Failed acquiring context receipt lock for {receipt_path}: {exc}"
@@ -1049,7 +1071,8 @@ def evaluate_pre_edit_context_gate(
     return (
         f"[SpecPreEditContext] Loaded SDID context for {', '.join(mapped)} "
         f"(session receipt recorded{node_note}; review invariants and retry):\n{summary}\n"
-        "- Tip: for cold-start topic discovery across `spec/`, run `sdid spec --search \"<query>\"` instead of reading full `SPEC_INDEX.md`."
+        "- Tip: for cold-start topic discovery across `spec/`, run `sdid spec --search \"<query>\"` instead of reading full `SPEC_INDEX.md`.\n"
+        "- Tip: for multi-file refactors, pre-warm receipts in one call via `sdid spec --repo-root . --context-for <path1> <path2> ...`."
     )
 
 
@@ -1149,34 +1172,52 @@ def evaluate_read_prewarm_context(
     except ValueError:
         return None
 
-    fingerprint = compute_spec_fingerprint(root_res, spec_dir=spec_rel, hazards_dir=getattr(config.spec, "hazards_dir", None))
+    haz_dir = getattr(config.spec, "hazards_dir", None)
+    fingerprint = compute_spec_fingerprint(root_res, spec_dir=spec_rel, hazards_dir=haz_dir)
+    node_fingerprints = compute_node_spec_fingerprints(root_res, spec_dir=spec_rel, hazards_dir=haz_dir)
+    eff_node_fps = node_fingerprints or None
     cli_paths: Dict[str, str] = {}
     cli_nodes: Dict[str, str] = {}
     common_git = _resolve_common_git_dir_fs(root_res)
     if common_git is not None:
-        cli_paths, cli_nodes = load_context_receipts(common_git / "rule0_context_receipts_cli.json", fingerprint)
+        cli_paths, cli_nodes = load_context_receipts(
+            common_git / "rule0_context_receipts_cli.json",
+            fingerprint,
+            node_fingerprints=eff_node_fps,
+        )
 
     def _is_cached(s_paths: Mapping[str, str], s_nodes: Mapping[str, str]) -> bool:
-        if s_paths.get(rel) == fingerprint or cli_paths.get(rel) == fingerprint:
+        exp_path_fp = compute_path_receipt_digest(matched_nodes, node_fingerprints, fingerprint)
+        valid_path_fps = (exp_path_fp, fingerprint)
+        if s_paths.get(rel) in valid_path_fps or cli_paths.get(rel) in valid_path_fps:
             return True
         return all(
-            s_nodes.get(nid) == fingerprint or cli_nodes.get(nid) == fingerprint
+            s_nodes.get(nid) == node_fingerprints.get(nid, fingerprint)
+            or cli_nodes.get(nid) == node_fingerprints.get(nid, fingerprint)
             for nid in matched_nodes
         )
 
-    pre_paths, pre_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+    pre_paths, pre_nodes = load_context_receipts_unlocked(
+        receipt_path,
+        fingerprint,
+        node_fingerprints=eff_node_fps,
+    )
     if _is_cached(pre_paths, pre_nodes):
         return None
 
     try:
         with lock_receipt_file_with_contention(receipt_path):
-            session_paths, session_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+            session_paths, session_nodes = load_context_receipts_unlocked(
+                receipt_path,
+                fingerprint,
+                node_fingerprints=eff_node_fps,
+            )
             if _is_cached(session_paths, session_nodes):
                 return None
             validated = validate_spec(
                 root_res,
                 spec_dir=spec_rel,
-                hazards_dir=getattr(config.spec, "hazards_dir", None),
+                hazards_dir=haz_dir,
                 config=config,
             )
             if not validated.get("ok"):
@@ -1189,6 +1230,8 @@ def evaluate_read_prewarm_context(
                 fingerprint,
                 paths=[rel],
                 nodes=list(matched_nodes),
+                node_fingerprints=eff_node_fps,
+                path_nodes={rel: list(matched_nodes)},
             )
     except (OSError, SpecGuardError):
         return None

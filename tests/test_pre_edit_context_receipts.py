@@ -25,7 +25,7 @@ from sdid.rule0_plugin import (
     evaluate_pre_edit_context_gate,
     evaluate_read_prewarm_context,
 )
-from sdid.spec import compute_spec_fingerprint
+from sdid.spec import compute_node_spec_fingerprints, compute_spec_fingerprint
 from sdid.spec import main as spec_main
 
 
@@ -872,6 +872,273 @@ class TestPreEditContextReceipts(unittest.TestCase):
             self.assertIsNotNone(broken_edit)
             assert broken_edit is not None
             self.assertIn("[SpecPreEditContext] Spec validation failed", broken_edit)
+
+    def test_per_node_receipt_invalidation_and_batch_cli_prewarm_dual_profile(self) -> None:
+        """Issue #93: mutating spec/ leaves for Node A invalidates only Node A while keeping Node B warm."""
+        profiles = [
+            (
+                "profile_a",
+                ["src"],
+                "auth_core",
+                "billing_core",
+                "src/auth/*.py",
+                "src/billing/*.py",
+                "src/shared/*.py",
+                "src/auth/login.py",
+                "src/auth/tokens.py",
+                "src/billing/invoice.py",
+                "src/billing/tax.py",
+                "src/shared/bridge.py",
+            ),
+            (
+                "profile_b",
+                ["backend", "frontend"],
+                "backend_auth",
+                "frontend_ui",
+                "backend/auth/*.py",
+                "frontend/ui/*.ts",
+                "backend/shared/*.py",
+                "backend/auth/login.py",
+                "backend/auth/tokens.py",
+                "frontend/ui/panel.ts",
+                "frontend/ui/chart.ts",
+                "backend/shared/bridge.py",
+            ),
+        ]
+
+        for (
+            label,
+            src_dirs,
+            node_a,
+            node_b,
+            glob_a,
+            glob_b,
+            glob_shared,
+            file_a1,
+            file_a2,
+            file_b1,
+            file_b2,
+            file_shared,
+        ) in profiles:
+            with self.subTest(profile=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                art_dir = Path(tmp) / "artifacts"
+                art_dir.mkdir(parents=True, exist_ok=True)
+                _build_fixture_repo(
+                    root,
+                    strict_src_dirs=src_dirs,
+                    nodes=[
+                        {
+                            "id": node_a,
+                            "tier": "domain",
+                            "description": "Node A",
+                            "module_globs": [glob_a, glob_shared],
+                            "capabilities": ["CAP-001"],
+                            "depends_on": [],
+                            "forbidden_deps": [],
+                        },
+                        {
+                            "id": node_b,
+                            "tier": "domain",
+                            "description": "Node B",
+                            "module_globs": [glob_b, glob_shared],
+                            "capabilities": ["CAP-002"],
+                            "depends_on": [],
+                            "forbidden_deps": [],
+                        },
+                    ],
+                    caps=[
+                        {"id": "CAP-001", "owner_node": node_a, "title": "Cap A"},
+                        {"id": "CAP-002", "owner_node": node_b, "title": "Cap B"},
+                    ],
+                )
+                # Wire DEC, CONTRACT, HAZ, and schemas exclusively to CAP-001 (Node A), plus one shared schema
+                _write_file(
+                    root / "spec" / "schemas" / "a_only.schema.json",
+                    json.dumps({"type": "object", "title": "A", "properties": {"id": {"type": "string"}}}),
+                )
+                _write_file(
+                    root / "spec" / "schemas" / "shared.schema.json",
+                    json.dumps({"type": "object", "title": "Shared", "properties": {"id": {"type": "string"}}}),
+                )
+                _write_file(root / "spec" / "contracts" / "CONTRACT-001-auth.md", "# Auth Contract\n\nUnit: seconds.\n")
+                _write_file(
+                    root / "spec" / "decisions" / "DEC-001.md",
+                    (
+                        "---\n"
+                        "id: DEC-001\n"
+                        'title: "Auth Decision"\n'
+                        "status: accepted\n"
+                        "capabilities: [CAP-001]\n"
+                        "anti_specs: []\n"
+                        "open_questions: []\n"
+                        'reopen_triggers: ["Auth protocol changes"]\n'
+                        "evidence_refs: [issue:1]\n"
+                        "source_issues: []\n"
+                        "source_prs: []\n"
+                        "---\n\n"
+                        "## Context & Evidence\nAuth decision context.\n\n"
+                        "## Decision\nUse signed tokens.\n\n"
+                        "## Anti-Specs (Do Not Rebuild)\n- Never skip verification.\n"
+                    ),
+                )
+                _write_file(
+                    root / "spec" / "hazards" / "HAZ-001.md",
+                    (
+                        "---\n"
+                        "id: HAZ-001\n"
+                        'title: "Auth Hazard"\n'
+                        "severity: high\n"
+                        "status: open\n"
+                        'tracking_issues: ["#1"]\n'
+                        f"affected_nodes: [{node_a}]\n"
+                        "capabilities: [CAP-001]\n"
+                        "mitigated_by_decisions: [DEC-001]\n"
+                        "mitigating_contracts: [spec/contracts/CONTRACT-001-auth.md]\n"
+                        "verification_tests: []\n"
+                        'reopen_triggers: ["Token lifetime policy changes"]\n'
+                        "---\n\n"
+                        "## Hazard\nToken expiry.\n"
+                    ),
+                )
+                # Update CAP-001 & CAP-002 frontmatter to link schemas/decisions/contracts
+                _write_file(
+                    root / "spec" / "capabilities" / "CAP-001.md",
+                    (
+                        "---\n"
+                        "id: CAP-001\n"
+                        'title: "Cap A"\n'
+                        "status: implemented\n"
+                        f"owner_node: {node_a}\n"
+                        "tier: domain\n"
+                        "schemas: [spec/schemas/a_only.schema.json, spec/schemas/shared.schema.json]\n"
+                        "decisions: [DEC-001]\n"
+                        "contracts: [spec/contracts/CONTRACT-001-auth.md]\n"
+                        "source_issues: []\n"
+                        "source_prs: []\n"
+                        "---\n\n"
+                        "## Purpose & Behavior\nCap A.\n\n"
+                        "## Fail-Closed Invariants\n- Fail closed.\n\n"
+                        "## Abstract Operator Affordances\n- None.\n"
+                    ),
+                )
+                _write_file(
+                    root / "spec" / "capabilities" / "CAP-002.md",
+                    (
+                        "---\n"
+                        "id: CAP-002\n"
+                        'title: "Cap B"\n'
+                        "status: implemented\n"
+                        f"owner_node: {node_b}\n"
+                        "tier: domain\n"
+                        "schemas: [spec/schemas/shared.schema.json]\n"
+                        "decisions: []\n"
+                        "contracts: []\n"
+                        "source_issues: []\n"
+                        "source_prs: []\n"
+                        "---\n\n"
+                        "## Purpose & Behavior\nCap B.\n\n"
+                        "## Fail-Closed Invariants\n- Fail closed.\n\n"
+                        "## Abstract Operator Affordances\n- None.\n"
+                    ),
+                )
+                for rel in (file_a1, file_a2, file_b1, file_b2, file_shared):
+                    _write_file(root / rel, "x = 1\n")
+
+                cfg = load_config(root)
+
+                def _edit(rel: str, conv: str = "conv-per-node", adir: Path | None = art_dir) -> str | None:
+                    payload: dict[str, object] = {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv,
+                        "toolCall": {"name": "edit_file", "args": {"Path": rel}},
+                    }
+                    if adir is not None:
+                        payload["artifactDirectoryPath"] = str(adir)
+                    return evaluate_pre_edit_context_gate(
+                        payload,
+                        repo_root=root,
+                        hook_root=root,
+                        config=cfg,
+                        cmd_worktree=root,
+                    )
+
+                # 1. Warm both Node A and Node B in session; verify batch --context-for tip is surfaced
+                deny_a = _edit(file_a1)
+                self.assertIsNotNone(deny_a)
+                assert deny_a is not None
+                self.assertIn("[SpecPreEditContext]", deny_a)
+                self.assertIn("sdid spec --repo-root . --context-for <path1> <path2> ...", deny_a)
+                deny_b = _edit(file_b1)
+                self.assertIsNotNone(deny_b)
+                self.assertIsNone(_edit(file_a2))
+                self.assertIsNone(_edit(file_b2))
+                self.assertIsNone(_edit(file_shared))
+
+                # 2. Mutating CAP-001 (linked only to Node A) invalidates Node A & shared file,
+                #    while keeping Node B warm (even AFTER Node A re-warms and rewrites receipt JSON!)
+                cap_a = root / "spec" / "capabilities" / "CAP-001.md"
+                cap_a.write_text(cap_a.read_text(encoding="utf-8") + "\n- Extra note.\n", encoding="utf-8")
+                self.assertIsNone(_edit(file_b1))
+                self.assertIsNone(_edit(file_b2))
+                self.assertIsNotNone(_edit(file_shared))  # multi-owner file depends on Node A too
+                self.assertIsNone(_edit(file_a1))  # re-warmed via shared edit above
+                self.assertIsNone(_edit(file_b1))  # Node B STILL warm after receipt rewrite!
+
+                # 3. Mutating DEC-001, CONTRACT-001-auth.md, HAZ-001, and a_only.schema.json (all Node A only)
+                #    each invalidates Node A while leaving Node B warm
+                for rel_leaf, extra in (
+                    ("spec/decisions/DEC-001.md", "\nExtra rationale.\n"),
+                    ("spec/contracts/CONTRACT-001-auth.md", "\nUnit: milliseconds.\n"),
+                    ("spec/hazards/HAZ-001.md", "\nExtra mitigation.\n"),
+                    ("spec/schemas/a_only.schema.json", " "),
+                ):
+                    before_fps = compute_node_spec_fingerprints(root, spec_dir="spec")
+                    leaf = root / rel_leaf
+                    leaf.write_text(leaf.read_text(encoding="utf-8") + extra, encoding="utf-8")
+                    after_fps = compute_node_spec_fingerprints(root, spec_dir="spec")
+                    self.assertNotEqual(before_fps[node_a], after_fps[node_a], f"{rel_leaf} must invalidate {node_a}")
+                    self.assertEqual(before_fps[node_b], after_fps[node_b], f"{rel_leaf} must NOT invalidate {node_b}")
+                    self.assertIsNone(_edit(file_b2), f"Node B unexpectedly invalidated by {rel_leaf}")
+                    self.assertIsNotNone(_edit(file_a1), f"Node A failed to invalidate on {rel_leaf}")
+                    self.assertIsNone(_edit(file_a2))
+                    self.assertIsNone(_edit(file_b1))
+
+                # 4. Mutating system_graph.json ONLY for Node A invalidates Node A while preserving Node B
+                graph_fp = root / "spec" / "architecture" / "system_graph.json"
+                graph_doc = json.loads(graph_fp.read_text(encoding="utf-8"))
+                graph_doc["nodes"][0]["purpose"] = "Updated Node A purpose"
+                graph_fp.write_text(json.dumps(graph_doc, indent=2), encoding="utf-8")
+                self.assertIsNone(_edit(file_b1))
+                self.assertIsNotNone(_edit(file_a1))
+                self.assertIsNone(_edit(file_a1))
+                self.assertIsNone(_edit(file_b2))
+
+                # 5. Mutating a SHARED schema linked to BOTH nodes invalidates BOTH Node A and Node B fail-closed
+                shared_schema = root / "spec" / "schemas" / "shared.schema.json"
+                shared_schema.write_text(
+                    json.dumps({"type": "object", "title": "Shared v2", "properties": {"id": {"type": "string"}}}),
+                    encoding="utf-8",
+                )
+                self.assertIsNotNone(_edit(file_a1))
+                self.assertIsNotNone(_edit(file_b1))
+
+                # 6. Multi-path CLI pre-warming (`--context-for <path1> <path2>`) warms BOTH nodes in one call,
+                #    and subsequent edits to Node A's contract keep Node B's CLI receipt warm!
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = spec_main(["--repo-root", str(root), "--context-for", file_a1, file_b1, "--json"])
+                self.assertEqual(rc, 0)
+                self.assertIsNone(_edit(file_a2, conv="conv-cli-batch", adir=None))
+                self.assertIsNone(_edit(file_b2, conv="conv-cli-batch", adir=None))
+                contract_a = root / "spec" / "contracts" / "CONTRACT-001-auth.md"
+                contract_a.write_text(contract_a.read_text(encoding="utf-8") + "\nUnit: us.\n", encoding="utf-8")
+                self.assertIsNone(_edit(file_b2, conv="conv-cli-batch", adir=None))
+                self.assertIsNotNone(_edit(file_a2, conv="conv-cli-batch", adir=None))
+
+                # 7. Corrupting frontmatter in CAP-001 fails closed across ALL nodes (including Node B)
+                cap_a.write_text("---\n: invalid: yaml: [\n---\n", encoding="utf-8")
+                self.assertIsNotNone(_edit(file_b1, conv="conv-per-node", adir=art_dir))
 
 
 if __name__ == "__main__":
