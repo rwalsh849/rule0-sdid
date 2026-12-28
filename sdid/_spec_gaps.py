@@ -610,11 +610,14 @@ def _extract_context_for_targets_from_command(cmd_line: str) -> List[str]:
         idx = 0
         while idx < len(tokens):
             tok = tokens[idx]
-            if tok == "--context-for" and idx + 1 < len(tokens):
-                cand = tokens[idx + 1].strip()
-                if cand and not cand.startswith("-"):
+            if tok == "--context-for":
+                idx += 1
+                while idx < len(tokens):
+                    cand = tokens[idx].strip()
+                    if not cand or cand.startswith("-"):
+                        break
                     targets.append(cand)
-                idx += 2
+                    idx += 1
                 continue
             if tok.startswith("--context-for="):
                 cand = tok[len("--context-for=") :].strip()

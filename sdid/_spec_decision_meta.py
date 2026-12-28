@@ -32,8 +32,11 @@ except ImportError:  # POSIX
     _msvcrt = None  # type: ignore[assignment]
 
 from sdid._spec_yaml import (
+    DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
     SpecGuardError,
     collect_field,
+    parse_yaml_subset_frontmatter,
     require_nonempty_str,
     require_str_list,
     resolve_inside_root,
@@ -634,10 +637,326 @@ def compute_spec_fingerprint(
                     except (OSError, ValueError):
                         continue
                     entries.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
-        except SpecGuardError:
-            pass
+        except SpecGuardError as exc:
+            sys.stderr.write(f"WARNING: invalid hazards_dir for per-node fingerprint ({exc})\n")
     hasher.update("\n".join(sorted(set(entries))).encode("utf-8"))
     return hasher.hexdigest()
+
+
+def _hash_spec_file_signature(fp: Path, root_res: Path) -> Tuple[str, str, bytes]:
+    """Return `(rel_posix, signature, raw_bytes)` for a regular non-symlink spec file."""
+    rel = fp.resolve().relative_to(root_res).as_posix()
+    raw = fp.read_bytes()
+    sig = f"{rel}:{len(raw)}:{hashlib.sha256(raw).hexdigest()}"
+    return rel, sig, raw
+
+
+def _collect_str_set(raw: Any) -> Set[str]:
+    if not isinstance(raw, list):
+        return set()
+    return {str(item).strip() for item in raw if isinstance(item, str) and str(item).strip()}
+
+
+def _normalize_rel_ref(raw: str) -> str:
+    return _strip_leading_dot_slash(raw.strip())
+
+
+def compute_node_spec_fingerprints(
+    root: Path,
+    spec_dir: str = "spec",
+    hazards_dir: Optional[str] = None,
+) -> Dict[str, str]:
+    """Compute deterministic per-node SHA-256 digests scoped to each node's spec subgraph.
+
+    Each node digest covers its `system_graph.json` definition + direct neighbor topology and
+    only the `CAP-*`, `DEC-*`, `HAZ-*`, `CONTRACT-*`, and schema files linked to that node.
+    Unparseable spec leaves are hashed into every node so malformed spec edits fail closed.
+    Returns `{}` when `system_graph.json` is missing, symlinked, or unreadable (fail closed).
+    """
+    root_res = Path(root).resolve()
+    try:
+        spec_path = resolve_inside_root(spec_dir, root_res, field="spec_dir", source="NodeSpecFingerprint")
+    except SpecGuardError as exc:
+        sys.stderr.write(f"WARNING: invalid spec_dir for per-node fingerprint ({exc})\n")
+        return {}
+    if _is_symlink_or_junction(spec_path) or not spec_path.is_dir():
+        return {}
+
+    arch_dir = spec_path / "architecture"
+    graph_path = arch_dir / "system_graph.json"
+    if (
+        _is_symlink_or_junction(arch_dir)
+        or _is_symlink_or_junction(graph_path)
+        or not graph_path.is_file()
+    ):
+        return {}
+    try:
+        graph_resolved = graph_path.resolve()
+        if not graph_resolved.is_relative_to(root_res):
+            return {}
+        graph_payload = json.loads(
+            graph_resolved.read_text(encoding="utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+        )
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"WARNING: unreadable system_graph.json for per-node fingerprint ({exc})\n")
+        return {}
+    if not isinstance(graph_payload, Mapping) or not isinstance(graph_payload.get("nodes"), list):
+        return {}
+
+    nodes_by_id: Dict[str, Mapping[str, Any]] = {}
+    for raw_node in graph_payload["nodes"]:
+        if not isinstance(raw_node, Mapping):
+            return {}
+        raw_id = raw_node.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return {}
+        nid = raw_id.strip()
+        if nid in nodes_by_id:
+            return {}
+        nodes_by_id[nid] = raw_node
+    if not nodes_by_id:
+        return {}
+
+    node_entries: Dict[str, Set[str]] = {nid: set() for nid in nodes_by_id}
+    node_caps: Dict[str, Set[str]] = {
+        nid: _collect_str_set(node.get("capabilities")) for nid, node in nodes_by_id.items()
+    }
+    node_decs: Dict[str, Set[str]] = {nid: set() for nid in nodes_by_id}
+    node_schema_refs: Dict[str, Set[str]] = {nid: set() for nid in nodes_by_id}
+    node_contract_refs: Dict[str, Set[str]] = {nid: set() for nid in nodes_by_id}
+    global_fallback_entries: Set[str] = set()
+
+    # 1. Capabilities (`spec/capabilities/**/*.md`)
+    cap_dir = spec_path / "capabilities"
+    cap_sigs: Dict[str, str] = {}
+    cap_decs: Dict[str, Set[str]] = {}
+    cap_schemas: Dict[str, Set[str]] = {}
+    cap_contracts: Dict[str, Set[str]] = {}
+    if not _is_symlink_or_junction(cap_dir) and cap_dir.is_dir():
+        for fp in sorted(cap_dir.rglob("*.md")):
+            if _is_symlink_or_junction(fp) or not fp.is_file():
+                continue
+            try:
+                rel, sig, raw = _hash_spec_file_signature(fp, root_res)
+                parsed = parse_yaml_subset_frontmatter(raw.decode("utf-8"), source=rel)
+            except (OSError, UnicodeDecodeError, ValueError, SpecGuardError):
+                try:
+                    _, sig, _ = _hash_spec_file_signature(fp, root_res)
+                    global_fallback_entries.add(sig)
+                except (OSError, ValueError):
+                    global_fallback_entries.add(f"unreadable:{fp.name}")
+                continue
+            fm = parsed.frontmatter
+            cid = str(fm.get("id") or fp.stem).strip()
+            owner_node = str(fm.get("owner_node") or "").strip()
+            cap_sigs[cid] = sig
+            cap_decs[cid] = _collect_str_set(fm.get("decisions")) | _collect_str_set(fm.get("retired_decisions"))
+            cap_schemas[cid] = {_normalize_rel_ref(s) for s in _collect_str_set(fm.get("schemas"))}
+            cap_contracts[cid] = {_normalize_rel_ref(c) for c in _collect_str_set(fm.get("contracts"))}
+            if owner_node in nodes_by_id:
+                node_caps[owner_node].add(cid)
+
+    for nid, cids in node_caps.items():
+        for cid in cids:
+            if cid in cap_sigs:
+                node_entries[nid].add(cap_sigs[cid])
+            node_decs[nid].update(cap_decs.get(cid, ()))
+            node_schema_refs[nid].update(cap_schemas.get(cid, ()))
+            node_contract_refs[nid].update(cap_contracts.get(cid, ()))
+
+    # 2. Hazards (`spec/hazards/**/*.md` + optional custom `hazards_dir/HAZ-*.md`)
+    hazard_files: List[Path] = []
+    seen_haz_resolved: Set[Path] = set()
+    spec_haz_dir = spec_path / "hazards"
+    if not _is_symlink_or_junction(spec_haz_dir) and spec_haz_dir.is_dir():
+        for fp in sorted(spec_haz_dir.rglob("*.md")):
+            if not _is_symlink_or_junction(fp) and fp.is_file():
+                res = fp.resolve()
+                if res not in seen_haz_resolved:
+                    seen_haz_resolved.add(res)
+                    hazard_files.append(fp)
+    if hazards_dir:
+        try:
+            custom_haz = resolve_inside_root(hazards_dir, root_res, field="hazards_dir", source="NodeSpecFingerprint")
+            if not _is_symlink_or_junction(custom_haz) and custom_haz.is_dir():
+                for fp in sorted(custom_haz.glob("HAZ-*.md")):
+                    if not _is_symlink_or_junction(fp) and fp.is_file():
+                        res = fp.resolve()
+                        if res not in seen_haz_resolved:
+                            seen_haz_resolved.add(res)
+                            hazard_files.append(fp)
+        except SpecGuardError as exc:
+            sys.stderr.write(f"WARNING: invalid hazards_dir for per-node fingerprint ({exc})\n")
+
+    for fp in hazard_files:
+        try:
+            rel, sig, raw = _hash_spec_file_signature(fp, root_res)
+            parsed = parse_yaml_subset_frontmatter(
+                raw.decode("utf-8"),
+                source=rel,
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+            )
+        except (OSError, UnicodeDecodeError, ValueError, SpecGuardError):
+            try:
+                _, sig, _ = _hash_spec_file_signature(fp, root_res)
+                global_fallback_entries.add(sig)
+            except (OSError, ValueError):
+                global_fallback_entries.add(f"unreadable:{fp.name}")
+            continue
+        fm = parsed.frontmatter
+        aff_nodes = _collect_str_set(fm.get("affected_nodes"))
+        haz_caps = _collect_str_set(fm.get("capabilities"))
+        mit_decs = _collect_str_set(fm.get("mitigated_by_decisions"))
+        mit_contracts = {_normalize_rel_ref(c) for c in _collect_str_set(fm.get("mitigating_contracts"))}
+        for nid in nodes_by_id:
+            if nid in aff_nodes or (haz_caps & node_caps[nid]):
+                node_entries[nid].add(sig)
+                node_decs[nid].update(mit_decs)
+                node_contract_refs[nid].update(mit_contracts)
+
+    # 3. Decisions (`spec/decisions/**/*.md`)
+    dec_dir = spec_path / "decisions"
+    if not _is_symlink_or_junction(dec_dir) and dec_dir.is_dir():
+        for fp in sorted(dec_dir.rglob("*.md")):
+            if _is_symlink_or_junction(fp) or not fp.is_file():
+                continue
+            try:
+                rel, sig, raw = _hash_spec_file_signature(fp, root_res)
+                parsed = parse_yaml_subset_frontmatter(
+                    raw.decode("utf-8"),
+                    source=rel,
+                    flat_mapping_keys=DEC_FLAT_MAPPING_KEYS,
+                    structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+                )
+            except (OSError, UnicodeDecodeError, ValueError, SpecGuardError):
+                try:
+                    _, sig, _ = _hash_spec_file_signature(fp, root_res)
+                    global_fallback_entries.add(sig)
+                except (OSError, ValueError):
+                    global_fallback_entries.add(f"unreadable:{fp.name}")
+                continue
+            fm = parsed.frontmatter
+            did = str(fm.get("id") or fp.stem).strip()
+            dec_caps = _collect_str_set(fm.get("capabilities"))
+            for nid in nodes_by_id:
+                if did in node_decs[nid] or (dec_caps & node_caps[nid]):
+                    node_entries[nid].add(sig)
+
+    # 4. Contracts (`spec/contracts/**/*`) — supports both plain Markdown and YAML-governed contracts
+    contracts_dir = spec_path / "contracts"
+    if not _is_symlink_or_junction(contracts_dir) and contracts_dir.is_dir():
+        for fp in sorted(contracts_dir.rglob("*")):
+            if _is_symlink_or_junction(fp) or not fp.is_file():
+                continue
+            try:
+                rel, sig, raw = _hash_spec_file_signature(fp, root_res)
+            except (OSError, ValueError):
+                global_fallback_entries.add(f"unreadable:{fp.name}")
+                continue
+            gov_nodes: Set[str] = set()
+            gov_schemas: Set[str] = set()
+            gov_id = ""
+            if fp.suffix.lower() == ".md":
+                text = raw.decode("utf-8", errors="replace")
+                if text.lstrip("\ufeff").startswith("---"):
+                    try:
+                        parsed = parse_yaml_subset_frontmatter(text, source=rel)
+                        fm = parsed.frontmatter
+                        gov_id = str(fm.get("id") or "").strip()
+                        prod = str(fm.get("producer_node") or "").strip()
+                        if prod:
+                            gov_nodes.add(prod)
+                        gov_nodes.update(_collect_str_set(fm.get("consumer_nodes")))
+                        gov_nodes.update(_collect_str_set(fm.get("forbidden_consumers")))
+                        for s_key in ("schema", "schema_path"):
+                            sv = fm.get(s_key)
+                            if isinstance(sv, str) and sv.strip():
+                                gov_schemas.add(_normalize_rel_ref(sv))
+                        gov_schemas.update(_normalize_rel_ref(s) for s in _collect_str_set(fm.get("schemas")))
+                    except SpecGuardError:
+                        global_fallback_entries.add(sig)
+                        continue
+            norm_rel = _normalize_rel_ref(rel)
+            stem = fp.stem
+            name = fp.name
+            for nid in nodes_by_id:
+                refs = node_contract_refs[nid]
+                ref_match = (
+                    norm_rel in refs
+                    or name in refs
+                    or stem in refs
+                    or (bool(gov_id) and gov_id in refs)
+                )
+                if ref_match or nid in gov_nodes:
+                    node_entries[nid].add(sig)
+                    node_schema_refs[nid].update(gov_schemas)
+
+    # 5. Schemas (`spec/schemas/**/*`)
+    schemas_dir = spec_path / "schemas"
+    if not _is_symlink_or_junction(schemas_dir) and schemas_dir.is_dir():
+        for fp in sorted(schemas_dir.rglob("*")):
+            if _is_symlink_or_junction(fp) or not fp.is_file():
+                continue
+            try:
+                rel, sig, _raw = _hash_spec_file_signature(fp, root_res)
+            except (OSError, ValueError):
+                global_fallback_entries.add(f"unreadable:{fp.name}")
+                continue
+            norm_rel = _normalize_rel_ref(rel)
+            for nid in nodes_by_id:
+                if norm_rel in node_schema_refs[nid] or fp.name in node_schema_refs[nid]:
+                    node_entries[nid].add(sig)
+
+    # 6. Combine each node's canonical system_graph.json slice + neighbor topology + linked spec leaves
+    out: Dict[str, str] = {}
+    sorted_global_fallback = sorted(global_fallback_entries)
+    for nid, node in sorted(nodes_by_id.items()):
+        depends_on = sorted(_collect_str_set(node.get("depends_on")))
+        forbidden_deps = sorted(_collect_str_set(node.get("forbidden_deps")))
+        graph_slice = {
+            "node": node,
+            "depends_on_globs": {
+                dep: nodes_by_id[dep].get("module_globs") if dep in nodes_by_id else None
+                for dep in depends_on
+            },
+            "forbidden_deps_globs": {
+                fdep: nodes_by_id[fdep].get("module_globs") if fdep in nodes_by_id else None
+                for fdep in forbidden_deps
+            },
+            "dependent_nodes": {
+                oid: onode.get("module_globs")
+                for oid, onode in sorted(nodes_by_id.items())
+                if oid != nid and nid in _collect_str_set(onode.get("depends_on"))
+            },
+            "forbidden_by": {
+                oid: onode.get("module_globs")
+                for oid, onode in sorted(nodes_by_id.items())
+                if nid in _collect_str_set(onode.get("forbidden_deps"))
+            },
+        }
+        payload_parts = [
+            "graph:" + json.dumps(graph_slice, sort_keys=True, separators=(",", ":"), allow_nan=False),
+            *sorted(node_entries[nid]),
+            *sorted_global_fallback,
+        ]
+        out[nid] = hashlib.sha256("\n".join(payload_parts).encode("utf-8")).hexdigest()
+    return out
+
+
+def compute_path_receipt_digest(
+    matched_nodes: Sequence[str],
+    node_fingerprints: Mapping[str, str],
+    fallback_fingerprint: str,
+) -> str:
+    """Compute a deterministic digest for a source path from its owning node fingerprints."""
+    uniq = sorted({str(n).strip() for n in matched_nodes if isinstance(n, str) and str(n).strip()})
+    if not uniq or not all(nid in node_fingerprints for nid in uniq):
+        return fallback_fingerprint
+    if len(uniq) == 1:
+        return node_fingerprints[uniq[0]]
+    joined = "\n".join(f"{nid}={node_fingerprints[nid]}" for nid in uniq)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
 def build_reopen_triggers_from_validated(
@@ -846,61 +1165,147 @@ def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
         yield
 
 
-def load_context_receipts_unlocked(
+def _load_context_receipts_raw_unlocked(
     receipt_path: Path,
     expected_fingerprint: str,
-) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Read `(paths_map, nodes_map)` without acquiring the advisory lock (caller holds lock or read-only)."""
+    *,
+    node_fingerprints: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, List[str]]]:
+    """Read `(paths_map, nodes_map, path_nodes_map)` without acquiring the advisory lock."""
     if _is_symlink_or_junction(receipt_path) or _is_symlink_or_junction(receipt_path.parent):
-        return {}, {}
+        return {}, {}, {}
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(str(receipt_path), flags)
     except FileNotFoundError:
-        return {}, {}
+        return {}, {}, {}
     except OSError as exc:
         sys.stderr.write(f"WARNING: ignoring unreadable context receipt {receipt_path}: {exc}\n")
-        return {}, {}
+        return {}, {}, {}
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             os.close(fd)
-            return {}, {}
+            return {}, {}, {}
         with os.fdopen(fd, "rb") as fh:
             raw_bytes = fh.read()
         doc = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"WARNING: ignoring corrupt context receipt {receipt_path}: {exc}\n")
-        return {}, {}
-    if not isinstance(doc, Mapping) or doc.get("spec_fingerprint") != expected_fingerprint:
-        return {}, {}
-    paths_out: Dict[str, str] = {}
+        return {}, {}, {}
+    if not isinstance(doc, Mapping):
+        return {}, {}, {}
+
+    schema_ver = doc.get("schema_version", 1)
+    is_v2 = isinstance(schema_ver, int) and not isinstance(schema_ver, bool) and schema_ver >= 2
+    doc_global_fp = doc.get("spec_fingerprint")
     raw_paths = doc.get("paths")
-    if isinstance(raw_paths, Mapping):
-        for k, v in raw_paths.items():
-            if isinstance(k, str) and k.strip() and isinstance(v, str) and v == expected_fingerprint:
-                paths_out[k.strip().replace("\\", "/")] = v
-    nodes_out: Dict[str, str] = {}
     raw_nodes = doc.get("nodes")
+    raw_path_nodes = doc.get("path_nodes")
+
+    paths_out: Dict[str, str] = {}
+    nodes_out: Dict[str, str] = {}
+    path_nodes_out: Dict[str, List[str]] = {}
+
+    if node_fingerprints is None:
+        if doc_global_fp != expected_fingerprint:
+            return {}, {}, {}
+        if isinstance(raw_paths, Mapping):
+            for k, v in raw_paths.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                    if is_v2 or v == expected_fingerprint:
+                        paths_out[k.strip().replace("\\", "/")] = v
+        if isinstance(raw_nodes, Mapping):
+            for k, v in raw_nodes.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                    if is_v2 or v == expected_fingerprint:
+                        nodes_out[k.strip()] = v
+        if isinstance(raw_path_nodes, Mapping):
+            for k, v in raw_path_nodes.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, list):
+                    norm_k = k.strip().replace("\\", "/")
+                    if norm_k in paths_out:
+                        cleaned_n = sorted({str(n).strip() for n in v if isinstance(n, str) and str(n).strip()})
+                        if cleaned_n:
+                            path_nodes_out[norm_k] = cleaned_n
+        return paths_out, nodes_out, path_nodes_out
+
+    # Per-node scoped validation
+    if not is_v2:
+        # Legacy v1 receipt: valid only when the global spec fingerprint still matches
+        if doc_global_fp != expected_fingerprint:
+            return {}, {}, {}
+        if isinstance(raw_paths, Mapping):
+            for k, v in raw_paths.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v == expected_fingerprint:
+                    paths_out[k.strip().replace("\\", "/")] = v
+        if isinstance(raw_nodes, Mapping):
+            for k, v in raw_nodes.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v == expected_fingerprint:
+                    nid = k.strip()
+                    nodes_out[nid] = node_fingerprints.get(nid, v)
+        return paths_out, nodes_out, path_nodes_out
+
+    # Schema v2 receipt: validate each node independently against its per-node digest
     if isinstance(raw_nodes, Mapping):
         for k, v in raw_nodes.items():
-            if isinstance(k, str) and k.strip() and isinstance(v, str) and v == expected_fingerprint:
-                nodes_out[k.strip()] = v
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                nid = k.strip()
+                exp_node_fp = node_fingerprints.get(nid)
+                if exp_node_fp is not None and v == exp_node_fp:
+                    nodes_out[nid] = v
+    if isinstance(raw_paths, Mapping):
+        pnodes_map = raw_path_nodes if isinstance(raw_path_nodes, Mapping) else {}
+        for k, v in raw_paths.items():
+            if not (isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()):
+                continue
+            norm_k = k.strip().replace("\\", "/")
+            raw_owners = pnodes_map.get(norm_k)
+            if isinstance(raw_owners, list):
+                owners = sorted({str(n).strip() for n in raw_owners if isinstance(n, str) and str(n).strip()})
+                if owners and all(n in node_fingerprints for n in owners):
+                    exp_path_fp = compute_path_receipt_digest(owners, node_fingerprints, expected_fingerprint)
+                    if v == exp_path_fp:
+                        paths_out[norm_k] = v
+                        path_nodes_out[norm_k] = owners
+            elif doc_global_fp == expected_fingerprint and v == expected_fingerprint:
+                paths_out[norm_k] = v
+    return paths_out, nodes_out, path_nodes_out
+
+
+def load_context_receipts_unlocked(
+    receipt_path: Path,
+    expected_fingerprint: str,
+    *,
+    node_fingerprints: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Read `(paths_map, nodes_map)` without acquiring the advisory lock (caller holds lock or read-only)."""
+    paths_out, nodes_out, _ = _load_context_receipts_raw_unlocked(
+        receipt_path,
+        expected_fingerprint,
+        node_fingerprints=node_fingerprints,
+    )
     return paths_out, nodes_out
 
 
 def load_context_receipts(
     receipt_path: Path,
     expected_fingerprint: str,
+    *,
+    node_fingerprints: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Load `(paths_map, nodes_map)` from a context receipt file for `expected_fingerprint`."""
+    """Load `(paths_map, nodes_map)` from a context receipt file for `expected_fingerprint` / `node_fingerprints`."""
     if _is_symlink_or_junction(receipt_path) or _is_symlink_or_junction(receipt_path.parent):
         return {}, {}
     if not receipt_path.exists():
         return {}, {}
     try:
         with _lock_receipt_file(receipt_path):
-            return load_context_receipts_unlocked(receipt_path, expected_fingerprint)
+            return load_context_receipts_unlocked(
+                receipt_path,
+                expected_fingerprint,
+                node_fingerprints=node_fingerprints,
+            )
     except OSError as exc:
         sys.stderr.write(f"WARNING: ignoring unreadable context receipt {receipt_path}: {exc}\n")
         return {}, {}
@@ -912,6 +1317,8 @@ def save_context_receipts_unlocked(
     *,
     paths: Sequence[str] = (),
     nodes: Sequence[str] = (),
+    node_fingerprints: Optional[Mapping[str, str]] = None,
+    path_nodes: Optional[Mapping[str, Sequence[str]]] = None,
 ) -> None:
     """Atomically read-merge-write context receipts while caller already holds `lock_receipt_file_with_contention`."""
     if _is_symlink_or_junction(receipt_path) or _is_symlink_or_junction(receipt_path.parent):
@@ -920,17 +1327,46 @@ def save_context_receipts_unlocked(
     norm_nodes = [str(n).strip() for n in nodes if isinstance(n, str) and str(n).strip()]
     if not norm_paths and not norm_nodes:
         return
-    paths_map, nodes_map = load_context_receipts_unlocked(receipt_path, fingerprint)
-    for p in norm_paths:
-        paths_map[p] = fingerprint
-    for n in norm_nodes:
-        nodes_map[n] = fingerprint
-    doc: Dict[str, Any] = {
-        "schema_version": 1,
-        "spec_fingerprint": fingerprint,
-        "paths": paths_map,
-        "nodes": nodes_map,
-    }
+    paths_map, nodes_map, existing_path_nodes = _load_context_receipts_raw_unlocked(
+        receipt_path,
+        fingerprint,
+        node_fingerprints=node_fingerprints,
+    )
+    if node_fingerprints is not None:
+        norm_pnodes_in: Dict[str, List[str]] = {}
+        if path_nodes:
+            for raw_p, raw_ns in path_nodes.items():
+                if isinstance(raw_p, str) and raw_p.strip():
+                    cleaned_ns = sorted({str(n).strip() for n in raw_ns if isinstance(n, str) and str(n).strip()})
+                    if cleaned_ns:
+                        norm_pnodes_in[raw_p.strip().replace("\\", "/")] = cleaned_ns
+        for p in norm_paths:
+            owners = norm_pnodes_in.get(p) or existing_path_nodes.get(p)
+            if owners and all(n in node_fingerprints for n in owners):
+                paths_map[p] = compute_path_receipt_digest(owners, node_fingerprints, fingerprint)
+                existing_path_nodes[p] = owners
+            else:
+                paths_map[p] = fingerprint
+        for n in norm_nodes:
+            nodes_map[n] = node_fingerprints.get(n, fingerprint)
+        doc: Dict[str, Any] = {
+            "schema_version": 2,
+            "spec_fingerprint": fingerprint,
+            "paths": paths_map,
+            "nodes": nodes_map,
+            "path_nodes": {p: existing_path_nodes[p] for p in sorted(existing_path_nodes) if p in paths_map},
+        }
+    else:
+        for p in norm_paths:
+            paths_map[p] = fingerprint
+        for n in norm_nodes:
+            nodes_map[n] = fingerprint
+        doc = {
+            "schema_version": 1,
+            "spec_fingerprint": fingerprint,
+            "paths": paths_map,
+            "nodes": nodes_map,
+        }
     payload = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode("utf-8")
     tmp = receipt_path.with_name(
         f"{receipt_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
@@ -972,6 +1408,8 @@ def merge_and_save_context_receipts(
     *,
     paths: Sequence[str] = (),
     nodes: Sequence[str] = (),
+    node_fingerprints: Optional[Mapping[str, str]] = None,
+    path_nodes: Optional[Mapping[str, Sequence[str]]] = None,
 ) -> None:
     """Atomically read-merge-write path and node context receipts under an advisory file lock."""
     if _is_symlink_or_junction(receipt_path) or _is_symlink_or_junction(receipt_path.parent):
@@ -988,6 +1426,8 @@ def merge_and_save_context_receipts(
                 fingerprint,
                 paths=norm_paths,
                 nodes=norm_nodes,
+                node_fingerprints=node_fingerprints,
+                path_nodes=path_nodes,
             )
     except OSError as exc:
         sys.stderr.write(f"WARNING: failed saving context receipt {receipt_path}: {exc}\n")
@@ -1041,25 +1481,31 @@ def record_cli_context_receipts(
     if _is_symlink_or_junction(receipt_path):
         return
     fingerprint = compute_spec_fingerprint(root, spec_dir=spec_dir, hazards_dir=hazards_dir)
+    node_fingerprints = compute_node_spec_fingerprints(root, spec_dir=spec_dir, hazards_dir=hazards_dir)
     cli_paths: List[str] = []
     cli_nodes: List[str] = []
+    cli_path_nodes: Dict[str, List[str]] = {}
     for entry in ctx.get("targets") or ():
         if not isinstance(entry, Mapping):
             continue
         matched_by = entry.get("matched_by")
+        entry_matches = [str(nid).strip() for nid in (entry.get("matches") or ()) if isinstance(nid, str) and nid.strip()]
         # Only cache paths/nodes when the query resolved a mapped module or full node slice.
         if matched_by == "module_glob":
             norm = entry.get("normalized") or entry.get("target")
             if isinstance(norm, str) and norm.strip():
-                cli_paths.append(norm.strip().replace("\\", "/"))
+                norm_p = norm.strip().replace("\\", "/")
+                cli_paths.append(norm_p)
+                if entry_matches:
+                    cli_path_nodes[norm_p] = sorted(set(entry_matches))
         if matched_by in ("node_id", "module_glob"):
-            for nid in entry.get("matches") or ():
-                if isinstance(nid, str) and nid.strip():
-                    cli_nodes.append(nid.strip())
+            cli_nodes.extend(entry_matches)
     merge_and_save_context_receipts(
         receipt_path,
         fingerprint,
         paths=cli_paths,
         nodes=cli_nodes,
+        node_fingerprints=node_fingerprints or None,
+        path_nodes=cli_path_nodes or None,
     )
 

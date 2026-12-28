@@ -140,6 +140,7 @@ from sdid._spec_brownfield import (
 )
 from sdid._spec_decision_meta import (
     build_reopen_triggers_from_validated,
+    compute_node_spec_fingerprints as compute_node_spec_fingerprints,
     compute_spec_fingerprint as compute_spec_fingerprint,
     record_cli_context_receipts as _record_cli_context_receipts,
     render_reopen_triggers_markdown,
@@ -971,10 +972,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--context-for",
-        action="append",
+        action="extend",
+        nargs="+",
         default=[],
         metavar="PATH_OR_ID",
-        help="Return minimal SDID subgraph (nodes, capabilities, decisions, anti_specs, open_questions, forbidden_deps) relevant to a file path, node ID, CAP ID, or DEC ID (repeatable)",
+        help="Return minimal SDID subgraph (nodes, capabilities, decisions, anti_specs, open_questions, forbidden_deps) relevant to one or more file paths, node IDs, CAP IDs, or DEC IDs (repeatable)",
     )
     parser.add_argument(
         "--include-bodies",

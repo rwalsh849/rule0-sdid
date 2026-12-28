@@ -19,13 +19,14 @@ from sdid._spec_decision_meta import (
     merge_and_save_context_receipts,
     save_context_receipts_unlocked,
 )
+from sdid._spec_gaps import _extract_context_for_targets_from_command
 from sdid.config import load_config
 from sdid.rule0_plugin import (
     SdidPlugin,
     evaluate_pre_edit_context_gate,
     evaluate_read_prewarm_context,
 )
-from sdid.spec import compute_spec_fingerprint
+from sdid.spec import compute_node_spec_fingerprints, compute_spec_fingerprint
 from sdid.spec import main as spec_main
 
 
@@ -872,6 +873,497 @@ class TestPreEditContextReceipts(unittest.TestCase):
             self.assertIsNotNone(broken_edit)
             assert broken_edit is not None
             self.assertIn("[SpecPreEditContext] Spec validation failed", broken_edit)
+
+    def test_per_node_receipt_invalidation_and_batch_cli_prewarm_dual_profile(self) -> None:
+        """Issue #93: mutating spec/ leaves for Node A invalidates only Node A while keeping Node B warm."""
+        profiles = [
+            (
+                "profile_a",
+                ["src"],
+                "auth_core",
+                "billing_core",
+                "src/auth/*.py",
+                "src/billing/*.py",
+                "src/shared/*.py",
+                "src/auth/login.py",
+                "src/auth/tokens.py",
+                "src/billing/invoice.py",
+                "src/billing/tax.py",
+                "src/shared/bridge.py",
+            ),
+            (
+                "profile_b",
+                ["backend", "frontend"],
+                "backend_auth",
+                "frontend_ui",
+                "backend/auth/*.py",
+                "frontend/ui/*.ts",
+                "backend/shared/*.py",
+                "backend/auth/login.py",
+                "backend/auth/tokens.py",
+                "frontend/ui/panel.ts",
+                "frontend/ui/chart.ts",
+                "backend/shared/bridge.py",
+            ),
+        ]
+
+        for (
+            label,
+            src_dirs,
+            node_a,
+            node_b,
+            glob_a,
+            glob_b,
+            glob_shared,
+            file_a1,
+            file_a2,
+            file_b1,
+            file_b2,
+            file_shared,
+        ) in profiles:
+            with self.subTest(profile=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                art_dir = Path(tmp) / "artifacts"
+                art_dir.mkdir(parents=True, exist_ok=True)
+                _build_fixture_repo(
+                    root,
+                    strict_src_dirs=src_dirs,
+                    nodes=[
+                        {
+                            "id": node_a,
+                            "tier": "domain",
+                            "description": "Node A",
+                            "module_globs": [glob_a, glob_shared],
+                            "capabilities": ["CAP-001"],
+                            "depends_on": [],
+                            "forbidden_deps": [],
+                        },
+                        {
+                            "id": node_b,
+                            "tier": "domain",
+                            "description": "Node B",
+                            "module_globs": [glob_b, glob_shared],
+                            "capabilities": ["CAP-002"],
+                            "depends_on": [],
+                            "forbidden_deps": [],
+                        },
+                    ],
+                    caps=[
+                        {"id": "CAP-001", "owner_node": node_a, "title": "Cap A"},
+                        {"id": "CAP-002", "owner_node": node_b, "title": "Cap B"},
+                    ],
+                )
+                # Wire DEC, CONTRACT, HAZ, and schemas exclusively to CAP-001 (Node A), plus one shared schema
+                _write_file(
+                    root / "spec" / "schemas" / "a_only.schema.json",
+                    json.dumps({"type": "object", "title": "A", "properties": {"id": {"type": "string"}}}),
+                )
+                _write_file(
+                    root / "spec" / "schemas" / "shared.schema.json",
+                    json.dumps({"type": "object", "title": "Shared", "properties": {"id": {"type": "string"}}}),
+                )
+                _write_file(root / "spec" / "contracts" / "CONTRACT-001-auth.md", "# Auth Contract\n\nUnit: seconds.\n")
+                _write_file(
+                    root / "spec" / "decisions" / "DEC-001.md",
+                    (
+                        "---\n"
+                        "id: DEC-001\n"
+                        'title: "Auth Decision"\n'
+                        "status: accepted\n"
+                        "capabilities: [CAP-001]\n"
+                        "anti_specs: []\n"
+                        "open_questions: []\n"
+                        'reopen_triggers: ["Auth protocol changes"]\n'
+                        "evidence_refs: [issue:1]\n"
+                        "source_issues: []\n"
+                        "source_prs: []\n"
+                        "---\n\n"
+                        "## Context & Evidence\nAuth decision context.\n\n"
+                        "## Decision\nUse signed tokens.\n\n"
+                        "## Anti-Specs (Do Not Rebuild)\n- Never skip verification.\n"
+                    ),
+                )
+                _write_file(
+                    root / "spec" / "hazards" / "HAZ-001.md",
+                    (
+                        "---\n"
+                        "id: HAZ-001\n"
+                        'title: "Auth Hazard"\n'
+                        "severity: high\n"
+                        "status: open\n"
+                        'tracking_issues: ["#1"]\n'
+                        f"affected_nodes: [{node_a}]\n"
+                        "capabilities: [CAP-001]\n"
+                        "mitigated_by_decisions: [DEC-001]\n"
+                        "mitigating_contracts: [spec/contracts/CONTRACT-001-auth.md]\n"
+                        "verification_tests: []\n"
+                        'reopen_triggers: ["Token lifetime policy changes"]\n'
+                        "---\n\n"
+                        "## Hazard\nToken expiry.\n"
+                    ),
+                )
+                # Update CAP-001 & CAP-002 frontmatter to link schemas/decisions/contracts
+                _write_file(
+                    root / "spec" / "capabilities" / "CAP-001.md",
+                    (
+                        "---\n"
+                        "id: CAP-001\n"
+                        'title: "Cap A"\n'
+                        "status: implemented\n"
+                        f"owner_node: {node_a}\n"
+                        "tier: domain\n"
+                        "schemas: [spec/schemas/a_only.schema.json, spec/schemas/shared.schema.json]\n"
+                        "decisions: [DEC-001]\n"
+                        "contracts: [spec/contracts/CONTRACT-001-auth.md]\n"
+                        "source_issues: []\n"
+                        "source_prs: []\n"
+                        "---\n\n"
+                        "## Purpose & Behavior\nCap A.\n\n"
+                        "## Fail-Closed Invariants\n- Fail closed.\n\n"
+                        "## Abstract Operator Affordances\n- None.\n"
+                    ),
+                )
+                _write_file(
+                    root / "spec" / "capabilities" / "CAP-002.md",
+                    (
+                        "---\n"
+                        "id: CAP-002\n"
+                        'title: "Cap B"\n'
+                        "status: implemented\n"
+                        f"owner_node: {node_b}\n"
+                        "tier: domain\n"
+                        "schemas: [spec/schemas/shared.schema.json]\n"
+                        "decisions: []\n"
+                        "contracts: []\n"
+                        "source_issues: []\n"
+                        "source_prs: []\n"
+                        "---\n\n"
+                        "## Purpose & Behavior\nCap B.\n\n"
+                        "## Fail-Closed Invariants\n- Fail closed.\n\n"
+                        "## Abstract Operator Affordances\n- None.\n"
+                    ),
+                )
+                for rel in (file_a1, file_a2, file_b1, file_b2, file_shared):
+                    _write_file(root / rel, "x = 1\n")
+
+                cfg = load_config(root)
+
+                def _edit(rel: str, conv: str = "conv-per-node", adir: Path | None = art_dir) -> str | None:
+                    payload: dict[str, object] = {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv,
+                        "toolCall": {"name": "edit_file", "args": {"Path": rel}},
+                    }
+                    if adir is not None:
+                        payload["artifactDirectoryPath"] = str(adir)
+                    return evaluate_pre_edit_context_gate(
+                        payload,
+                        repo_root=root,
+                        hook_root=root,
+                        config=cfg,
+                        cmd_worktree=root,
+                    )
+
+                # 1. Warm both Node A and Node B in session; verify batch --context-for tip is surfaced
+                deny_a = _edit(file_a1)
+                self.assertIsNotNone(deny_a)
+                assert deny_a is not None
+                self.assertIn("[SpecPreEditContext]", deny_a)
+                self.assertIn("sdid spec --repo-root . --context-for <path1> <path2> ...", deny_a)
+                deny_b = _edit(file_b1)
+                self.assertIsNotNone(deny_b)
+                self.assertIsNone(_edit(file_a2))
+                self.assertIsNone(_edit(file_b2))
+                self.assertIsNone(_edit(file_shared))
+
+                # 2. Mutating CAP-001 (linked only to Node A) invalidates Node A & shared file,
+                #    while keeping Node B warm (even AFTER Node A re-warms and rewrites receipt JSON!)
+                cap_a = root / "spec" / "capabilities" / "CAP-001.md"
+                cap_a.write_text(cap_a.read_text(encoding="utf-8") + "\n- Extra note.\n", encoding="utf-8")
+                self.assertIsNone(_edit(file_b1))
+                self.assertIsNone(_edit(file_b2))
+                self.assertIsNotNone(_edit(file_shared))  # multi-owner file depends on Node A too
+                self.assertIsNone(_edit(file_a1))  # re-warmed via shared edit above
+                self.assertIsNone(_edit(file_b1))  # Node B STILL warm after receipt rewrite!
+
+                # 3. Mutating DEC-001, CONTRACT-001-auth.md, HAZ-001, and a_only.schema.json (all Node A only)
+                #    each invalidates Node A while leaving Node B warm
+                for rel_leaf, extra in (
+                    ("spec/decisions/DEC-001.md", "\nExtra rationale.\n"),
+                    ("spec/contracts/CONTRACT-001-auth.md", "\nUnit: milliseconds.\n"),
+                    ("spec/hazards/HAZ-001.md", "\nExtra mitigation.\n"),
+                    ("spec/schemas/a_only.schema.json", " "),
+                ):
+                    before_fps = compute_node_spec_fingerprints(root, spec_dir="spec")
+                    leaf = root / rel_leaf
+                    leaf.write_text(leaf.read_text(encoding="utf-8") + extra, encoding="utf-8")
+                    after_fps = compute_node_spec_fingerprints(root, spec_dir="spec")
+                    self.assertNotEqual(before_fps[node_a], after_fps[node_a], f"{rel_leaf} must invalidate {node_a}")
+                    self.assertEqual(before_fps[node_b], after_fps[node_b], f"{rel_leaf} must NOT invalidate {node_b}")
+                    self.assertIsNone(_edit(file_b2), f"Node B unexpectedly invalidated by {rel_leaf}")
+                    self.assertIsNotNone(_edit(file_a1), f"Node A failed to invalidate on {rel_leaf}")
+                    self.assertIsNone(_edit(file_a2))
+                    self.assertIsNone(_edit(file_b1))
+
+                # 4. Mutating system_graph.json ONLY for Node A invalidates Node A while preserving Node B
+                graph_fp = root / "spec" / "architecture" / "system_graph.json"
+                graph_doc = json.loads(graph_fp.read_text(encoding="utf-8"))
+                graph_doc["nodes"][0]["purpose"] = "Updated Node A purpose"
+                graph_fp.write_text(json.dumps(graph_doc, indent=2), encoding="utf-8")
+                self.assertIsNone(_edit(file_b1))
+                self.assertIsNotNone(_edit(file_a1))
+                self.assertIsNone(_edit(file_a1))
+                self.assertIsNone(_edit(file_b2))
+
+                # 5. Mutating a SHARED schema linked to BOTH nodes invalidates BOTH Node A and Node B fail-closed
+                shared_schema = root / "spec" / "schemas" / "shared.schema.json"
+                shared_schema.write_text(
+                    json.dumps({"type": "object", "title": "Shared v2", "properties": {"id": {"type": "string"}}}),
+                    encoding="utf-8",
+                )
+                self.assertIsNotNone(_edit(file_a1))
+                self.assertIsNotNone(_edit(file_b1))
+
+                # 6. Multi-path CLI pre-warming (`--context-for <path1> <path2>`) warms BOTH nodes in one call,
+                #    and subsequent edits to Node A's contract keep Node B's CLI receipt warm!
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = spec_main(["--repo-root", str(root), "--context-for", file_a1, file_b1, "--json"])
+                self.assertEqual(rc, 0)
+                self.assertIsNone(_edit(file_a2, conv="conv-cli-batch", adir=None))
+                self.assertIsNone(_edit(file_b2, conv="conv-cli-batch", adir=None))
+                contract_a = root / "spec" / "contracts" / "CONTRACT-001-auth.md"
+                contract_a.write_text(contract_a.read_text(encoding="utf-8") + "\nUnit: us.\n", encoding="utf-8")
+                self.assertIsNone(_edit(file_b2, conv="conv-cli-batch", adir=None))
+                self.assertIsNotNone(_edit(file_a2, conv="conv-cli-batch", adir=None))
+
+                # 7. Corrupting frontmatter in CAP-001 fails closed across ALL nodes (including Node B)
+                cap_a.write_text("---\n: invalid: yaml: [\n---\n", encoding="utf-8")
+                self.assertIsNotNone(_edit(file_b1, conv="conv-per-node", adir=art_dir))
+
+    def test_negative_per_node_digest_edge_cases_sim_coverage_contracts_symlinks_v1_upgrade_and_gap_extractor(self) -> None:
+        """Issue #93 Mode B hardening: HAZ sim_coverage, governed contracts, corrupt/symlinked graph, v1->v2 upgrade, batch gap hook."""
+        # 1. Batch --context-for shell extractor preserves ALL multi-path targets (prevents spec-gap telemetry under-counting)
+        extracted = _extract_context_for_targets_from_command(
+            "sdid spec --repo-root . --context-for src/auth/login.py src/billing/invoice.py --json"
+        )
+        self.assertEqual(extracted, ["src/auth/login.py", "src/billing/invoice.py"])
+        extracted_rep = _extract_context_for_targets_from_command(
+            "sdid spec --context-for src/a.py --context-for=src/b.py --reopen-triggers"
+        )
+        self.assertEqual(extracted_rep, ["src/a.py", "src/b.py"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            art_dir = Path(tmp) / "artifacts"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            _build_fixture_repo(
+                root,
+                strict_src_dirs=["src"],
+                nodes=[
+                    {
+                        "id": "node_a",
+                        "tier": "domain",
+                        "description": "Node A",
+                        "module_globs": ["src/a/*.py"],
+                        "capabilities": ["CAP-001"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                    {
+                        "id": "node_b",
+                        "tier": "domain",
+                        "description": "Node B",
+                        "module_globs": ["src/b/*.py"],
+                        "capabilities": ["CAP-002"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                    {
+                        "id": "node_c",
+                        "tier": "domain",
+                        "description": "Node C",
+                        "module_globs": ["src/c/*.py"],
+                        "capabilities": ["CAP-003"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                ],
+                caps=[
+                    {"id": "CAP-001", "owner_node": "node_a", "title": "Cap A"},
+                    {"id": "CAP-002", "owner_node": "node_b", "title": "Cap B"},
+                    {"id": "CAP-003", "owner_node": "node_c", "title": "Cap C"},
+                ],
+            )
+            _write_file(
+                root / "spec" / "schemas" / "gov.schema.json",
+                json.dumps({"type": "object", "title": "Gov", "properties": {"id": {"type": "string"}}}),
+            )
+            _write_file(
+                root / "spec" / "contracts" / "CONTRACT-001-gov.md",
+                (
+                    "---\n"
+                    "id: CONTRACT-001-gov\n"
+                    'title: "A to B Contract"\n'
+                    "version: 1.0.0\n"
+                    "status: active\n"
+                    "compatibility: backward_compatible\n"
+                    "producer_node: node_a\n"
+                    "consumer_nodes: [node_b]\n"
+                    "schemas: [spec/schemas/gov.schema.json]\n"
+                    "---\n\n"
+                    "## Contract\nPayload contract.\n"
+                ),
+            )
+            _write_file(
+                root / "spec" / "contracts" / "CONTRACT-002-haz.md",
+                "# Hazard Mitigating Contract\n\nInitial.\n",
+            )
+            _write_file(
+                root / "spec" / "hazards" / "HAZ-001.md",
+                (
+                    "---\n"
+                    "id: HAZ-001\n"
+                    'title: "Sim-covered Hazard"\n'
+                    "severity: high\n"
+                    "status: open\n"
+                    'tracking_issues: ["#1"]\n'
+                    "affected_nodes: [node_a]\n"
+                    "capabilities: [CAP-001]\n"
+                    "mitigated_by_decisions: []\n"
+                    "mitigating_contracts: [spec/contracts/CONTRACT-002-haz.md]\n"
+                    "verification_tests: []\n"
+                    'reopen_triggers: ["Physics changes"]\n'
+                    "sim_coverage:\n"
+                    "  mode: hw_only_not_sim_modelable\n"
+                    '  hw_gate_refs: ["issue:1"]\n'
+                    "---\n\n"
+                    "## Hazard\nSim-covered hazard.\n"
+                ),
+            )
+            for rel in ("src/a/one.py", "src/b/one.py", "src/c/one.py"):
+                _write_file(root / rel, "x = 1\n")
+
+            cfg = load_config(root)
+
+            def _edit(rel: str, conv: str = "conv-edge", adir: Path = art_dir) -> str | None:
+                return evaluate_pre_edit_context_gate(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv,
+                        "artifactDirectoryPath": str(adir),
+                        "toolCall": {"name": "edit_file", "args": {"Path": rel}},
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                )
+
+            # 2. HAZ-*.md with nested sim_coverage parses cleanly: mutating its mitigating contract invalidates
+            #    node_a ONLY, leaving node_b and node_c warm!
+            fps_before = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertEqual(set(fps_before.keys()), {"node_a", "node_b", "node_c"})
+            haz_ctr = root / "spec" / "contracts" / "CONTRACT-002-haz.md"
+            haz_ctr.write_text(haz_ctr.read_text(encoding="utf-8") + "\nUpdated.\n", encoding="utf-8")
+            fps_after_haz = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertNotEqual(fps_before["node_a"], fps_after_haz["node_a"])
+            self.assertEqual(fps_before["node_b"], fps_after_haz["node_b"])
+            self.assertEqual(fps_before["node_c"], fps_after_haz["node_c"])
+
+            # 3. Governed YAML CONTRACT-001 (producer=node_a, consumer=node_b) & its schema invalidate
+            #    node_a + node_b while leaving unrelated node_c untouched
+            gov_ctr = root / "spec" / "contracts" / "CONTRACT-001-gov.md"
+            gov_ctr.write_text(gov_ctr.read_text(encoding="utf-8") + "\nField note.\n", encoding="utf-8")
+            fps_after_gov = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertNotEqual(fps_after_haz["node_a"], fps_after_gov["node_a"])
+            self.assertNotEqual(fps_after_haz["node_b"], fps_after_gov["node_b"])
+            self.assertEqual(fps_after_haz["node_c"], fps_after_gov["node_c"])
+
+            gov_sch = root / "spec" / "schemas" / "gov.schema.json"
+            gov_sch.write_text(
+                json.dumps({"type": "object", "title": "Gov v2", "properties": {"id": {"type": "string"}}}),
+                encoding="utf-8",
+            )
+            fps_after_sch = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertNotEqual(fps_after_gov["node_a"], fps_after_sch["node_a"])
+            self.assertNotEqual(fps_after_gov["node_b"], fps_after_sch["node_b"])
+            self.assertEqual(fps_after_gov["node_c"], fps_after_sch["node_c"])
+
+            # 4. Schema v1 receipt is accepted while valid, upgrades to v2 on subsequent node merge,
+            #    and fails closed when stale
+            v1_art = Path(tmp) / "v1_upgrade_art"
+            v1_receipt = v1_art / "scratch" / "rule0_context_receipts.json"
+            gfp = compute_spec_fingerprint(root, spec_dir="spec")
+            _write_file(
+                v1_receipt,
+                json.dumps({"schema_version": 1, "spec_fingerprint": gfp, "paths": {}, "nodes": {"node_c": gfp}}),
+            )
+            self.assertIsNone(_edit("src/c/one.py", conv="conv-v1", adir=v1_art))
+            self.assertIsNotNone(_edit("src/a/one.py", conv="conv-v1", adir=v1_art))
+            upgraded_doc = json.loads(v1_receipt.read_text(encoding="utf-8"))
+            self.assertEqual(upgraded_doc["schema_version"], 2)
+            self.assertIn("node_c", upgraded_doc["nodes"])
+            self.assertIn("node_a", upgraded_doc["nodes"])
+            self.assertIsNone(_edit("src/c/one.py", conv="conv-v1", adir=v1_art))
+
+            # 5. CLI batch --context-for works alongside --reopen-triggers, --include-bodies, and --session-id
+            for extra_args in (
+                ["--reopen-triggers"],
+                ["--include-bodies", "--session-id", "sess-batch-93"],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = spec_main(
+                        ["--repo-root", str(root), "--context-for", "src/a/one.py", "src/c/one.py", *extra_args, "--json"]
+                    )
+                self.assertEqual(rc, 0, extra_args)
+
+            # 6. Corrupt system_graph.json (non-dict node, duplicate node ID, NaN) fails closed (returns {})
+            graph_fp = root / "spec" / "architecture" / "system_graph.json"
+            orig_graph_text = graph_fp.read_text(encoding="utf-8")
+            try:
+                bad_dup = json.loads(orig_graph_text)
+                bad_dup["nodes"].append(dict(bad_dup["nodes"][0]))
+                graph_fp.write_text(json.dumps(bad_dup), encoding="utf-8")
+                self.assertEqual(compute_node_spec_fingerprints(root, spec_dir="spec"), {})
+                self.assertIsNotNone(_edit("src/c/one.py", conv="conv-v1", adir=v1_art))
+
+                graph_fp.write_text('{"schema_version": "1.0", "nodes": [null]}', encoding="utf-8")
+                self.assertEqual(compute_node_spec_fingerprints(root, spec_dir="spec"), {})
+
+                graph_fp.write_text(
+                    '{"schema_version": "1.0", "nodes": [{"id": "node_a", "val": NaN}]}',
+                    encoding="utf-8",
+                )
+                self.assertEqual(compute_node_spec_fingerprints(root, spec_dir="spec"), {})
+                # Read prewarm must stay fail-open (returns None, never raises ValueError)
+                self.assertIsNone(
+                    evaluate_read_prewarm_context(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": "conv-nan",
+                            "artifactDirectoryPath": str(v1_art),
+                            "toolCall": {"name": "read_file", "args": {"Path": "src/a/one.py"}},
+                        },
+                        repo_root=root,
+                        hook_root=root,
+                        config=cfg,
+                        cmd_worktree=root,
+                    )
+                )
+            finally:
+                graph_fp.write_text(orig_graph_text, encoding="utf-8")
+
+            # 7. Symlinked spec/architecture escaping repo_root fails closed (returns {})
+            if os.name != "nt":
+                outside_dir = Path(tmp) / "outside_arch"
+                outside_dir.mkdir(parents=True, exist_ok=True)
+                _write_file(outside_dir / "system_graph.json", orig_graph_text)
+                sym_repo = Path(tmp) / "sym_arch_repo"
+                (sym_repo / "spec").mkdir(parents=True, exist_ok=True)
+                os.symlink(outside_dir, sym_repo / "spec" / "architecture")
+                self.assertEqual(compute_node_spec_fingerprints(sym_repo, spec_dir="spec"), {})
 
 
 if __name__ == "__main__":
