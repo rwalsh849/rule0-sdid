@@ -2,6 +2,22 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.13.1 (2026-12-27)
+
+Drop-in patch release adding non-blocking `read_file` SDID context auto-prewarm (stamping node-level session receipts so subsequent edits pass on the first try with zero `[SpecPreEditContext]` retry denies) and advisory-locked same-turn parallel edit deduplication (PR #85).
+
+### Added & Fixed
+- **Non-Blocking `read_file` SDID Context Auto-Prewarm (`sdid/rule0_plugin.py`, `spec/capabilities/CAP-002.md`, `tests/test_pre_edit_context_receipts.py` — PR #85):**
+  - Added `evaluate_read_prewarm_context()` inside `SdidPlugin.on_read_tool_use()` and `on_pre_tool_use()` for concrete file-read tools (`read`, `read_file`, `view_file`, `view_file_outline`, `view_code_item`) whenever pre-edit context enforcement is active (regardless of `spec.spec_gap_telemetry`).
+  - Automatically injects compact SDID context via `{"decision": "allow", "additionalContext": ...}` and atomically stamps the node-level `spec_fingerprint`-bound receipt; strictly fail-open on read errors, deduplicates parallel reads on the same node, preserves `cold_start_read` telemetry when `spec_gap_telemetry` is enabled, and never pre-warms unmapped `strict_src_dirs` targets.
+- **Same-Turn Parallel Edit Deduplication (`sdid/_spec_decision_meta.py`, `sdid/rule0_plugin.py`, `tests/test_pre_edit_context_receipts.py` — PR #85):**
+  - Added `lock_receipt_file_with_contention()`, `load_context_receipts_unlocked()`, and `save_context_receipts_unlocked()`, serializing uncached check → `validate_spec()` → context build → receipt save under the advisory receipt lock while preserving a fast lock-free pre-check for warm nodes.
+  - When parallel `edit_file` calls target the same uncached node in the same turn, Call 1 surfaces full invariants and stamps the receipt while concurrent Calls 2..N skip redundant `validate_spec()` and return a concise 1-line deduplicated retry notice without permitting blind mutation.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.13.0` → `0.13.1`):** Zero breaking CLI, config, schema, or compiled-index changes. Enable `rule0.pre_read_hook: true` in `.agents/rule0.json` (and re-run `rule0 sync`) to activate `read_file` SDID context auto-prewarm.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.7" "rule0-sdid==0.13.1" "rule0-poweruser==0.2.7"`.
+
 ## 0.13.0 (2026-12-27)
 
 Opt-in minor feature release adding native `sim_coverage` frontmatter validation and compilation on `DEC-*.md` and `HAZ-*.md`, surfacing simulation/hardware coverage in `--context-for`, `--scorecard`, and new read-only `sdid spec --audit-gaps`, plus an opt-in fail-closed `forbid_uncalibrated_sim_for_accepted` promotion gate with optional `calibration_status` metadata in `sdid.ledger` (`#82`, PR #83).
