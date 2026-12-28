@@ -119,6 +119,7 @@
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_prose_hygiene_and_leaf_size_config_and_cli_fail_closed",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_multi_owner_unmapped_partial_cli_and_symlink_fail_closed",
+        "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_per_node_digest_edge_cases_sim_coverage_contracts_symlinks_v1_upgrade_and_gap_extractor",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_read_prewarm_fail_open_unmapped_and_parallel_read_dedup",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_negative_invalid_window_days_and_missing_spec_dir_fail_closed",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_forbid_uncalibrated_sim_for_accepted_and_ledger_calibration_status",

@@ -19,6 +19,7 @@ from sdid._spec_decision_meta import (
     merge_and_save_context_receipts,
     save_context_receipts_unlocked,
 )
+from sdid._spec_gaps import _extract_context_for_targets_from_command
 from sdid.config import load_config
 from sdid.rule0_plugin import (
     SdidPlugin,
@@ -1139,6 +1140,230 @@ class TestPreEditContextReceipts(unittest.TestCase):
                 # 7. Corrupting frontmatter in CAP-001 fails closed across ALL nodes (including Node B)
                 cap_a.write_text("---\n: invalid: yaml: [\n---\n", encoding="utf-8")
                 self.assertIsNotNone(_edit(file_b1, conv="conv-per-node", adir=art_dir))
+
+    def test_negative_per_node_digest_edge_cases_sim_coverage_contracts_symlinks_v1_upgrade_and_gap_extractor(self) -> None:
+        """Issue #93 Mode B hardening: HAZ sim_coverage, governed contracts, corrupt/symlinked graph, v1->v2 upgrade, batch gap hook."""
+        # 1. Batch --context-for shell extractor preserves ALL multi-path targets (prevents spec-gap telemetry under-counting)
+        extracted = _extract_context_for_targets_from_command(
+            "sdid spec --repo-root . --context-for src/auth/login.py src/billing/invoice.py --json"
+        )
+        self.assertEqual(extracted, ["src/auth/login.py", "src/billing/invoice.py"])
+        extracted_rep = _extract_context_for_targets_from_command(
+            "sdid spec --context-for src/a.py --context-for=src/b.py --reopen-triggers"
+        )
+        self.assertEqual(extracted_rep, ["src/a.py", "src/b.py"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            art_dir = Path(tmp) / "artifacts"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            _build_fixture_repo(
+                root,
+                strict_src_dirs=["src"],
+                nodes=[
+                    {
+                        "id": "node_a",
+                        "tier": "domain",
+                        "description": "Node A",
+                        "module_globs": ["src/a/*.py"],
+                        "capabilities": ["CAP-001"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                    {
+                        "id": "node_b",
+                        "tier": "domain",
+                        "description": "Node B",
+                        "module_globs": ["src/b/*.py"],
+                        "capabilities": ["CAP-002"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                    {
+                        "id": "node_c",
+                        "tier": "domain",
+                        "description": "Node C",
+                        "module_globs": ["src/c/*.py"],
+                        "capabilities": ["CAP-003"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                ],
+                caps=[
+                    {"id": "CAP-001", "owner_node": "node_a", "title": "Cap A"},
+                    {"id": "CAP-002", "owner_node": "node_b", "title": "Cap B"},
+                    {"id": "CAP-003", "owner_node": "node_c", "title": "Cap C"},
+                ],
+            )
+            _write_file(
+                root / "spec" / "schemas" / "gov.schema.json",
+                json.dumps({"type": "object", "title": "Gov", "properties": {"id": {"type": "string"}}}),
+            )
+            _write_file(
+                root / "spec" / "contracts" / "CONTRACT-001-gov.md",
+                (
+                    "---\n"
+                    "id: CONTRACT-001-gov\n"
+                    'title: "A to B Contract"\n'
+                    "version: 1.0.0\n"
+                    "status: active\n"
+                    "compatibility: backward_compatible\n"
+                    "producer_node: node_a\n"
+                    "consumer_nodes: [node_b]\n"
+                    "schemas: [spec/schemas/gov.schema.json]\n"
+                    "---\n\n"
+                    "## Contract\nPayload contract.\n"
+                ),
+            )
+            _write_file(
+                root / "spec" / "contracts" / "CONTRACT-002-haz.md",
+                "# Hazard Mitigating Contract\n\nInitial.\n",
+            )
+            _write_file(
+                root / "spec" / "hazards" / "HAZ-001.md",
+                (
+                    "---\n"
+                    "id: HAZ-001\n"
+                    'title: "Sim-covered Hazard"\n'
+                    "severity: high\n"
+                    "status: open\n"
+                    'tracking_issues: ["#1"]\n'
+                    "affected_nodes: [node_a]\n"
+                    "capabilities: [CAP-001]\n"
+                    "mitigated_by_decisions: []\n"
+                    "mitigating_contracts: [spec/contracts/CONTRACT-002-haz.md]\n"
+                    "verification_tests: []\n"
+                    'reopen_triggers: ["Physics changes"]\n'
+                    "sim_coverage:\n"
+                    "  mode: hw_only_not_sim_modelable\n"
+                    '  hw_gate_refs: ["issue:1"]\n'
+                    "---\n\n"
+                    "## Hazard\nSim-covered hazard.\n"
+                ),
+            )
+            for rel in ("src/a/one.py", "src/b/one.py", "src/c/one.py"):
+                _write_file(root / rel, "x = 1\n")
+
+            cfg = load_config(root)
+
+            def _edit(rel: str, conv: str = "conv-edge", adir: Path = art_dir) -> str | None:
+                return evaluate_pre_edit_context_gate(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv,
+                        "artifactDirectoryPath": str(adir),
+                        "toolCall": {"name": "edit_file", "args": {"Path": rel}},
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                )
+
+            # 2. HAZ-*.md with nested sim_coverage parses cleanly: mutating its mitigating contract invalidates
+            #    node_a ONLY, leaving node_b and node_c warm!
+            fps_before = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertEqual(set(fps_before.keys()), {"node_a", "node_b", "node_c"})
+            haz_ctr = root / "spec" / "contracts" / "CONTRACT-002-haz.md"
+            haz_ctr.write_text(haz_ctr.read_text(encoding="utf-8") + "\nUpdated.\n", encoding="utf-8")
+            fps_after_haz = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertNotEqual(fps_before["node_a"], fps_after_haz["node_a"])
+            self.assertEqual(fps_before["node_b"], fps_after_haz["node_b"])
+            self.assertEqual(fps_before["node_c"], fps_after_haz["node_c"])
+
+            # 3. Governed YAML CONTRACT-001 (producer=node_a, consumer=node_b) & its schema invalidate
+            #    node_a + node_b while leaving unrelated node_c untouched
+            gov_ctr = root / "spec" / "contracts" / "CONTRACT-001-gov.md"
+            gov_ctr.write_text(gov_ctr.read_text(encoding="utf-8") + "\nField note.\n", encoding="utf-8")
+            fps_after_gov = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertNotEqual(fps_after_haz["node_a"], fps_after_gov["node_a"])
+            self.assertNotEqual(fps_after_haz["node_b"], fps_after_gov["node_b"])
+            self.assertEqual(fps_after_haz["node_c"], fps_after_gov["node_c"])
+
+            gov_sch = root / "spec" / "schemas" / "gov.schema.json"
+            gov_sch.write_text(
+                json.dumps({"type": "object", "title": "Gov v2", "properties": {"id": {"type": "string"}}}),
+                encoding="utf-8",
+            )
+            fps_after_sch = compute_node_spec_fingerprints(root, spec_dir="spec")
+            self.assertNotEqual(fps_after_gov["node_a"], fps_after_sch["node_a"])
+            self.assertNotEqual(fps_after_gov["node_b"], fps_after_sch["node_b"])
+            self.assertEqual(fps_after_gov["node_c"], fps_after_sch["node_c"])
+
+            # 4. Schema v1 receipt is accepted while valid, upgrades to v2 on subsequent node merge,
+            #    and fails closed when stale
+            v1_art = Path(tmp) / "v1_upgrade_art"
+            v1_receipt = v1_art / "scratch" / "rule0_context_receipts.json"
+            gfp = compute_spec_fingerprint(root, spec_dir="spec")
+            _write_file(
+                v1_receipt,
+                json.dumps({"schema_version": 1, "spec_fingerprint": gfp, "paths": {}, "nodes": {"node_c": gfp}}),
+            )
+            self.assertIsNone(_edit("src/c/one.py", conv="conv-v1", adir=v1_art))
+            self.assertIsNotNone(_edit("src/a/one.py", conv="conv-v1", adir=v1_art))
+            upgraded_doc = json.loads(v1_receipt.read_text(encoding="utf-8"))
+            self.assertEqual(upgraded_doc["schema_version"], 2)
+            self.assertIn("node_c", upgraded_doc["nodes"])
+            self.assertIn("node_a", upgraded_doc["nodes"])
+            self.assertIsNone(_edit("src/c/one.py", conv="conv-v1", adir=v1_art))
+
+            # 5. CLI batch --context-for works alongside --reopen-triggers, --include-bodies, and --session-id
+            for extra_args in (
+                ["--reopen-triggers"],
+                ["--include-bodies", "--session-id", "sess-batch-93"],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = spec_main(
+                        ["--repo-root", str(root), "--context-for", "src/a/one.py", "src/c/one.py", *extra_args, "--json"]
+                    )
+                self.assertEqual(rc, 0, extra_args)
+
+            # 6. Corrupt system_graph.json (non-dict node, duplicate node ID, NaN) fails closed (returns {})
+            graph_fp = root / "spec" / "architecture" / "system_graph.json"
+            orig_graph_text = graph_fp.read_text(encoding="utf-8")
+            try:
+                bad_dup = json.loads(orig_graph_text)
+                bad_dup["nodes"].append(dict(bad_dup["nodes"][0]))
+                graph_fp.write_text(json.dumps(bad_dup), encoding="utf-8")
+                self.assertEqual(compute_node_spec_fingerprints(root, spec_dir="spec"), {})
+                self.assertIsNotNone(_edit("src/c/one.py", conv="conv-v1", adir=v1_art))
+
+                graph_fp.write_text('{"schema_version": "1.0", "nodes": [null]}', encoding="utf-8")
+                self.assertEqual(compute_node_spec_fingerprints(root, spec_dir="spec"), {})
+
+                graph_fp.write_text(
+                    '{"schema_version": "1.0", "nodes": [{"id": "node_a", "val": NaN}]}',
+                    encoding="utf-8",
+                )
+                self.assertEqual(compute_node_spec_fingerprints(root, spec_dir="spec"), {})
+                # Read prewarm must stay fail-open (returns None, never raises ValueError)
+                self.assertIsNone(
+                    evaluate_read_prewarm_context(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": "conv-nan",
+                            "artifactDirectoryPath": str(v1_art),
+                            "toolCall": {"name": "read_file", "args": {"Path": "src/a/one.py"}},
+                        },
+                        repo_root=root,
+                        hook_root=root,
+                        config=cfg,
+                        cmd_worktree=root,
+                    )
+                )
+            finally:
+                graph_fp.write_text(orig_graph_text, encoding="utf-8")
+
+            # 7. Symlinked spec/architecture escaping repo_root fails closed (returns {})
+            if os.name != "nt":
+                outside_dir = Path(tmp) / "outside_arch"
+                outside_dir.mkdir(parents=True, exist_ok=True)
+                _write_file(outside_dir / "system_graph.json", orig_graph_text)
+                sym_repo = Path(tmp) / "sym_arch_repo"
+                (sym_repo / "spec").mkdir(parents=True, exist_ok=True)
+                os.symlink(outside_dir, sym_repo / "spec" / "architecture")
+                self.assertEqual(compute_node_spec_fingerprints(sym_repo, spec_dir="spec"), {})
 
 
 if __name__ == "__main__":

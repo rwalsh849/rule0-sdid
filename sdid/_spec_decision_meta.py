@@ -682,12 +682,23 @@ def compute_node_spec_fingerprints(
     if _is_symlink_or_junction(spec_path) or not spec_path.is_dir():
         return {}
 
-    graph_path = spec_path / "architecture" / "system_graph.json"
-    if _is_symlink_or_junction(graph_path) or not graph_path.is_file():
+    arch_dir = spec_path / "architecture"
+    graph_path = arch_dir / "system_graph.json"
+    if (
+        _is_symlink_or_junction(arch_dir)
+        or _is_symlink_or_junction(graph_path)
+        or not graph_path.is_file()
+    ):
         return {}
     try:
-        graph_payload = json.loads(graph_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        graph_resolved = graph_path.resolve()
+        if not graph_resolved.is_relative_to(root_res):
+            return {}
+        graph_payload = json.loads(
+            graph_resolved.read_text(encoding="utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-finite JSON constant: {c}")),
+        )
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"WARNING: unreadable system_graph.json for per-node fingerprint ({exc})\n")
         return {}
     if not isinstance(graph_payload, Mapping) or not isinstance(graph_payload.get("nodes"), list):
@@ -696,10 +707,14 @@ def compute_node_spec_fingerprints(
     nodes_by_id: Dict[str, Mapping[str, Any]] = {}
     for raw_node in graph_payload["nodes"]:
         if not isinstance(raw_node, Mapping):
-            continue
-        nid = str(raw_node.get("id") or "").strip()
-        if nid:
-            nodes_by_id[nid] = raw_node
+            return {}
+        raw_id = raw_node.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return {}
+        nid = raw_id.strip()
+        if nid in nodes_by_id:
+            return {}
+        nodes_by_id[nid] = raw_node
     if not nodes_by_id:
         return {}
 
@@ -724,12 +739,8 @@ def compute_node_spec_fingerprints(
                 continue
             try:
                 rel, sig, raw = _hash_spec_file_signature(fp, root_res)
-                parsed = parse_yaml_subset_frontmatter(
-                    raw.decode("utf-8"),
-                    source=rel,
-                    structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
-                )
-            except (OSError, UnicodeDecodeError, SpecGuardError):
+                parsed = parse_yaml_subset_frontmatter(raw.decode("utf-8"), source=rel)
+            except (OSError, UnicodeDecodeError, ValueError, SpecGuardError):
                 try:
                     _, sig, _ = _hash_spec_file_signature(fp, root_res)
                     global_fallback_entries.add(sig)
@@ -781,8 +792,12 @@ def compute_node_spec_fingerprints(
     for fp in hazard_files:
         try:
             rel, sig, raw = _hash_spec_file_signature(fp, root_res)
-            parsed = parse_yaml_subset_frontmatter(raw.decode("utf-8"), source=rel)
-        except (OSError, UnicodeDecodeError, SpecGuardError):
+            parsed = parse_yaml_subset_frontmatter(
+                raw.decode("utf-8"),
+                source=rel,
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+            )
+        except (OSError, UnicodeDecodeError, ValueError, SpecGuardError):
             try:
                 _, sig, _ = _hash_spec_file_signature(fp, root_res)
                 global_fallback_entries.add(sig)
@@ -814,7 +829,7 @@ def compute_node_spec_fingerprints(
                     flat_mapping_keys=DEC_FLAT_MAPPING_KEYS,
                     structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
                 )
-            except (OSError, UnicodeDecodeError, SpecGuardError):
+            except (OSError, UnicodeDecodeError, ValueError, SpecGuardError):
                 try:
                     _, sig, _ = _hash_spec_file_signature(fp, root_res)
                     global_fallback_entries.add(sig)
