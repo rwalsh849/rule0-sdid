@@ -17,6 +17,7 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from sdid._spec_pending import GIT_EMPTY_TREE_SHAS
 from sdid._spec_yaml import (
     SpecGuardError,
     ensure_path_inside_root,
@@ -908,7 +909,7 @@ def collect_first_parent_merges(
     """
     base_norm = merge_base.strip().lower()
     head_norm = head_sha.strip().lower()
-    if not head_norm or not base_norm or base_norm == head_norm:
+    if not head_norm or not base_norm or base_norm == head_norm or base_norm in GIT_EMPTY_TREE_SHAS:
         return base_norm, head_norm, []
 
     def _run_merges(rev_a: str, rev_b: str) -> List[str]:
@@ -975,6 +976,8 @@ def collect_first_parent_merges(
 
 def build_spec_first_diff_segments(root: Path, merge_base: str, base_ref: str) -> List[Tuple[str, str, str]]:
     """Build `(prev_rev, curr_rev, step_label)` segments ending with `'HEAD'` so working-tree edits are audited."""
+    if merge_base.strip().lower() in GIT_EMPTY_TREE_SHAS:
+        return [(merge_base.strip().lower(), "HEAD", str(base_ref))]
     try:
         head_proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],

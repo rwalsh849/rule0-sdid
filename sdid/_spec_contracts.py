@@ -24,6 +24,7 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_parity import validate_verification_test_refs
+from sdid._spec_pending import GIT_EMPTY_TREE_SHAS, resolve_empty_tree_base_ref
 from sdid._spec_yaml import (
     SpecGuardError,
     ensure_path_inside_root,
@@ -669,19 +670,25 @@ def _git_diff_entries(
 ) -> Tuple[Optional[str], List[Tuple[str, str, str]], Optional[str]]:
     """Return `(merge_base, [(status, old_path, new_path), ...], error)` with `-c core.quotepath=false`."""
     target_rev = head_ref if head_ref else "HEAD"
-    try:
-        mb = subprocess.run(
-            ["git", "-C", str(root), "merge-base", base_ref, target_rev],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15.0,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, [], f"git merge-base failed: {exc}"
-    if mb.returncode != 0 or not mb.stdout.strip():
-        return None, [], f"Cannot resolve merge-base against {base_ref!r}"
-    merge_base = mb.stdout.strip()
+    if base_ref.strip().lower() in GIT_EMPTY_TREE_SHAS and head_ref is None:
+        empty_sha, empty_err = resolve_empty_tree_base_ref(root, base_ref)
+        if empty_err is not None or empty_sha is None:
+            return None, [], empty_err or f"Cannot resolve merge-base against {base_ref!r}"
+        merge_base = empty_sha
+    else:
+        try:
+            mb = subprocess.run(
+                ["git", "-C", str(root), "merge-base", base_ref, target_rev],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15.0,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, [], f"git merge-base failed: {exc}"
+        if mb.returncode != 0 or not mb.stdout.strip():
+            return None, [], f"Cannot resolve merge-base against {base_ref!r}"
+        merge_base = mb.stdout.strip()
     diff_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-status", "-M", merge_base]
     if head_ref:
         diff_cmd.append(head_ref)
