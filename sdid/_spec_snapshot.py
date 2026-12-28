@@ -803,14 +803,16 @@ def load_ledger_outcomes(
     errors: List[str],
     *,
     cfg: ProjectConfig,
+    calibration_out: Optional[Dict[str, Set[str]]] = None,
 ) -> Dict[str, Set[str]]:
-    """Verify JSONL experiment ledgers fail-closed (unique run_ids, status, split_audit, env_provenance, P/R/F1)."""
+    """Verify JSONL experiment ledgers fail-closed (unique run_ids, status, calibration_status, split_audit, env_provenance, P/R/F1)."""
     from sdid.ledger import (
         VALID_RUN_STATUSES,
         audit_ledger_split_provenance,
         check_metrics_prf1_consistency,
         check_row_env_provenance,
         load_ledger_entries,
+        validate_ledger_row_calibration_status,
         validate_ledger_row_status,
     )
     from sdid.split_audit import verify_hard_negative_audit_block, verify_split_audit_block
@@ -839,6 +841,10 @@ def load_ledger_outcomes(
                 valid_statuses=VALID_RUN_STATUSES,
             )
             errors.extend(status_issues)
+            cal_val, cal_issues = validate_ledger_row_calibration_status(row, row_label=row_label)
+            errors.extend(cal_issues)
+            if calibration_out is not None and cal_val:
+                calibration_out.setdefault(rid, set()).add(cal_val)
             bucket = outcomes.setdefault(rid, set())
             if status_val:
                 bucket.add(status_val)

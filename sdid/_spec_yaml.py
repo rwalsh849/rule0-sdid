@@ -14,6 +14,7 @@ from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 DEC_FLAT_MAPPING_KEYS: Tuple[str, ...] = ("operating_envelope", "best_so_far")
+SIM_COVERAGE_STRUCTURED_KEYS: Tuple[str, ...] = ("sim_coverage",)
 
 VALID_BLOCKING_FOR: frozenset[str] = frozenset(
     {
@@ -385,14 +386,75 @@ def _parse_flat_scalar_mapping(
     return mapping, idx
 
 
+def _parse_structured_mapping(
+    fm_lines: Sequence[str],
+    start_idx: int,
+    *,
+    key: str,
+    source: str,
+) -> Tuple[Dict[str, Any], int]:
+    """Parse an opt-in 1-level mapping whose values may be scalars, inline lists, or flat block lists."""
+    mapping: Dict[str, Any] = {}
+    mapping_indent: Optional[int] = None
+    idx = start_idx
+    while idx < len(fm_lines):
+        sub_line = fm_lines[idx]
+        sub_no = idx + 2
+        if "\t" in sub_line[: len(sub_line) - len(sub_line.lstrip(" \t"))]:
+            raise SpecGuardError(f"{source}:{sub_no}: Tab indentation is forbidden in YAML frontmatter")
+        sub_stripped = sub_line.strip()
+        if not sub_stripped or sub_stripped.startswith("#"):
+            idx += 1
+            continue
+        sub_indent = len(sub_line) - len(sub_line.lstrip(" "))
+        if sub_indent == 0:
+            break
+        if mapping_indent is None:
+            mapping_indent = sub_indent
+        elif sub_indent != mapping_indent:
+            raise SpecGuardError(
+                f"{source}:{sub_no}: Unexpected indentation in mapping for {key!r}: {sub_line!r}"
+            )
+        entry_match = _YAML_MAP_ENTRY_RE.match(sub_stripped)
+        if not entry_match:
+            raise SpecGuardError(
+                f"{source}:{sub_no}: Expected 'key: value' inside mapping for {key!r}: {sub_line!r}"
+            )
+        sub_key = entry_match.group(1)
+        sub_val_raw = entry_match.group(2) or ""
+        if sub_key in mapping:
+            raise SpecGuardError(f"{source}:{sub_no}: Duplicate key {sub_key!r} inside {key!r}")
+        sub_val_nc = _strip_inline_comment(sub_val_raw).strip()
+        if sub_val_nc == "":
+            sub_items, idx = _parse_flat_block_list(
+                fm_lines,
+                idx + 1,
+                min_indent=mapping_indent + 1,
+                key=f"{key}.{sub_key}",
+                source=source,
+            )
+            mapping[sub_key] = sub_items
+            continue
+        if sub_val_nc.startswith("["):
+            mapping[sub_key] = _parse_inline_list(sub_val_raw, source=source, line_no=sub_no)
+        else:
+            mapping[sub_key] = _parse_yaml_scalar(sub_val_raw, source=source, line_no=sub_no)
+        idx += 1
+    if not mapping:
+        raise SpecGuardError(f"{source}:{start_idx + 1}: Key {key!r} has empty value and no mapping entries")
+    return mapping, idx
+
+
 def parse_yaml_subset_frontmatter(
     text: str,
     *,
     source: str = "<markdown>",
     flat_mapping_keys: Collection[str] = (),
+    structured_mapping_keys: Collection[str] = (),
 ) -> ParsedMarkdownSpec:
-    """Parse strict YAML-subset frontmatter (flat scalars, lists, lists of flat mappings, and opt-in flat mappings)."""
+    """Parse strict YAML-subset frontmatter (flat scalars, lists, lists of flat mappings, and opt-in mappings)."""
     flat_map_set = set(flat_mapping_keys)
+    structured_map_set = set(structured_mapping_keys)
     cleaned = text[1:] if text.startswith("\ufeff") else text
     lines = cleaned.splitlines()
     if not lines or lines[0].rstrip() != "---":
@@ -435,6 +497,14 @@ def parse_yaml_subset_frontmatter(
         if val_no_comment == "":
             if key in flat_map_set:
                 data[key], idx = _parse_flat_scalar_mapping(
+                    fm_lines,
+                    idx + 1,
+                    key=key,
+                    source=source,
+                )
+                continue
+            if key in structured_map_set:
+                data[key], idx = _parse_structured_mapping(
                     fm_lines,
                     idx + 1,
                     key=key,

@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 from sdid._spec_brownfield import match_module_glob
 from sdid._spec_decision_meta import (
+    format_sim_coverage_context_line,
     render_decision_lineage_and_alternatives_index_lines,
     render_decision_metadata_context_lines,
 )
@@ -1088,7 +1089,12 @@ def _render_context_markdown_pass(
         is_locked_or_closed = status in ("accepted", "superseded", "rejected")
         if compact_decisions and is_locked_or_closed:
             compacted_dec_count += 1
-            lines.append(f"- `{dec['id']}` (`{status}`) — {dec['title']} (`{dec['path']}`)")
+            sc_badge = (
+                f" [sim_coverage: `{dec['sim_coverage']['mode']}`]"
+                if isinstance(dec.get("sim_coverage"), Mapping) and dec["sim_coverage"].get("mode")
+                else ""
+            )
+            lines.append(f"- `{dec['id']}` (`{status}`) — {dec['title']} (`{dec['path']}`){sc_badge}")
             continue
         lines.append(f"- `{dec['id']}` (`{status}`) — {dec['title']} (`{dec['path']}`)")
         if not trim_non_invariants:
@@ -1136,6 +1142,8 @@ def _render_context_markdown_pass(
                 lines.append(f"  - verification_tests: {', '.join(haz['verification_tests'])}")
             if haz.get("negative_verification_tests"):
                 lines.append(f"  - negative_verification_tests: {', '.join(haz['negative_verification_tests'])}")
+            if isinstance(haz.get("sim_coverage"), Mapping):
+                lines.append(format_sim_coverage_context_line(haz["sim_coverage"]))
             if haz.get("reopen_triggers"):
                 lines.append(f"  - reopen_triggers: {'; '.join(haz['reopen_triggers'])}")
             if haz.get("tracking_issues"):

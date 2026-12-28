@@ -29,7 +29,7 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_brownfield import match_module_glob
-from sdid._spec_gaps import summarize_spec_gaps
+from sdid._spec_gaps import summarize_sim_coverage_from_disk, summarize_spec_gaps
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
     SpecGuardError,
@@ -1560,6 +1560,7 @@ def build_sdid_scorecard(
         "breached": budget_breached,
     }
 
+    sim_cov_summary = summarize_sim_coverage_from_disk(root, cfg, spec_dir=eff_spec_dir)
     return {
         "schema_version": "1.0",
         "human_diagnostic_only": True,
@@ -1596,6 +1597,7 @@ def build_sdid_scorecard(
         "hill_climbing_yield": hill_climbing,
         "spec_self_sufficiency": spec_gaps,
         "self_sufficiency_budget": self_sufficiency_budget,
+        "sim_coverage": sim_cov_summary,
     }
 
 
@@ -1693,4 +1695,19 @@ def render_sdid_scorecard_markdown(report: Mapping[str, Any]) -> str:
             f"(actual={_fmt(budget.get('actual_self_sufficiency_pct'), '%')}, "
             f"min_self_sufficiency_pct={budget.get('min_self_sufficiency_pct')}%)"
         )
+    sc = report.get("sim_coverage") or {}
+    if sc.get("applicable"):
+        dc = sc.get("decisions_by_mode") or {}
+        hc = sc.get("hazards_by_mode") or {}
+        lines.append(
+            f"- **Simulation Coverage (`sim_coverage`):** "
+            f"DEC(`sim_executable={dc.get('sim_executable', 0)}`, `sim_modeled_uncalibrated={dc.get('sim_modeled_uncalibrated', 0)}`, "
+            f"`hw_only={dc.get('hw_only_not_sim_modelable', 0)}`, `unclassified={dc.get('unclassified', 0)}`) | "
+            f"HAZ(`sim_executable={hc.get('sim_executable', 0)}`, `sim_modeled_uncalibrated={hc.get('sim_modeled_uncalibrated', 0)}`, "
+            f"`hw_only={hc.get('hw_only_not_sim_modelable', 0)}`, `unclassified={hc.get('unclassified', 0)}`)"
+        )
+        if sc.get("uncalibrated_accepted_decision_ids"):
+            lines.append(
+                f"  - Uncalibrated `accepted` decisions: {', '.join(sc['uncalibrated_accepted_decision_ids'])}"
+            )
     return "\n".join(lines) + "\n"

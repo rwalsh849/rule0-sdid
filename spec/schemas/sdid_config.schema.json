@@ -36,7 +36,10 @@
         "leaf_doc_max_bytes": { "type": "integer", "minimum": 1, "default": 16384 },
         "stale_decision_link_policy": { "type": "string", "enum": ["off", "warn", "enforce"], "default": "warn" },
         "check_spec_links": { "type": "boolean", "default": false },
-        "behavior_coverage_include_companion_refs": { "type": "boolean", "default": false }
+        "behavior_coverage_include_companion_refs": { "type": "boolean", "default": false },
+        "require_sim_coverage_on_hazards": { "type": "boolean", "default": false },
+        "require_sim_coverage_on_decisions": { "type": "boolean", "default": false },
+        "forbid_uncalibrated_sim_for_accepted": { "type": "boolean", "default": false }
       }
     },
     "ledger": {
