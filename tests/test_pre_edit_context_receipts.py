@@ -6,6 +6,8 @@ import io
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
@@ -13,10 +15,16 @@ from pathlib import Path
 
 from sdid._spec_decision_meta import (
     load_context_receipts,
+    lock_receipt_file_with_contention,
     merge_and_save_context_receipts,
+    save_context_receipts_unlocked,
 )
 from sdid.config import load_config
-from sdid.rule0_plugin import evaluate_pre_edit_context_gate
+from sdid.rule0_plugin import (
+    SdidPlugin,
+    evaluate_pre_edit_context_gate,
+    evaluate_read_prewarm_context,
+)
 from sdid.spec import compute_spec_fingerprint
 from sdid.spec import main as spec_main
 
@@ -442,6 +450,428 @@ class TestPreEditContextReceipts(unittest.TestCase):
                 os.symlink(decoy, lock_sym_dir / "rule0_context_receipts.json.lock")
                 merge_and_save_context_receipts(lock_sym_receipt, fp, paths=["src/a/one.py"], nodes=["node_a"])
                 self.assertFalse(lock_sym_receipt.exists())
+
+    def test_read_file_prewarm_stamps_node_receipt_and_prevents_edit_deny_dual_profile(self) -> None:
+        profiles = [
+            (
+                "profile_a",
+                ["src"],
+                [
+                    {
+                        "id": "auth_core",
+                        "tier": "domain",
+                        "description": "Auth core",
+                        "module_globs": ["src/auth/*.py"],
+                        "capabilities": ["CAP-001"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                    {
+                        "id": "billing_core",
+                        "tier": "domain",
+                        "description": "Billing core",
+                        "module_globs": ["src/billing/*.py"],
+                        "capabilities": ["CAP-002"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                ],
+                "src/auth/login.py",
+                "src/auth/tokens.py",
+                "src/billing/invoice.py",
+                "auth_core",
+            ),
+            (
+                "profile_b",
+                ["backend", "frontend"],
+                [
+                    {
+                        "id": "backend_auth",
+                        "tier": "domain",
+                        "description": "Backend auth",
+                        "module_globs": ["backend/auth/*.py"],
+                        "capabilities": ["CAP-001"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                    {
+                        "id": "frontend_ui",
+                        "tier": "interface",
+                        "description": "Frontend UI",
+                        "module_globs": ["frontend/ui/*.ts"],
+                        "capabilities": ["CAP-002"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    },
+                ],
+                "backend/auth/login.py",
+                "backend/auth/tokens.py",
+                "frontend/ui/panel.ts",
+                "backend_auth",
+            ),
+        ]
+
+        plugin = SdidPlugin()
+        for label, src_dirs, nodes, file_a, file_b, file_other, first_node in profiles:
+            with self.subTest(profile=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                art_dir = Path(tmp) / "artifacts"
+                art_dir.mkdir(parents=True, exist_ok=True)
+                _build_fixture_repo(
+                    root,
+                    strict_src_dirs=src_dirs,
+                    nodes=nodes,
+                    caps=[
+                        {"id": "CAP-001", "owner_node": nodes[0]["id"], "title": "First cap"},
+                        {"id": "CAP-002", "owner_node": nodes[1]["id"], "title": "Second cap"},
+                    ],
+                )
+                for rel in (file_a, file_b, file_other):
+                    _write_file(root / rel, "x = 1\n")
+
+                cfg = load_config(root)
+
+                def _read_payload(
+                    rel: str,
+                    conv: str = "conv-prewarm",
+                    tool: str = "read_file",
+                    _root: Path = root,
+                    _art_dir: Path = art_dir,
+                ) -> dict[str, object]:
+                    return {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv,
+                        "artifactDirectoryPath": str(_art_dir),
+                        "toolCall": {"name": tool, "args": {"Path": str(_root / rel)}},
+                        "_rule0_hook_root": str(_root),
+                        "_rule0_repo_root": str(_root),
+                        "_rule0_cmd_worktree": str(_root),
+                    }
+
+                def _edit_gate(
+                    rel: str,
+                    conv: str = "conv-prewarm",
+                    _root: Path = root,
+                    _art_dir: Path = art_dir,
+                    _cfg: object = cfg,
+                ) -> str | None:
+                    return evaluate_pre_edit_context_gate(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": conv,
+                            "artifactDirectoryPath": str(_art_dir),
+                            "toolCall": {"name": "edit_file", "args": {"Path": rel}},
+                        },
+                        repo_root=_root,
+                        hook_root=_root,
+                        config=_cfg,  # type: ignore[arg-type]
+                        cmd_worktree=_root,
+                    )
+
+                # 1. Reading file_a auto-injects SDID context (non-blocking allow) and stamps node receipt
+                pre_res = plugin.on_read_tool_use(root, cfg, _read_payload(file_a))
+                self.assertIsNotNone(pre_res)
+                assert pre_res is not None
+                self.assertEqual(pre_res["decision"], "allow")
+                self.assertIn("[SpecPreEditContext]", pre_res["additionalContext"])
+                self.assertIn("Auto-loaded SDID context on read", pre_res["additionalContext"])
+                self.assertIn(first_node, pre_res["additionalContext"])
+
+                # 2. Reading sibling file_b in the same node emits zero duplicate context
+                self.assertIsNone(plugin.on_read_tool_use(root, cfg, _read_payload(file_b)))
+
+                # 3. Editing file_a AND sibling file_b immediately pass with ZERO [SpecPreEditContext] denies!
+                self.assertIsNone(_edit_gate(file_a))
+                self.assertIsNone(_edit_gate(file_b))
+
+                # 4. Blind edit on an unread node (file_other) still fails closed
+                other_deny = _edit_gate(file_other)
+                self.assertIsNotNone(other_deny)
+                assert other_deny is not None
+                self.assertIn("[SpecPreEditContext]", other_deny)
+
+                # 5. Modifying spec/ invalidates the read-prewarmed receipt
+                cap_path = root / "spec" / "capabilities" / "CAP-001.md"
+                cap_path.write_text(cap_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+                stale_deny = _edit_gate(file_b)
+                self.assertIsNotNone(stale_deny)
+                assert stale_deny is not None
+                self.assertIn("[SpecPreEditContext]", stale_deny)
+
+                # 6. Combined spec_gap_telemetry + enforce_pre_edit_context preserves BOTH signals on cold read
+                cfg_doc = json.loads((root / ".agents" / "rule0.json").read_text(encoding="utf-8"))
+                cfg_doc["spec"]["spec_gap_telemetry"] = True
+                (root / ".agents" / "rule0.json").write_text(json.dumps(cfg_doc), encoding="utf-8")
+                cfg_both = load_config(root)
+                fresh_art = Path(tmp) / "art_both"
+                fresh_art.mkdir(parents=True, exist_ok=True)
+                both_payload = {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-both",
+                    "artifactDirectoryPath": str(fresh_art),
+                    "toolCall": {"name": "Read", "args": {"file_path": str(root / file_a)}},
+                    "_rule0_hook_root": str(root),
+                    "_rule0_repo_root": str(root),
+                    "_rule0_cmd_worktree": str(root),
+                }
+                both_res = plugin.on_pre_tool_use(root, cfg_both, both_payload)
+                self.assertIsNotNone(both_res)
+                assert both_res is not None
+                self.assertEqual(both_res["decision"], "allow")
+                self.assertIn("[SpecPreEditContext]", both_res["additionalContext"])
+                self.assertIn("[SdidDesignFirst]", both_res["additionalContext"])
+
+    def test_parallel_same_node_edits_deduplicate_and_prevent_blind_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            art_dir = Path(tmp) / "artifacts"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            _build_fixture_repo(
+                root,
+                strict_src_dirs=["src"],
+                nodes=[
+                    {
+                        "id": "auth_core",
+                        "tier": "domain",
+                        "description": "Auth core",
+                        "module_globs": ["src/auth/*.py"],
+                        "capabilities": ["CAP-001"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    }
+                ],
+                caps=[{"id": "CAP-001", "owner_node": "auth_core", "title": "Auth cap"}],
+            )
+            files = [f"src/auth/mod_{i}.py" for i in range(6)]
+            for rel in files:
+                _write_file(root / rel, "x = 1\n")
+
+            cfg = load_config(root)
+
+            # 1. Deterministic lock-contention handoff: holder stamps receipt while waiter blocks on lock ->
+            #    waiter MUST return concise 1-line deduplicated deny (never blind allow, never duplicate full dump).
+            receipt_file = art_dir / "scratch" / "rule0_context_receipts.json"
+            fp = compute_spec_fingerprint(root, spec_dir="spec", hazards_dir=None)
+            lock_acquired = threading.Event()
+            waiter_result: list[str | None] = []
+
+            def _holder() -> None:
+                with lock_receipt_file_with_contention(receipt_file):
+                    lock_acquired.set()
+                    time.sleep(0.08)
+                    save_context_receipts_unlocked(
+                        receipt_file,
+                        fp,
+                        paths=["src/auth/mod_0.py"],
+                        nodes=["auth_core"],
+                    )
+
+            def _waiter() -> None:
+                lock_acquired.wait(timeout=5.0)
+                res = evaluate_pre_edit_context_gate(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-dedup",
+                        "artifactDirectoryPath": str(art_dir),
+                        "toolCall": {"name": "edit_file", "args": {"Path": "src/auth/mod_1.py"}},
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                )
+                waiter_result.append(res)
+
+            t_holder = threading.Thread(target=_holder)
+            t_waiter = threading.Thread(target=_waiter)
+            t_holder.start()
+            t_waiter.start()
+            t_holder.join(timeout=10.0)
+            t_waiter.join(timeout=10.0)
+            self.assertEqual(len(waiter_result), 1)
+            dedup_msg = waiter_result[0]
+            self.assertIsNotNone(dedup_msg)
+            assert dedup_msg is not None
+            self.assertIn("[SpecPreEditContext] Context for node(s) auth_core", dedup_msg)
+            self.assertIn("concurrent tool call", dedup_msg)
+            self.assertNotIn("Loaded SDID context", dedup_msg)
+
+            # 2. Next-turn sequential retry passes immediately (0 denies)
+            for rel in files:
+                self.assertIsNone(
+                    evaluate_pre_edit_context_gate(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": "conv-dedup",
+                            "artifactDirectoryPath": str(art_dir),
+                            "toolCall": {"name": "edit_file", "args": {"Path": rel}},
+                        },
+                        repo_root=root,
+                        hook_root=root,
+                        config=cfg,
+                        cmd_worktree=root,
+                    )
+                )
+
+            # 3. Live parallel burst of 6 simultaneous edits to a fresh session's same node:
+            #    EXACTLY 1 full "Loaded SDID context" dump; zero duplicate full dumps!
+            burst_art = Path(tmp) / "art_burst"
+            burst_art.mkdir(parents=True, exist_ok=True)
+            barrier = threading.Barrier(len(files))
+
+            def _burst_call(rel: str) -> str | None:
+                barrier.wait(timeout=5.0)
+                return evaluate_pre_edit_context_gate(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-burst",
+                        "artifactDirectoryPath": str(burst_art),
+                        "toolCall": {"name": "edit_file", "args": {"Path": rel}},
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                )
+
+            with ThreadPoolExecutor(max_workers=len(files)) as pool:
+                burst_results = list(pool.map(_burst_call, files))
+
+            full_dumps = [r for r in burst_results if r is not None and "Loaded SDID context" in r]
+            self.assertEqual(len(full_dumps), 1, f"Expected exactly 1 full context dump, got {len(full_dumps)}")
+
+    def test_negative_read_prewarm_fail_open_unmapped_and_parallel_read_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            art_dir = Path(tmp) / "artifacts"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            _build_fixture_repo(
+                root,
+                strict_src_dirs=["src"],
+                nodes=[
+                    {
+                        "id": "auth_core",
+                        "tier": "domain",
+                        "description": "Auth core",
+                        "module_globs": ["src/auth/*.py"],
+                        "capabilities": ["CAP-001"],
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                    }
+                ],
+                caps=[{"id": "CAP-001", "owner_node": "auth_core", "title": "Auth cap"}],
+            )
+            for rel in ("src/auth/a.py", "src/auth/b.py", "src/auth/c.py", "src/orphan.py"):
+                _write_file(root / rel, "x = 1\n")
+
+            cfg = load_config(root)
+
+            # 1. Reading an unmapped file is a silent no-op and NEVER unlocks [SpecUnmappedTarget] on edit
+            orphan_read = evaluate_read_prewarm_context(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-neg",
+                    "artifactDirectoryPath": str(art_dir),
+                    "toolCall": {"name": "read_file", "args": {"Path": "src/orphan.py"}},
+                },
+                repo_root=root,
+                hook_root=root,
+                config=cfg,
+                cmd_worktree=root,
+            )
+            self.assertIsNone(orphan_read)
+            orphan_edit = evaluate_pre_edit_context_gate(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-neg",
+                    "artifactDirectoryPath": str(art_dir),
+                    "toolCall": {"name": "edit_file", "args": {"Path": "src/orphan.py"}},
+                },
+                repo_root=root,
+                hook_root=root,
+                config=cfg,
+                cmd_worktree=root,
+            )
+            self.assertIsNotNone(orphan_edit)
+            assert orphan_edit is not None
+            self.assertIn("[SpecUnmappedTarget]", orphan_edit)
+
+            # 2. Directory/search tools (grep_search) do NOT trigger read pre-warm
+            grep_read = evaluate_read_prewarm_context(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-neg",
+                    "artifactDirectoryPath": str(art_dir),
+                    "toolCall": {"name": "grep_search", "args": {"SearchPath": "src/auth/a.py"}},
+                },
+                repo_root=root,
+                hook_root=root,
+                config=cfg,
+                cmd_worktree=root,
+            )
+            self.assertIsNone(grep_read)
+
+            # 3. Parallel read_file calls on the same node inject additionalContext ONCE (zero duplicate context)
+            par_art = Path(tmp) / "art_par_read"
+            par_art.mkdir(parents=True, exist_ok=True)
+            read_files = ["src/auth/a.py", "src/auth/b.py", "src/auth/c.py"]
+            barrier = threading.Barrier(len(read_files))
+
+            def _par_read(rel: str) -> dict[str, object] | None:
+                barrier.wait(timeout=5.0)
+                return evaluate_read_prewarm_context(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-par-read",
+                        "artifactDirectoryPath": str(par_art),
+                        "toolCall": {"name": "read_file", "args": {"Path": rel}},
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                )
+
+            with ThreadPoolExecutor(max_workers=len(read_files)) as pool:
+                read_results = list(pool.map(_par_read, read_files))
+
+            injected = [r for r in read_results if r is not None]
+            self.assertEqual(len(injected), 1, f"Expected exactly 1 read pre-warm injection, got {len(injected)}")
+            self.assertEqual(injected[0]["decision"], "allow")
+
+            # 4. Broken spec fails OPEN on read_file (returns None, never blocks reading), while edit_file still fails CLOSED
+            (root / "spec" / "capabilities" / "CAP-001.md").write_text("not valid frontmatter\n", encoding="utf-8")
+            broken_art = Path(tmp) / "art_broken"
+            broken_art.mkdir(parents=True, exist_ok=True)
+            self.assertIsNone(
+                evaluate_read_prewarm_context(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-broken",
+                        "artifactDirectoryPath": str(broken_art),
+                        "toolCall": {"name": "read_file", "args": {"Path": "src/auth/a.py"}},
+                    },
+                    repo_root=root,
+                    hook_root=root,
+                    config=cfg,
+                    cmd_worktree=root,
+                )
+            )
+            broken_edit = evaluate_pre_edit_context_gate(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-broken",
+                    "artifactDirectoryPath": str(broken_art),
+                    "toolCall": {"name": "edit_file", "args": {"Path": "src/auth/a.py"}},
+                },
+                repo_root=root,
+                hook_root=root,
+                config=cfg,
+                cmd_worktree=root,
+            )
+            self.assertIsNotNone(broken_edit)
+            assert broken_edit is not None
+            self.assertIn("[SpecPreEditContext] Spec validation failed", broken_edit)
 
 
 if __name__ == "__main__":
