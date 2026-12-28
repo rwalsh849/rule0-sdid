@@ -71,9 +71,11 @@ from sdid._spec_evals import (
 from sdid._spec_gaps import (
     ack_spec_gaps,
     audit_prose_code_ref_hygiene as audit_prose_code_ref_hygiene,
+    build_spec_gaps_audit,
     record_manual_spec_gap,
     record_search_outcome,
     record_spec_lookup_receipt,
+    render_spec_gaps_audit_markdown,
     resolve_session_id,
 )
 from sdid._spec_numeric import (
@@ -114,6 +116,7 @@ from sdid._spec_validators import (
     validate_hazards,
     validate_logic_first_decision_scope,
     validate_schemas,
+    validate_sim_coverage_policies,
     validate_stale_decision_links,
     validate_system_graph,
 )
@@ -220,8 +223,11 @@ def validate_spec(
         cfg=cfg,
         errors=errors,
     )
+    ledger_calibrations: Optional[Dict[str, Set[str]]] = {} if ledger_files is not None else None
     ledger_outcomes: Optional[Dict[str, Set[str]]] = (
-        load_ledger_outcomes(ledger_files, errors, cfg=cfg) if ledger_files is not None else None
+        load_ledger_outcomes(ledger_files, errors, cfg=cfg, calibration_out=ledger_calibrations)
+        if ledger_files is not None
+        else None
     )
     validate_snapshot_ledger_if_present(spec_path, root, spec_rel, errors)
 
@@ -266,6 +272,15 @@ def validate_spec(
             errors.append(f"[Contracts] {exc}")
 
     validate_cross_links(nodes_by_id, caps, decs, errors)
+    validate_sim_coverage_policies(
+        root,
+        decs,
+        hazards,
+        cfg,
+        errors,
+        explicit_ledger_files=ledger_files,
+        ledger_calibrations=ledger_calibrations,
+    )
     validate_eval_decision_cross_links(decs, evals, errors)
     tier_inversion_findings = validate_logic_first_decision_scope(root, caps, decs)
     warnings: List[str] = []
@@ -1140,6 +1155,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --scorecard, exit non-zero when spec_self_sufficiency_pct falls below configured spec.min_self_sufficiency_pct",
     )
     parser.add_argument(
+        "--audit-gaps",
+        action="store_true",
+        help="Emit read-only Spec Gaps & sim_coverage classification gap audit",
+    )
+    parser.add_argument(
         "--ack-gaps",
         action="store_true",
         help="Append metadata-only gap_backfilled watermark event(s) to <common_gitdir>/rule0_spec_gaps.jsonl (requires --node NODE_ID ... or --all)",
@@ -1260,8 +1280,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--extractor requires --diff-external-lock")
     if args.external_lock is not None and not (args.check_external_locks or args.diff_external_lock is not None):
         parser.error("--external-lock requires --check-external-locks or --diff-external-lock")
-    if args.window_days is not None and not args.scorecard:
-        parser.error("--window-days requires --scorecard")
+    if args.window_days is not None and not (args.scorecard or args.audit_gaps):
+        parser.error("--window-days requires --scorecard or --audit-gaps")
     if args.window_days is not None and args.window_days < 1:
         parser.error("--window-days must be >= 1")
     if args.top_k < 1:
@@ -1318,6 +1338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.check_external_locks,
             args.diff_external_lock is not None,
             args.scorecard,
+            args.audit_gaps,
             args.record_gap,
             args.ack_gaps,
             args.check_prose_code_ref_hygiene,
@@ -2089,6 +2110,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             errs = ack_res.get("errors") or ["Failed writing gap_backfilled watermark (not a Git repository, symlinked log, or telemetry disabled)."]
             for err in errs:
                 print(f"SPEC VIOLATION: {err}")
+
+    if args.audit_gaps:
+        gap_window = args.window_days if args.window_days is not None else 30
+        gap_res = build_spec_gaps_audit(
+            root,
+            cfg,
+            spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
+            window_days=gap_window,
+        )
+        if args.json:
+            json_payload["audit_gaps"] = gap_res
+        else:
+            print(render_spec_gaps_audit_markdown(gap_res).rstrip())
 
     if args.scorecard:
         sc_window = args.window_days if args.window_days is not None else 30

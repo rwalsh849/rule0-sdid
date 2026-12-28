@@ -110,3 +110,4 @@
 | `issue` | `rwalsh849/rule0-sdid#73` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#74` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#8` | CAP-004 | DEC-003 |
+| `issue` | `rwalsh849/rule0-sdid#82` | CAP-002, CAP-003 | - |

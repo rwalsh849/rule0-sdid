@@ -22,6 +22,7 @@ from sdid._spec_parity import validate_optional_test_field, validate_verificatio
 from sdid._spec_snapshot import parse_semver
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
     SpecGuardError,
     VALID_BLOCKING_FOR,
     VALID_OPEN_QUESTION_KEYS,
@@ -69,6 +70,29 @@ VALID_HAZARD_STATUSES: frozenset[str] = frozenset(
         "open",
     }
 )
+
+VALID_SIM_COVERAGE_MODES: frozenset[str] = frozenset(
+    {
+        "sim_executable",
+        "sim_modeled_uncalibrated",
+        "hw_only_not_sim_modelable",
+    }
+)
+VALID_SIM_COVERAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "mode",
+        "sim_tests",
+        "hw_gate_refs",
+        "calibration_flag",
+    }
+)
+_CALIBRATION_TRIGGER_RE = re.compile(
+    r"\b(?:calibrat\w*|bench\w*|field|hardware|hw|empirical|measur\w*)\b",
+    re.IGNORECASE,
+)
+_HW_GATE_ISSUE_PR_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#?([1-9][0-9]*)$")
+_HW_GATE_TICKET_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$")
+_HW_GATE_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 _HAZARD_ID_RE = re.compile(r"^HAZ-[A-Z0-9]+(?:-[A-Z0-9]+)*$")
 
@@ -744,7 +768,12 @@ def validate_decisions(
                 dec_file, repo_root, source=f"{spec_rel}/decisions/{dec_file.name}"
             )
             raw = resolved_dec.read_text(encoding="utf-8")
-            parsed = parse_yaml_subset_frontmatter(raw, source=rel, flat_mapping_keys=DEC_FLAT_MAPPING_KEYS)
+            parsed = parse_yaml_subset_frontmatter(
+                raw,
+                source=rel,
+                flat_mapping_keys=DEC_FLAT_MAPPING_KEYS,
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+            )
         except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
             errors.append(f"[Decisions] {exc}")
             continue
@@ -808,6 +837,15 @@ def validate_decisions(
         neg_vtests = _validate_optional_negative_tests(
             fm, repo_root=repo_root, rel=rel, prefix="[Decisions]", errors=errors
         )
+        sim_cov = validate_sim_coverage(
+            fm,
+            repo_root=repo_root,
+            rel=rel,
+            prefix="[Decisions]",
+            reopen_triggers=reopen_triggers,
+            evidence_refs=evidence_refs,
+            errors=errors,
+        )
 
         dec_entry: Dict[str, Any] = {
             "id": did,
@@ -830,6 +868,8 @@ def validate_decisions(
             dec_entry["verification_tests"] = vtests
         if neg_vtests is not None:
             dec_entry["negative_verification_tests"] = neg_vtests
+        if sim_cov is not None:
+            dec_entry["sim_coverage"] = sim_cov
         dec_entry.update(extra_fields)
         if open_questions:
             dec_entry["open_questions"] = open_questions
@@ -1129,7 +1169,11 @@ def validate_hazards(
                 haz_file, repo_root, source=f"{haz_file.parent.name}/{haz_file.name}"
             )
             raw = resolved_haz.read_text(encoding="utf-8")
-            parsed = parse_yaml_subset_frontmatter(raw, source=rel)
+            parsed = parse_yaml_subset_frontmatter(
+                raw,
+                source=rel,
+                structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+            )
         except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
             errors.append(f"[Hazards] {exc}")
             continue
@@ -1222,6 +1266,14 @@ def validate_hazards(
         neg_vtests = _validate_optional_negative_tests(
             fm, repo_root=repo_root, rel=rel, prefix="[Hazards]", errors=errors
         )
+        sim_cov = validate_sim_coverage(
+            fm,
+            repo_root=repo_root,
+            rel=rel,
+            prefix="[Hazards]",
+            reopen_triggers=reopen_triggers,
+            errors=errors,
+        )
 
         if status == "mitigated":
             if not dec_refs:
@@ -1254,6 +1306,8 @@ def validate_hazards(
         }
         if neg_vtests is not None:
             haz_entry["negative_verification_tests"] = neg_vtests
+        if sim_cov is not None:
+            haz_entry["sim_coverage"] = sim_cov
         hazards[hid] = haz_entry
 
     return hazards, referenced_contracts
@@ -1714,4 +1768,401 @@ def audit_spec_links(
                             reported_on_line.add(path_part)
 
     return violations
+
+
+def _validate_hw_gate_refs(
+    raw_refs: Sequence[str],
+    *,
+    repo_root: Path,
+    rel: str,
+    prefix: str,
+    errors: List[str],
+) -> List[str]:
+    norm: List[str] = []
+    for ref in raw_refs:
+        if ref.startswith("issue:"):
+            val = ref[len("issue:") :].strip()
+            if not (_HW_GATE_ISSUE_PR_RE.match(val) or _HW_GATE_TICKET_RE.match(val)):
+                errors.append(
+                    f"{prefix} [SpecSimCoverage] {rel}: invalid issue ref {ref!r} in sim_coverage.hw_gate_refs"
+                )
+                continue
+        elif ref.startswith("pr:"):
+            val = ref[len("pr:") :].strip()
+            if not _HW_GATE_ISSUE_PR_RE.match(val):
+                errors.append(
+                    f"{prefix} [SpecSimCoverage] {rel}: invalid pr ref {ref!r} in sim_coverage.hw_gate_refs"
+                )
+                continue
+        elif ref.startswith("commit:"):
+            val = ref[len("commit:") :].strip()
+            if not _HW_GATE_SHA_RE.match(val):
+                errors.append(
+                    f"{prefix} [SpecSimCoverage] {rel}: invalid commit ref {ref!r} in sim_coverage.hw_gate_refs"
+                )
+                continue
+        elif ref.startswith("run:"):
+            if not ref[len("run:") :].strip():
+                errors.append(
+                    f"{prefix} [SpecSimCoverage] {rel}: empty run_id in sim_coverage.hw_gate_refs {ref!r}"
+                )
+                continue
+        elif ref.startswith(("doc:", "test:", "audit:")):
+            ref_kind, target = ref.split(":", 1)
+            target = target.strip()
+            if not target:
+                errors.append(
+                    f"{prefix} [SpecSimCoverage] {rel}: empty path in {ref_kind} ref {ref!r} in sim_coverage.hw_gate_refs"
+                )
+                continue
+            try:
+                resolved = resolve_inside_root(target, repo_root, field=f"sim_coverage.hw_gate_refs[{ref_kind}]", source=rel)
+            except SpecGuardError as exc:
+                errors.append(f"{prefix} [SpecSimCoverage] {exc}")
+                continue
+            if not resolved.is_file():
+                errors.append(
+                    f"{prefix} [SpecSimCoverage] {rel}: {ref_kind} ref {ref!r} in sim_coverage.hw_gate_refs does not exist on disk"
+                )
+                continue
+        else:
+            errors.append(
+                f"{prefix} [SpecSimCoverage] {rel}: sim_coverage.hw_gate_refs entry {ref!r} must use a typed prefix "
+                "(issue:, pr:, doc:, test:, audit:, run:, or commit:)"
+            )
+            continue
+        norm.append(ref)
+    return sorted(set(norm))
+
+
+def validate_sim_coverage(
+    fm: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    rel: str,
+    prefix: str,
+    reopen_triggers: Sequence[str],
+    evidence_refs: Sequence[str] = (),
+    errors: List[str],
+) -> Optional[Dict[str, Any]]:
+    """Validate optional structured `sim_coverage` frontmatter on `DEC-*.md` and `HAZ-*.md` (`#82`)."""
+    if "sim_coverage" not in fm or fm["sim_coverage"] is None:
+        return None
+    raw_sc = fm["sim_coverage"]
+    if not isinstance(raw_sc, Mapping):
+        errors.append(
+            f"{prefix} [SpecSimCoverage] {rel}: 'sim_coverage' must be a mapping block, got {type(raw_sc).__name__}"
+        )
+        return None
+
+    unknown = sorted(set(raw_sc.keys()) - VALID_SIM_COVERAGE_KEYS)
+    if unknown:
+        errors.append(
+            f"{prefix} [SpecSimCoverage] {rel}: unknown key(s) {unknown} in 'sim_coverage'; "
+            f"allowed={sorted(VALID_SIM_COVERAGE_KEYS)}"
+        )
+
+    if "mode" not in raw_sc or raw_sc["mode"] is None:
+        errors.append(f"{prefix} [SpecSimCoverage] {rel}: 'sim_coverage' missing required key 'mode'")
+        return None
+    ok_mode, mode = _collect_field(
+        _require_nonempty_str,
+        raw_sc["mode"],
+        field="sim_coverage.mode",
+        source=rel,
+        errors=errors,
+        prefix=f"{prefix} [SpecSimCoverage]",
+        default="",
+    )
+    if not ok_mode:
+        return None
+    if mode not in VALID_SIM_COVERAGE_MODES:
+        errors.append(
+            f"{prefix} [SpecSimCoverage] {rel}: invalid sim_coverage.mode {mode!r}; "
+            f"allowed={sorted(VALID_SIM_COVERAGE_MODES)}"
+        )
+        return None
+
+    sim_tests_raw: List[str] = []
+    if "sim_tests" in raw_sc and raw_sc["sim_tests"] is not None:
+        _ok_st, sim_tests_raw = _collect_field(
+            _require_str_list,
+            raw_sc["sim_tests"],
+            field="sim_coverage.sim_tests",
+            source=rel,
+            allow_empty=True,
+            errors=errors,
+            prefix=f"{prefix} [SpecSimCoverage]",
+            default=[],
+        )
+    norm_sim_tests = (
+        validate_verification_test_refs(
+            sim_tests_raw,
+            repo_root=repo_root,
+            rel=rel,
+            prefix=f"{prefix} [SpecSimCoverage]",
+            field="sim_coverage.sim_tests",
+            errors=errors,
+        )
+        if sim_tests_raw
+        else []
+    )
+
+    hw_refs_raw: List[str] = []
+    if "hw_gate_refs" in raw_sc and raw_sc["hw_gate_refs"] is not None:
+        _ok_hw, hw_refs_raw = _collect_field(
+            _require_str_list,
+            raw_sc["hw_gate_refs"],
+            field="sim_coverage.hw_gate_refs",
+            source=rel,
+            allow_empty=True,
+            errors=errors,
+            prefix=f"{prefix} [SpecSimCoverage]",
+            default=[],
+        )
+    norm_hw_refs = (
+        _validate_hw_gate_refs(hw_refs_raw, repo_root=repo_root, rel=rel, prefix=prefix, errors=errors)
+        if hw_refs_raw
+        else []
+    )
+
+    calibration_flag: Optional[str] = None
+    if "calibration_flag" in raw_sc and raw_sc["calibration_flag"] is not None:
+        ok_cf, cf_val = _collect_field(
+            _require_nonempty_str,
+            raw_sc["calibration_flag"],
+            field="sim_coverage.calibration_flag",
+            source=rel,
+            errors=errors,
+            prefix=f"{prefix} [SpecSimCoverage]",
+            default="",
+        )
+        if ok_cf:
+            calibration_flag = cf_val
+
+    if mode == "sim_executable":
+        if not sim_tests_raw:
+            errors.append(
+                f"{prefix} [SpecSimCoverage] {rel}: sim_coverage.mode='sim_executable' requires non-empty 'sim_tests'"
+            )
+    elif mode == "sim_modeled_uncalibrated":
+        if not sim_tests_raw:
+            errors.append(
+                f"{prefix} [SpecSimCoverage] {rel}: sim_coverage.mode='sim_modeled_uncalibrated' requires non-empty 'sim_tests'"
+            )
+        has_cal_trigger = any(_CALIBRATION_TRIGGER_RE.search(str(t)) for t in reopen_triggers)
+        if not hw_refs_raw and not has_cal_trigger:
+            errors.append(
+                f"{prefix} [SpecSimCoverage] {rel}: sim_coverage.mode='sim_modeled_uncalibrated' requires non-empty "
+                "'hw_gate_refs' or a calibration-tracking 'reopen_triggers' entry"
+            )
+        has_assumption_ref = any(str(ref).startswith("assumption:") for ref in evidence_refs)
+        if not calibration_flag and not has_assumption_ref:
+            errors.append(
+                f"{prefix} [SpecSimCoverage] {rel}: sim_coverage.mode='sim_modeled_uncalibrated' requires "
+                "'calibration_flag' (or an 'assumption:' evidence_ref)"
+            )
+    elif mode == "hw_only_not_sim_modelable":
+        if not hw_refs_raw:
+            errors.append(
+                f"{prefix} [SpecSimCoverage] {rel}: sim_coverage.mode='hw_only_not_sim_modelable' requires non-empty 'hw_gate_refs'"
+            )
+
+    entry: Dict[str, Any] = {
+        "mode": mode,
+        "sim_tests": norm_sim_tests,
+        "hw_gate_refs": norm_hw_refs,
+    }
+    if calibration_flag is not None:
+        entry["calibration_flag"] = calibration_flag
+    return entry
+
+
+def _discover_ledger_calibrations(
+    root: Path,
+    cfg: ProjectConfig,
+    explicit_ledger_files: Optional[Sequence[Path]],
+    existing_calibrations: Optional[Mapping[str, Set[str]]],
+) -> Dict[str, Set[str]]:
+    if existing_calibrations is not None:
+        return {k: set(v) for k, v in existing_calibrations.items()}
+    from sdid.ledger import load_ledger_entries, validate_ledger_row_calibration_status
+
+    candidates: List[Path] = []
+    if explicit_ledger_files is not None:
+        candidates.extend(explicit_ledger_files)
+    else:
+        raw_specs: Sequence[str] = (
+            cfg.spec.ledger_paths if cfg.spec.ledger_paths else (cfg.ledger.default_ledger_relpath,)
+        )
+        for raw in raw_specs:
+            raw_str = str(raw)
+            if any(ch in raw_str for ch in ("*", "?", "[")):
+                pattern = raw_str if os.path.isabs(raw_str) else str(root / raw_str)
+                candidates.extend(sorted(Path(p).resolve() for p in globlib.glob(pattern, recursive=True) if Path(p).is_file()))
+            else:
+                cand = Path(raw_str)
+                cand = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+                if cand.is_file():
+                    candidates.append(cand)
+    out: Dict[str, Set[str]] = {}
+    seen: Set[Path] = set()
+    for lp in candidates:
+        if lp in seen or not lp.is_file():
+            continue
+        seen.add(lp)
+        try:
+            rows = load_ledger_entries(lp)
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        for row in rows:
+            rid = str(row.get("run_id") or "").strip()
+            cal_val, _ = validate_ledger_row_calibration_status(row)
+            if rid and cal_val:
+                out.setdefault(rid, set()).add(cal_val)
+    return out
+
+
+def validate_sim_coverage_policies(
+    repo_root: Path,
+    decs: Mapping[str, Mapping[str, Any]],
+    hazards: Mapping[str, Mapping[str, Any]],
+    cfg: ProjectConfig,
+    errors: List[str],
+    *,
+    explicit_ledger_files: Optional[Sequence[Path]] = None,
+    ledger_calibrations: Optional[Mapping[str, Set[str]]] = None,
+) -> None:
+    """Enforce opt-in `require_sim_coverage_on_*` and `forbid_uncalibrated_sim_for_accepted` gates (`#82`)."""
+    if getattr(cfg.spec, "require_sim_coverage_on_hazards", False):
+        for hid, haz in sorted(hazards.items()):
+            if "sim_coverage" not in haz:
+                errors.append(
+                    f"[SpecSimCoverageMissing] {haz['path']}: hazard {hid!r} is missing required 'sim_coverage' "
+                    "classification (spec.require_sim_coverage_on_hazards=true)"
+                )
+
+    if getattr(cfg.spec, "require_sim_coverage_on_decisions", False):
+        for did, dec in sorted(decs.items()):
+            status = str(dec.get("status") or "").strip()
+            if status in ("rejected", "superseded"):
+                continue
+            if "sim_coverage" not in dec:
+                errors.append(
+                    f"[SpecSimCoverageMissing] {dec['path']}: decision {did!r} (status={status!r}) is missing "
+                    "required 'sim_coverage' classification (spec.require_sim_coverage_on_decisions=true)"
+                )
+
+    if getattr(cfg.spec, "forbid_uncalibrated_sim_for_accepted", False):
+        cal_map = _discover_ledger_calibrations(
+            Path(repo_root).resolve(),
+            cfg,
+            explicit_ledger_files,
+            ledger_calibrations,
+        )
+        for did, dec in sorted(decs.items()):
+            if str(dec.get("status") or "").strip() != "accepted":
+                continue
+            rel = str(dec.get("path") or did)
+            sc = dec.get("sim_coverage")
+            if isinstance(sc, Mapping) and sc.get("mode") == "sim_modeled_uncalibrated":
+                errors.append(
+                    f"[SpecUncalibratedSimAccepted] {rel}: accepted decision {did!r} has "
+                    "sim_coverage.mode='sim_modeled_uncalibrated' (complete empirical calibration and update "
+                    "sim_coverage.mode before promoting to status: accepted)"
+                )
+                continue
+
+            ev_refs = [str(r) for r in (dec.get("evidence_refs") or ())]
+            cited_runs: List[str] = []
+            for ref in ev_refs:
+                if ref.startswith("run:"):
+                    rid = ref[len("run:") :].strip()
+                    if rid:
+                        cited_runs.append(rid)
+                elif ":" not in ref and ref in cal_map:
+                    cited_runs.append(ref)
+
+            uncalibrated_runs = [
+                rid
+                for rid in cited_runs
+                if "modeled_uncalibrated" in cal_map.get(rid, ()) and "empirical" not in cal_map.get(rid, ())
+            ]
+            has_test_or_audit = any(ref.startswith(("test:", "audit:")) for ref in ev_refs)
+            has_explicit_empirical_run = any("empirical" in cal_map.get(rid, ()) for rid in cited_runs)
+            has_non_uncalibrated_run = any(rid not in uncalibrated_runs for rid in cited_runs)
+
+            if uncalibrated_runs and not (has_explicit_empirical_run or has_test_or_audit):
+                errors.append(
+                    f"[SpecUncalibratedSimAccepted] {rel}: accepted decision {did!r} cites modeled_uncalibrated "
+                    f"ledger run(s) {uncalibrated_runs} without an empirical calibration record "
+                    "(empirical run:, test:, or audit: ref)"
+                )
+            elif any(ref.startswith("assumption:") for ref in ev_refs) and not (
+                has_non_uncalibrated_run or has_test_or_audit
+            ):
+                errors.append(
+                    f"[SpecUncalibratedSimAccepted] {rel}: accepted decision {did!r} relies on assumption: "
+                    "evidence without an empirical calibration record (empirical run:, test:, or audit: ref)"
+                )
+
+
+def summarize_sim_coverage(
+    validated: Mapping[str, Any],
+    cfg: ProjectConfig,
+) -> Dict[str, Any]:
+    """Summarize `sim_coverage` classifications and missing/uncalibrated gaps across decisions and hazards (`#82`)."""
+    decs = validated.get("decisions") or {}
+    hazards = validated.get("hazards") or {}
+    dec_counts = {m: 0 for m in sorted(VALID_SIM_COVERAGE_MODES)}
+    dec_counts["unclassified"] = 0
+    haz_counts = {m: 0 for m in sorted(VALID_SIM_COVERAGE_MODES)}
+    haz_counts["unclassified"] = 0
+
+    unclassified_decs: List[str] = []
+    unclassified_hazs: List[str] = []
+    uncalibrated_accepted: List[str] = []
+    classified_total = 0
+
+    for did, dec in sorted(decs.items()):
+        status = str(dec.get("status") or "").strip()
+        if status in ("rejected", "superseded"):
+            continue
+        sc = dec.get("sim_coverage")
+        mode = sc.get("mode") if isinstance(sc, Mapping) else None
+        if mode in VALID_SIM_COVERAGE_MODES:
+            dec_counts[mode] += 1
+            classified_total += 1
+            if status == "accepted" and mode == "sim_modeled_uncalibrated":
+                uncalibrated_accepted.append(did)
+        else:
+            dec_counts["unclassified"] += 1
+            unclassified_decs.append(did)
+
+    for hid, haz in sorted(hazards.items()):
+        sc = haz.get("sim_coverage")
+        mode = sc.get("mode") if isinstance(sc, Mapping) else None
+        if mode in VALID_SIM_COVERAGE_MODES:
+            haz_counts[mode] += 1
+            classified_total += 1
+        else:
+            haz_counts["unclassified"] += 1
+            unclassified_hazs.append(hid)
+
+    req_decs = bool(getattr(cfg.spec, "require_sim_coverage_on_decisions", False))
+    req_hazs = bool(getattr(cfg.spec, "require_sim_coverage_on_hazards", False))
+    forbid_uncal = bool(getattr(cfg.spec, "forbid_uncalibrated_sim_for_accepted", False))
+    applicable = bool(classified_total > 0 or req_decs or req_hazs or forbid_uncal)
+
+    return {
+        "applicable": applicable,
+        "require_sim_coverage_on_decisions": req_decs,
+        "require_sim_coverage_on_hazards": req_hazs,
+        "forbid_uncalibrated_sim_for_accepted": forbid_uncal,
+        "decisions_by_mode": dec_counts,
+        "hazards_by_mode": haz_counts,
+        "unclassified_decision_ids": unclassified_decs,
+        "unclassified_hazard_ids": unclassified_hazs,
+        "uncalibrated_accepted_decision_ids": uncalibrated_accepted,
+    }
 

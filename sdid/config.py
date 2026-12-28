@@ -237,6 +237,9 @@ class SpecConfig:
     stale_decision_link_policy: str = "warn"
     check_spec_links: bool = False
     behavior_coverage_include_companion_refs: bool = False
+    require_sim_coverage_on_hazards: bool = False
+    require_sim_coverage_on_decisions: bool = False
+    forbid_uncalibrated_sim_for_accepted: bool = False
 
 
 def resolve_prose_code_ref_hygiene_policy(spec_cfg: Any) -> str:
@@ -334,6 +337,9 @@ _KNOWN_SPEC_KEYS = frozenset(
         "stale_decision_link_policy",
         "check_spec_links",
         "behavior_coverage_include_companion_refs",
+        "require_sim_coverage_on_hazards",
+        "require_sim_coverage_on_decisions",
+        "forbid_uncalibrated_sim_for_accepted",
     }
 )
 
@@ -781,6 +787,24 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         )
         if "behavior_coverage_include_companion_refs" in raw
         else defaults.behavior_coverage_include_companion_refs,
+        require_sim_coverage_on_hazards=_require_bool(
+            raw["require_sim_coverage_on_hazards"],
+            "spec.require_sim_coverage_on_hazards",
+        )
+        if "require_sim_coverage_on_hazards" in raw
+        else defaults.require_sim_coverage_on_hazards,
+        require_sim_coverage_on_decisions=_require_bool(
+            raw["require_sim_coverage_on_decisions"],
+            "spec.require_sim_coverage_on_decisions",
+        )
+        if "require_sim_coverage_on_decisions" in raw
+        else defaults.require_sim_coverage_on_decisions,
+        forbid_uncalibrated_sim_for_accepted=_require_bool(
+            raw["forbid_uncalibrated_sim_for_accepted"],
+            "spec.forbid_uncalibrated_sim_for_accepted",
+        )
+        if "forbid_uncalibrated_sim_for_accepted" in raw
+        else defaults.forbid_uncalibrated_sim_for_accepted,
     )
 
 

@@ -120,6 +120,8 @@
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_multi_owner_unmapped_partial_cli_and_symlink_fail_closed",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_negative_invalid_window_days_and_missing_spec_dir_fail_closed",
+        "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_forbid_uncalibrated_sim_for_accepted_and_ledger_calibration_status",
+        "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_negative_invalid_missing_sim_coverage_and_required_config_gates_fail_closed",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_negative_search_and_budget_validation_fail_closed",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_tier_inversion_decision_scope_and_raw_ingest_imports_fail_closed"
       ],
@@ -146,7 +148,8 @@
         "rwalsh849/rule0-sdid#71",
         "rwalsh849/rule0-sdid#72",
         "rwalsh849/rule0-sdid#73",
-        "rwalsh849/rule0-sdid#74"
+        "rwalsh849/rule0-sdid#74",
+        "rwalsh849/rule0-sdid#82"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -180,6 +183,7 @@
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_contract_schema_survival_system_graph_stability_coupling_and_hill_climbing_yield",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_dec_survival_lifecycle_vs_triggered_vs_unplanned_right_censoring_and_blast_radius",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_four_quadrant_diagnosis_cli_and_sdid_plugin_on_scorecard",
+        "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_all_three_sim_coverage_modes_compile_and_surface_in_context_scorecard_audit_gaps",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_compact_spec_index_auto_diet_and_hub_node_budget_pins_invariants",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_lexical_search_ranking_section_ranges_kind_filter_and_self_chaining",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_properly_layered_service_to_interface_and_advisory_only_pass"
@@ -202,7 +206,8 @@
       "schemas": [],
       "source_issues": [
         "rwalsh849/rule0-sdid#34",
-        "rwalsh849/rule0-sdid#37"
+        "rwalsh849/rule0-sdid#37",
+        "rwalsh849/rule0-sdid#82"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -294,7 +299,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 23,
+    "issue_count": 24,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -439,6 +444,13 @@
         "decisions": [
           "DEC-003"
         ]
+      },
+      "rwalsh849/rule0-sdid#82": {
+        "capabilities": [
+          "CAP-002",
+          "CAP-003"
+        ],
+        "decisions": []
       }
     },
     "pr_count": 0,
@@ -466,7 +478,8 @@
       "rwalsh849/rule0-sdid#72",
       "rwalsh849/rule0-sdid#73",
       "rwalsh849/rule0-sdid#74",
-      "rwalsh849/rule0-sdid#8"
+      "rwalsh849/rule0-sdid#8",
+      "rwalsh849/rule0-sdid#82"
     ],
     "source_prs": []
   },

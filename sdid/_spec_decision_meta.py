@@ -501,8 +501,24 @@ def validate_decision_lineage(
         _find_lineage_cycles(decs, fields=("extends", "supersedes"), label="extends/supersedes", errors=errors)
 
 
+def format_sim_coverage_context_line(sc: Mapping[str, Any]) -> str:
+    """Render a concise single-line `sim_coverage` summary for `--context-for` Markdown slices."""
+    mode = str(sc.get("mode") or "")
+    parts = [f"mode=`{mode}`"]
+    sim_tests = list(sc.get("sim_tests") or ())
+    if sim_tests:
+        parts.append(f"sim_tests=[{', '.join(sim_tests)}]")
+    hw_refs = list(sc.get("hw_gate_refs") or ())
+    if hw_refs:
+        parts.append(f"hw_gate_refs=[{', '.join(hw_refs)}]")
+    cal_flag = sc.get("calibration_flag")
+    if cal_flag:
+        parts.append(f"calibration_flag=`{cal_flag}`")
+    return f"  - sim_coverage: {'; '.join(parts)}"
+
+
 def render_decision_metadata_context_lines(dec: Mapping[str, Any]) -> List[str]:
-    """Render optional `DEC-019` lineage, operating_envelope, and alternatives lines for `--context-for`."""
+    """Render optional `DEC-019` lineage, operating_envelope, alternatives, and `sim_coverage` lines for `--context-for`."""
     lines: List[str] = []
     if dec.get("extends"):
         lines.append(f"  - extends: {', '.join(dec['extends'])}")
@@ -511,6 +527,8 @@ def render_decision_metadata_context_lines(dec: Mapping[str, Any]) -> List[str]:
     if dec.get("operating_envelope"):
         env_str = ", ".join(f"{k}={v}" for k, v in sorted(dec["operating_envelope"].items()))
         lines.append(f"  - operating_envelope: {env_str}")
+    if isinstance(dec.get("sim_coverage"), Mapping):
+        lines.append(format_sim_coverage_context_line(dec["sim_coverage"]))
     if dec.get("alternatives_considered"):
         lines.append("  - alternatives_considered:")
         for alt in dec["alternatives_considered"]:

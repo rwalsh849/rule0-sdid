@@ -416,6 +416,25 @@ def validate_ledger_row_status(
     return status, []
 
 
+VALID_CALIBRATION_STATUSES: frozenset[str] = frozenset({"empirical", "modeled_uncalibrated"})
+
+
+def validate_ledger_row_calibration_status(
+    rec: Mapping[str, Any], *, row_label: str = ""
+) -> Tuple[Optional[str], List[str]]:
+    """Validate optional `calibration_status` (`empirical` | `modeled_uncalibrated`) fail-closed."""
+    if not isinstance(rec, Mapping) or "calibration_status" not in rec or rec["calibration_status"] is None:
+        return None, []
+    ctx = row_label or f"run {str(rec.get('run_id') or '').strip()!r}"
+    raw = rec["calibration_status"]
+    if not isinstance(raw, str) or raw.strip() not in VALID_CALIBRATION_STATUSES:
+        return None, [
+            f"[LedgerSchemaDrift] {ctx}: invalid 'calibration_status' {raw!r} "
+            f"(expected one of {sorted(VALID_CALIBRATION_STATUSES)})"
+        ]
+    return raw.strip(), []
+
+
 def compute_env_provenance_sha256(block: Mapping[str, Any]) -> str:
     """Compute canonical self-integrity SHA-256 over ``env_provenance`` excluding ``provenance_sha256``."""
     payload = {k: v for k, v in block.items() if k != "provenance_sha256"}
@@ -991,6 +1010,8 @@ def verify_ledger_file(
         row_label = f"Row {idx} ({rid})"
         status, status_issues = validate_ledger_row_status(rec, row_label=row_label)
         issues.extend(status_issues)
+        _, cal_issues = validate_ledger_row_calibration_status(rec, row_label=row_label)
+        issues.extend(cal_issues)
         issues.extend(
             check_row_env_provenance(
                 rec,
@@ -1065,6 +1086,9 @@ def upsert_experiment_run(
     status, status_issues = validate_ledger_row_status(status_probe, row_label=f"run {run_id!r}")
     if status_issues or status is None:
         raise ValueError("; ".join(status_issues) if status_issues else f"Invalid status for run {run_id!r}.")
+    _, cal_issues = validate_ledger_row_calibration_status(record, row_label=f"run {run_id!r}")
+    if cal_issues:
+        raise ValueError("; ".join(cal_issues))
 
     raw_env_prov = record.get("env_provenance")
     default_dirty = (

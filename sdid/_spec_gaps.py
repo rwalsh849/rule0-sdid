@@ -25,7 +25,13 @@ try:
 except ImportError:  # Windows
     _fcntl = None  # type: ignore[assignment]
 
-from sdid._spec_yaml import SpecGuardError, resolve_inside_root
+from sdid._spec_yaml import (
+    DEC_FLAT_MAPPING_KEYS,
+    SIM_COVERAGE_STRUCTURED_KEYS,
+    SpecGuardError,
+    parse_yaml_subset_frontmatter,
+    resolve_inside_root,
+)
 from sdid.config import ProjectConfig, load_config, resolve_prose_code_ref_hygiene_policy
 
 SPEC_GAP_LOG_FILENAME = "rule0_spec_gaps.jsonl"
@@ -1512,3 +1518,201 @@ def advise_prose_code_ref_hygiene(
         ),
         "files": flagged,
     }
+
+
+_VALID_SIM_COVERAGE_MODES_SUMMARY: Tuple[str, ...] = (
+    "hw_only_not_sim_modelable",
+    "sim_executable",
+    "sim_modeled_uncalibrated",
+)
+
+
+def summarize_sim_coverage_from_disk(
+    repo_root: Path,
+    cfg: ProjectConfig,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only scan of `sim_coverage` classifications & missing gaps across `DEC-*.md` and `HAZ-*.md` (`#82`)."""
+    root = Path(repo_root).resolve()
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    eff_haz_dir = hazards_dir if hazards_dir is not None else cfg.spec.hazards_dir
+
+    dec_counts: Dict[str, int] = {m: 0 for m in _VALID_SIM_COVERAGE_MODES_SUMMARY}
+    dec_counts["unclassified"] = 0
+    haz_counts: Dict[str, int] = {m: 0 for m in _VALID_SIM_COVERAGE_MODES_SUMMARY}
+    haz_counts["unclassified"] = 0
+
+    unclassified_decs: List[str] = []
+    unclassified_hazs: List[str] = []
+    uncalibrated_accepted: List[str] = []
+    classified_total = 0
+
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="sim_coverage_summary")
+    except SpecGuardError:
+        spec_path = None
+
+    if spec_path is not None and spec_path.is_dir():
+        dec_dir = spec_path / "decisions"
+        if dec_dir.is_dir() and not _is_symlink_or_junction(dec_dir):
+            for dec_file in sorted(dec_dir.glob("DEC-*.md")):
+                if _is_symlink_or_junction(dec_file) or not dec_file.is_file():
+                    continue
+                try:
+                    parsed = parse_yaml_subset_frontmatter(
+                        dec_file.read_text(encoding="utf-8"),
+                        source=dec_file.name,
+                        flat_mapping_keys=DEC_FLAT_MAPPING_KEYS,
+                        structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+                    )
+                except (OSError, UnicodeDecodeError, SpecGuardError):
+                    continue
+                fm = parsed.frontmatter
+                did = str(fm.get("id") or dec_file.stem).strip()
+                status = str(fm.get("status") or "").strip()
+                if status in ("rejected", "superseded"):
+                    continue
+                sc = fm.get("sim_coverage")
+                mode = str(sc.get("mode") or "").strip() if isinstance(sc, Mapping) else ""
+                if mode in _VALID_SIM_COVERAGE_MODES_SUMMARY:
+                    dec_counts[mode] += 1
+                    classified_total += 1
+                    if status == "accepted" and mode == "sim_modeled_uncalibrated":
+                        uncalibrated_accepted.append(did)
+                else:
+                    dec_counts["unclassified"] += 1
+                    unclassified_decs.append(did)
+
+        haz_path: Optional[Path] = None
+        if eff_haz_dir:
+            try:
+                haz_path = resolve_inside_root(eff_haz_dir, root, field="hazards_dir", source="sim_coverage_summary")
+            except SpecGuardError:
+                haz_path = None
+        else:
+            cand = spec_path / "hazards"
+            if cand.is_dir() and not _is_symlink_or_junction(cand):
+                haz_path = cand
+        if haz_path is not None and haz_path.is_dir() and not _is_symlink_or_junction(haz_path):
+            for haz_file in sorted(haz_path.glob("HAZ-*.md")):
+                if _is_symlink_or_junction(haz_file) or not haz_file.is_file():
+                    continue
+                try:
+                    parsed = parse_yaml_subset_frontmatter(
+                        haz_file.read_text(encoding="utf-8"),
+                        source=haz_file.name,
+                        structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+                    )
+                except (OSError, UnicodeDecodeError, SpecGuardError):
+                    continue
+                fm = parsed.frontmatter
+                hid = str(fm.get("id") or haz_file.stem).strip()
+                sc = fm.get("sim_coverage")
+                mode = str(sc.get("mode") or "").strip() if isinstance(sc, Mapping) else ""
+                if mode in _VALID_SIM_COVERAGE_MODES_SUMMARY:
+                    haz_counts[mode] += 1
+                    classified_total += 1
+                else:
+                    haz_counts["unclassified"] += 1
+                    unclassified_hazs.append(hid)
+
+    req_decs = bool(getattr(cfg.spec, "require_sim_coverage_on_decisions", False))
+    req_hazs = bool(getattr(cfg.spec, "require_sim_coverage_on_hazards", False))
+    forbid_uncal = bool(getattr(cfg.spec, "forbid_uncalibrated_sim_for_accepted", False))
+    applicable = bool(classified_total > 0 or req_decs or req_hazs or forbid_uncal)
+
+    return {
+        "applicable": applicable,
+        "require_sim_coverage_on_decisions": req_decs,
+        "require_sim_coverage_on_hazards": req_hazs,
+        "forbid_uncalibrated_sim_for_accepted": forbid_uncal,
+        "decisions_by_mode": dec_counts,
+        "hazards_by_mode": haz_counts,
+        "unclassified_decision_ids": sorted(unclassified_decs),
+        "unclassified_hazard_ids": sorted(unclassified_hazs),
+        "uncalibrated_accepted_decision_ids": sorted(uncalibrated_accepted),
+    }
+
+
+def build_spec_gaps_audit(
+    repo_root: Path,
+    cfg: ProjectConfig,
+    *,
+    spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
+    window_days: int = 30,
+) -> Dict[str, Any]:
+    """Read-only `--audit-gaps` report combining spec-gap telemetry and `sim_coverage` classification gaps (`#82`)."""
+    root = Path(repo_root).resolve()
+    telemetry = summarize_spec_gaps(root, window_days=window_days)
+    sim_cov = summarize_sim_coverage_from_disk(root, cfg, spec_dir=spec_dir, hazards_dir=hazards_dir)
+    missing_required: List[str] = []
+    if sim_cov["require_sim_coverage_on_decisions"]:
+        missing_required.extend(sim_cov["unclassified_decision_ids"])
+    if sim_cov["require_sim_coverage_on_hazards"]:
+        missing_required.extend(sim_cov["unclassified_hazard_ids"])
+    return {
+        "ok": True,
+        "repo_root": str(root),
+        "window_days": window_days,
+        "spec_gap_telemetry": telemetry,
+        "sim_coverage": sim_cov,
+        "missing_required_sim_coverage_ids": sorted(missing_required),
+    }
+
+
+def render_spec_gaps_audit_markdown(report: Mapping[str, Any]) -> str:
+    """Render concise Markdown summary for `sdid spec --audit-gaps`."""
+    tel = report.get("spec_gap_telemetry") or {}
+    sc = report.get("sim_coverage") or {}
+    lines: List[str] = [
+        f"# SDID Spec Gaps Audit ({report.get('window_days')}d window)",
+        "",
+        "## Spec-Gap Telemetry (Design-First Q&A)",
+        f"- **Self-Sufficiency:** `{tel.get('spec_self_sufficiency_pct') if tel.get('spec_self_sufficiency_pct') is not None else 'n/a'}` "
+        f"(lookups={tel.get('spec_lookups', 0)}, search_misses={tel.get('search_misses', 0)}, "
+        f"code_fallback_reads={tel.get('code_fallback_reads', 0)}, manual_gaps={tel.get('manual_gaps', 0)})",
+    ]
+    if sc.get("applicable"):
+        dc = sc.get("decisions_by_mode") or {}
+        hc = sc.get("hazards_by_mode") or {}
+        lines.extend(
+            [
+                "",
+                "## Simulation & Hardware Coverage (`sim_coverage`)",
+                f"- **Decisions (`DEC-*`):** `sim_executable={dc.get('sim_executable', 0)}`, "
+                f"`sim_modeled_uncalibrated={dc.get('sim_modeled_uncalibrated', 0)}`, "
+                f"`hw_only_not_sim_modelable={dc.get('hw_only_not_sim_modelable', 0)}`, "
+                f"`unclassified={dc.get('unclassified', 0)}`",
+                f"- **Hazards (`HAZ-*`):** `sim_executable={hc.get('sim_executable', 0)}`, "
+                f"`sim_modeled_uncalibrated={hc.get('sim_modeled_uncalibrated', 0)}`, "
+                f"`hw_only_not_sim_modelable={hc.get('hw_only_not_sim_modelable', 0)}`, "
+                f"`unclassified={hc.get('unclassified', 0)}`",
+            ]
+        )
+        if sc.get("unclassified_decision_ids"):
+            req_tag = " (REQUIRED)" if sc.get("require_sim_coverage_on_decisions") else ""
+            lines.append(
+                f"- **Unclassified Decisions{req_tag}:** {', '.join(sc['unclassified_decision_ids'])}"
+            )
+        if sc.get("unclassified_hazard_ids"):
+            req_tag = " (REQUIRED)" if sc.get("require_sim_coverage_on_hazards") else ""
+            lines.append(
+                f"- **Unclassified Hazards{req_tag}:** {', '.join(sc['unclassified_hazard_ids'])}"
+            )
+        if sc.get("uncalibrated_accepted_decision_ids"):
+            lines.append(
+                f"- **Accepted Decisions with `sim_modeled_uncalibrated`:** "
+                f"{', '.join(sc['uncalibrated_accepted_decision_ids'])}"
+            )
+    else:
+        lines.extend(
+            [
+                "",
+                "## Simulation & Hardware Coverage (`sim_coverage`)",
+                "- `n/a` (not configured and no `sim_coverage` classifications present)",
+            ]
+        )
+    return "\n".join(lines) + "\n"
