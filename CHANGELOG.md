@@ -2,6 +2,25 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.13.0 (2026-12-27)
+
+Opt-in minor feature release adding native `sim_coverage` frontmatter validation and compilation on `DEC-*.md` and `HAZ-*.md`, surfacing simulation/hardware coverage in `--context-for`, `--scorecard`, and new read-only `sdid spec --audit-gaps`, plus an opt-in fail-closed `forbid_uncalibrated_sim_for_accepted` promotion gate with optional `calibration_status` metadata in `sdid.ledger` (`#82`, PR #83).
+
+### Added
+- **Native `sim_coverage` Frontmatter Validation & Compilation (`sdid/_spec_yaml.py`, `sdid/_spec_validators.py`, `sdid/config.py`, `spec/schemas/sdid_config.schema.json`, `tests/test_sim_coverage.py` — PR #83, closes #82):**
+  - Added opt-in 1-level structured YAML mapping support (`structured_mapping_keys=("sim_coverage",)`) and schema validation for `mode` (`sim_executable` | `sim_modeled_uncalibrated` | `hw_only_not_sim_modelable`), `sim_tests` (AST-verified via `validate_verification_test_refs`), typed/path-confined `hw_gate_refs`, and `calibration_flag` on both `DEC-*.md` and `HAZ-*.md`.
+  - Compiled `sim_coverage` into `spec_graph.json` when declared and omitted cleanly when absent (100% byte-identical for classic SDID repos).
+  - Added opt-in `spec.require_sim_coverage_on_hazards` and `spec.require_sim_coverage_on_decisions` (both default `false`, also supported under `plugins.sdid.spec`) failing closed with `[SpecSimCoverageMissing]`.
+- **Opt-In Uncalibrated-Sim `accepted` Gate & Ledger `calibration_status` (`sdid/_spec_validators.py`, `sdid/ledger.py`, `sdid/_spec_snapshot.py` — PR #83, closes #82):**
+  - Added opt-in `spec.forbid_uncalibrated_sim_for_accepted: bool = false` failing closed with `[SpecUncalibratedSimAccepted]` when any `status: accepted` decision has `sim_coverage.mode == "sim_modeled_uncalibrated"`, cites `modeled_uncalibrated` ledger runs without an empirical calibration record, or relies on `assumption:` evidence without an empirical `run:` / `test:` / `audit:` record.
+  - Added fail-closed validation of optional `calibration_status` (`"empirical"` | `"modeled_uncalibrated"`) in `sdid.ledger` (`verify_ledger_file`, `upsert_experiment_run`, and `load_ledger_outcomes`).
+- **Context, Scorecard & `--audit-gaps` Surfacing (`sdid/_spec_decision_meta.py`, `sdid/_spec_analysis.py`, `sdid/_spec_scorecard.py`, `sdid/_spec_gaps.py`, `sdid/spec.py` — PR #83, closes #82):**
+  - Surfaced `sim_coverage` in `sdid spec --context-for` (full and `--compact`), `sdid spec --scorecard`, and new read-only `sdid spec --audit-gaps [--window-days N] [--json]`.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.12.1` → `0.13.0`):** Zero breaking CLI, schema, or compiled-index changes. All three new config knobs (`require_sim_coverage_on_hazards`, `require_sim_coverage_on_decisions`, `forbid_uncalibrated_sim_for_accepted`) default to `false`, and classic repos omitting `sim_coverage` produce byte-identical `spec_graph.json` and `SPEC_INDEX.md`.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.6" "rule0-sdid==0.13.0" "rule0-poweruser==0.2.6"`.
+
 ## 0.12.1 (2026-12-27)
 
 Drop-in patch release scoping `audit_probe_to_production_distillation()` strictly to probe-related diffs so pure intra-node `engineering`-track refactors are never blocked by unrelated `needs_data` / `unverified` decisions (`#78`, PR #80), eliminating all 22 unsafe `.lstrip('./')` path strips across `sdid/` (PR #79), hardening `resolve_prose_code_ref_hygiene_policy()` against foreign `SpecConfig` duck-types (PR #79), and cross-linking `rule0`'s Test-Until-Failure & Honest-Harness Principle in `standards/EVAL_AND_OUTPUT_AUDIT.md` (PR #77).
