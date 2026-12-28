@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.14.1 (2026-12-28)
+
+Drop-in patch release filtering exported hazards and decision anti-specs in `export_base_spec` (`build_base_spec_lock_payload`) by explicit `inheritance: final` declarations and adding `.local_env` to the skip-directory set in `--audit-base-leaks`.
+
+### Fixed
+- **Strict `inheritance: final` Filtering in Base Spec Export & `.local_env` Leak-Audit Skip (`sdid/_spec_specialization.py`):**
+  - Updated `collect_abstract_declarations()` to record `inheritance: final` hazards in `final_invariants` and updated `build_base_spec_lock_payload()` so when explicit `inheritance: final` hazards or decisions are declared, only those `final` hazards and decision `anti_specs` are exported into `base_spec.lock.json` (preventing non-`final` sibling/internal hazards and anti-specs from leaking downstream).
+  - Added `.local_env` to the skipped directory set in `audit_base_leaks()` (`--audit-base-leaks`) alongside `.venv` and `.git`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.14.0` → `0.14.1`):** Zero breaking CLI, config, schema, or compiled-index changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.11" "rule0-sdid==0.14.1" "rule0-poweruser==0.2.10"`.
+
 ## 0.14.0 (2026-12-28)
 
 Opt-in cross-repo abstract base & concrete specialization SDID primitives (`CAP-007`, `DEC-005`), enabling OOP-style base-to-specialization inheritance, zero-leak abstraction purity, and software-engineering SemVer upgrade management across repositories while remaining 100% backward-compatible and byte-identical for standalone repositories.
