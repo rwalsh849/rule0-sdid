@@ -21,6 +21,7 @@ from sdid._spec_brownfield import (
     is_brownfield_exempt_unspecd_node,
     load_git_base_node_ids,
 )
+from sdid._spec_pending import GIT_EMPTY_TREE_SHAS, resolve_empty_tree_base_ref
 from sdid.config import DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS, DEFAULT_SPEC_SOURCE_EXTENSIONS, ProjectConfig, load_config
 from sdid.spec import SpecGuardError, match_module_glob, resolve_inside_root, validate_spec
 
@@ -70,7 +71,7 @@ def _is_under_any_prefix(rel_posix: str, prefixes: Sequence[str]) -> bool:
     return False
 
 
-_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA_HEX_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 def resolve_spec_first_diff_base(
@@ -112,8 +113,14 @@ def resolve_spec_first_diff_base(
 
 
 def _resolve_merge_base_sha(root: Path, ref: str, resolved_base: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    if resolved_base and _SHA40_RE.match(resolved_base.strip()):
-        return resolved_base.strip(), None
+    clean_resolved = resolved_base.strip() if resolved_base else ""
+    if clean_resolved.lower() in GIT_EMPTY_TREE_SHAS:
+        return resolve_empty_tree_base_ref(root, clean_resolved)
+    if clean_resolved and _SHA_HEX_RE.match(clean_resolved.lower()):
+        return clean_resolved, None
+    clean_ref = str(ref or "").strip()
+    if clean_ref.lower() in GIT_EMPTY_TREE_SHAS:
+        return resolve_empty_tree_base_ref(root, clean_ref)
     mb = subprocess.run(
         ["git", "-C", str(root), "merge-base", ref, "HEAD"],
         capture_output=True,
@@ -320,17 +327,18 @@ def _resolve_pr_metadata_texts(
     include_pr_body: bool = True,
 ) -> List[str]:
     texts: List[str] = []
-    log_proc = subprocess.run(
-        ["git", "-C", str(root), "log", "--format=%B", f"{prev_rev}..{curr_rev}"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=15.0,
-    )
-    if log_proc.returncode == 0 and log_proc.stdout.strip():
-        texts.append(log_proc.stdout)
+    if prev_rev.strip().lower() not in GIT_EMPTY_TREE_SHAS:
+        log_proc = subprocess.run(
+            ["git", "-C", str(root), "log", "--format=%B", f"{prev_rev}..{curr_rev}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=15.0,
+        )
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
+            texts.append(log_proc.stdout)
 
     if not include_pr_body:
         return texts
@@ -598,15 +606,18 @@ def audit_spec_first_pr_backstop(
         node_cap_paths[nid] = cap_paths
         node_all_paths[nid] = all_paths
 
-    head_proc = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10.0,
-    )
-    head_sha = head_proc.stdout.strip().lower() if head_proc.returncode == 0 else ""
-    eff_base, eff_head, merges = collect_first_parent_merges(root, merge_base, head_sha)
+    if merge_base.strip().lower() in GIT_EMPTY_TREE_SHAS:
+        eff_base, eff_head, merges = merge_base.strip().lower(), "", []
+    else:
+        head_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        head_sha = head_proc.stdout.strip().lower() if head_proc.returncode == 0 else ""
+        eff_base, eff_head, merges = collect_first_parent_merges(root, merge_base, head_sha)
 
     # Segment tuple: (prev_rev, curr_rev_or_None_for_worktree, step_base_label, include_pr_body, precomputed_entries)
     segments: List[Tuple[str, Optional[str], str, bool, Optional[List[Tuple[str, Optional[str], str]]]]] = []

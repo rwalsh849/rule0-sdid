@@ -29,6 +29,9 @@ from sdid.config import ProjectConfig, SpecConfig, load_config, strip_leading_do
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SDID_ACK_FILENAME = ".sdid_ack.json"
+GIT_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+GIT_EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+GIT_EMPTY_TREE_SHAS: Tuple[str, ...] = (GIT_EMPTY_TREE_SHA, GIT_EMPTY_TREE_SHA256)
 
 PENDING_FRAGMENT_KINDS: frozenset[str] = frozenset({"delta", "no_spec_change"})
 PENDING_STRUCTURED_APPEND_FIELDS: Tuple[str, ...] = (
@@ -96,10 +99,83 @@ _PENDING_TICKET_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A
 _PENDING_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
+def is_unborn_head_worktree(root: Path) -> bool:
+    """Return True strictly when ``root`` is a valid Git worktree whose symbolic ``HEAD`` branch has 0 commits."""
+    try:
+        wt_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        if wt_proc.returncode != 0 or wt_proc.stdout.strip() != "true":
+            return False
+        sym_proc = subprocess.run(
+            ["git", "-C", str(root), "symbolic-ref", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        sym_ref = sym_proc.stdout.strip()
+        if sym_proc.returncode != 0 or not sym_ref.startswith("refs/heads/"):
+            return False
+        ref_proc = subprocess.run(
+            ["git", "-C", str(root), "show-ref", "--verify", "--quiet", sym_ref],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        return ref_proc.returncode == 1
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def resolve_empty_tree_base_ref(root: Path, clean_ref: str) -> Tuple[Optional[str], Optional[str]]:
+    """Validate an empty-tree SHA ``clean_ref`` against ``root`` (SHA-1 or SHA-256), failing closed on non-git/corrupt repos."""
+    norm = str(clean_ref or "").strip().lower()
+    if norm not in GIT_EMPTY_TREE_SHAS:
+        return None, f"Not a canonical Git empty-tree SHA: {clean_ref!r}"
+    try:
+        tree_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", f"{norm}^{{tree}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"Failed running git rev-parse for empty tree {clean_ref!r}: {exc}"
+    if tree_proc.returncode != 0 or not tree_proc.stdout.strip():
+        detail = tree_proc.stderr.strip() or tree_proc.stdout.strip() or "invalid empty-tree ref"
+        return None, f"Cannot resolve --base-ref {clean_ref!r}: {detail}"
+
+    # Accept only on genuine unborn HEAD or valid HEAD commit (reject corrupt detached/broken HEAD).
+    if is_unborn_head_worktree(root):
+        return tree_proc.stdout.strip(), None
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"Failed verifying HEAD for empty-tree --base-ref {clean_ref!r}: {exc}"
+    if head_proc.returncode == 0:
+        return tree_proc.stdout.strip(), None
+    return None, f"Cannot resolve --base-ref {clean_ref!r}: repository HEAD is corrupt or detached without a valid commit"
+
+
 def resolve_merge_base(root: Path, base_ref: str) -> Tuple[Optional[str], Optional[str]]:
     clean_ref = str(base_ref or "").strip()
     if not clean_ref or clean_ref.startswith("-"):
         return None, f"Invalid --base-ref value: {base_ref!r}"
+    if clean_ref.lower() in GIT_EMPTY_TREE_SHAS:
+        return resolve_empty_tree_base_ref(root, clean_ref)
     try:
         verify_proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", f"{clean_ref}^{{commit}}"],
