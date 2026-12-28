@@ -6,6 +6,7 @@ Pure Python standard library; depends only on `rule0._spec_yaml`.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import math
@@ -769,26 +770,43 @@ def _is_symlink_or_junction(path: Path) -> bool:
 
 
 @contextmanager
-def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
-    """Cross-platform advisory lock around read/merge/write of context receipts."""
+def lock_receipt_file_with_contention(receipt_path: Path) -> Iterator[bool]:
+    """Cross-platform advisory lock around context receipts; yields True if another caller held the lock."""
     lock_path = receipt_path.with_name(f"{receipt_path.name}.lock")
     if _is_symlink_or_junction(lock_path) or _is_symlink_or_junction(receipt_path.parent):
         raise OSError(f"Refusing symlinked context receipt lock path: {lock_path}")
     if _fcntl is None and _msvcrt is None:
-        yield
+        yield False
         return
     fd: Optional[int] = None
     locked_windows = False
+    was_contended = False
     try:
         receipt_path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(lock_path), flags, 0o600)
         if _fcntl is not None:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    was_contended = True
+                    _fcntl.flock(fd, _fcntl.LOCK_EX)
+                else:
+                    raise
         elif _msvcrt is not None:
             os.lseek(fd, 0, os.SEEK_SET)
-            _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
-            locked_windows = True
+            try:
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                locked_windows = True
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", -1)):
+                    was_contended = True
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                    locked_windows = True
+                else:
+                    raise
     except OSError:
         if fd is not None:
             close_fd = fd
@@ -799,7 +817,7 @@ def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
                 pass
         raise
     try:
-        yield
+        yield was_contended
     finally:
         if fd is not None:
             if _fcntl is not None:
@@ -821,7 +839,14 @@ def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
                 pass
 
 
-def _load_context_receipts_unlocked(
+@contextmanager
+def _lock_receipt_file(receipt_path: Path) -> Iterator[None]:
+    """Cross-platform advisory lock around read/merge/write of context receipts."""
+    with lock_receipt_file_with_contention(receipt_path):
+        yield
+
+
+def load_context_receipts_unlocked(
     receipt_path: Path,
     expected_fingerprint: str,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -875,10 +900,70 @@ def load_context_receipts(
         return {}, {}
     try:
         with _lock_receipt_file(receipt_path):
-            return _load_context_receipts_unlocked(receipt_path, expected_fingerprint)
+            return load_context_receipts_unlocked(receipt_path, expected_fingerprint)
     except OSError as exc:
         sys.stderr.write(f"WARNING: ignoring unreadable context receipt {receipt_path}: {exc}\n")
         return {}, {}
+
+
+def save_context_receipts_unlocked(
+    receipt_path: Path,
+    fingerprint: str,
+    *,
+    paths: Sequence[str] = (),
+    nodes: Sequence[str] = (),
+) -> None:
+    """Atomically read-merge-write context receipts while caller already holds `lock_receipt_file_with_contention`."""
+    if _is_symlink_or_junction(receipt_path) or _is_symlink_or_junction(receipt_path.parent):
+        return
+    norm_paths = [str(p).strip().replace("\\", "/") for p in paths if isinstance(p, str) and str(p).strip()]
+    norm_nodes = [str(n).strip() for n in nodes if isinstance(n, str) and str(n).strip()]
+    if not norm_paths and not norm_nodes:
+        return
+    paths_map, nodes_map = load_context_receipts_unlocked(receipt_path, fingerprint)
+    for p in norm_paths:
+        paths_map[p] = fingerprint
+    for n in norm_nodes:
+        nodes_map[n] = fingerprint
+    doc: Dict[str, Any] = {
+        "schema_version": 1,
+        "spec_fingerprint": fingerprint,
+        "paths": paths_map,
+        "nodes": nodes_map,
+    }
+    payload = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    tmp = receipt_path.with_name(
+        f"{receipt_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        flags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(str(tmp), flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+        if _is_symlink_or_junction(receipt_path):
+            tmp.unlink(missing_ok=True)
+            return
+        for attempt in range(5):
+            try:
+                os.replace(tmp, receipt_path)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def merge_and_save_context_receipts(
@@ -898,52 +983,12 @@ def merge_and_save_context_receipts(
     try:
         receipt_path.parent.mkdir(parents=True, exist_ok=True)
         with _lock_receipt_file(receipt_path):
-            if _is_symlink_or_junction(receipt_path):
-                return
-            paths_map, nodes_map = _load_context_receipts_unlocked(receipt_path, fingerprint)
-            for p in norm_paths:
-                paths_map[p] = fingerprint
-            for n in norm_nodes:
-                nodes_map[n] = fingerprint
-            doc: Dict[str, Any] = {
-                "schema_version": 1,
-                "spec_fingerprint": fingerprint,
-                "paths": paths_map,
-                "nodes": nodes_map,
-            }
-            payload = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode("utf-8")
-            tmp = receipt_path.with_name(
-                f"{receipt_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+            save_context_receipts_unlocked(
+                receipt_path,
+                fingerprint,
+                paths=norm_paths,
+                nodes=norm_nodes,
             )
-            try:
-                flags = (
-                    os.O_CREAT
-                    | os.O_EXCL
-                    | os.O_WRONLY
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_BINARY", 0)
-                )
-                fd = os.open(str(tmp), flags, 0o600)
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                if _is_symlink_or_junction(receipt_path):
-                    tmp.unlink(missing_ok=True)
-                    return
-                for attempt in range(5):
-                    try:
-                        os.replace(tmp, receipt_path)
-                        break
-                    except PermissionError:
-                        if attempt >= 4:
-                            raise
-                        time.sleep(0.01 * (attempt + 1))
-            except BaseException:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
     except OSError as exc:
         sys.stderr.write(f"WARNING: failed saving context receipt {receipt_path}: {exc}\n")
 

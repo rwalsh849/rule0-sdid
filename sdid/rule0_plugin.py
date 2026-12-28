@@ -32,7 +32,9 @@ from sdid._spec_advise import (
 from sdid._spec_brownfield import build_spec_first_unspecd_advice
 from sdid._spec_decision_meta import (
     load_context_receipts,
-    merge_and_save_context_receipts,
+    load_context_receipts_unlocked,
+    lock_receipt_file_with_contention,
+    save_context_receipts_unlocked,
 )
 from sdid._spec_gaps import (
     READ_TOOL_NAMES,
@@ -83,6 +85,23 @@ from sdid.spec import (
 )
 
 DEFAULT_LEAF_SPEC_DOC_ADVISE_BYTES = 16384
+_PRE_READ_WARM_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "read",
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+    }
+)
+_PRE_READ_PATH_ARG_KEYS: Tuple[str, ...] = (
+    "file_path",
+    "Path",
+    "path",
+    "TargetFile",
+    "target_file",
+    "AbsolutePath",
+)
 _PRE_EDIT_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "edit_file",
@@ -939,7 +958,7 @@ def evaluate_pre_edit_context_gate(
             "(and land its Stage-1 spec in spec_first mode) before editing."
         )
 
-    conv_id = str(payload.get("conversationId") or "").strip()
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     artifact_dir = payload.get("artifactDirectoryPath")
     try:
         receipt_path = _resolve_session_context_receipt_path(root_res, artifact_dir if isinstance(artifact_dir, str) else None, conv_id)
@@ -947,54 +966,83 @@ def evaluate_pre_edit_context_gate(
         return f"[SpecPreEditContext] {exc}"
 
     fingerprint = compute_spec_fingerprint(root_res, spec_dir=spec_rel, hazards_dir=getattr(config.spec, "hazards_dir", None))
-    session_paths, session_nodes = load_context_receipts(receipt_path, fingerprint)
     cli_paths: Dict[str, str] = {}
     cli_nodes: Dict[str, str] = {}
     common_git = _resolve_common_git_dir_fs(root_res)
     if common_git is not None:
         cli_paths, cli_nodes = load_context_receipts(common_git / "rule0_context_receipts_cli.json", fingerprint)
 
-    def _is_target_cached(rel: str, matched_nodes: Tuple[str, ...]) -> bool:
+    def _is_target_cached(
+        rel: str,
+        matched_nodes: Tuple[str, ...],
+        s_paths: Mapping[str, str],
+        s_nodes: Mapping[str, str],
+    ) -> bool:
         if not matched_nodes:
             return False
-        if session_paths.get(rel) == fingerprint or cli_paths.get(rel) == fingerprint:
+        if s_paths.get(rel) == fingerprint or cli_paths.get(rel) == fingerprint:
             return True
         return all(
-            session_nodes.get(nid) == fingerprint or cli_nodes.get(nid) == fingerprint
+            s_nodes.get(nid) == fingerprint or cli_nodes.get(nid) == fingerprint
             for nid in matched_nodes
         )
 
-    uncached: List[Tuple[str, Tuple[str, ...]]] = [
+    # Fast lock-free pre-check for already-warmed nodes (atomic os.replace guarantees snapshot consistency).
+    pre_paths, pre_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+    pre_uncached: List[Tuple[str, Tuple[str, ...]]] = [
         (rel, matched_nodes)
         for rel, matched_nodes in scoped_targets
-        if not _is_target_cached(rel, matched_nodes)
+        if not _is_target_cached(rel, matched_nodes, pre_paths, pre_nodes)
     ]
-    if not uncached:
+    if not pre_uncached:
         return None
 
-    mapped = [rel for rel, _matched_nodes in uncached]
-    mapped_nodes = sorted({nid for _rel, mnodes in uncached for nid in mnodes})
-    validated = validate_spec(
-        root_res,
-        spec_dir=spec_rel,
-        hazards_dir=getattr(config.spec, "hazards_dir", None),
-        config=config,
-    )
-    if not validated.get("ok"):
-        errs = "; ".join(str(e) for e in (validated.get("errors") or ())[:5])
-        return f"[SpecPreEditContext] Spec validation failed before loading context for {', '.join(mapped)}: {errs}"
+    # Serialize check -> validate -> build -> save across concurrent parallel edits in the same turn.
+    # If another concurrent edit stamped the same node(s) while we waited for the lock, skip redundant
+    # validate_spec() and return a concise 1-line deduplicated retry notice instead of N full dumps
+    # (and without allowing blind mutation before the model sees the first call's context).
+    try:
+        with lock_receipt_file_with_contention(receipt_path):
+            session_paths, session_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+            uncached: List[Tuple[str, Tuple[str, ...]]] = [
+                (rel, matched_nodes)
+                for rel, matched_nodes in scoped_targets
+                if not _is_target_cached(rel, matched_nodes, session_paths, session_nodes)
+            ]
+            if not uncached:
+                dedup_nodes = sorted({nid for _rel, mnodes in pre_uncached for nid in mnodes})
+                dedup_files = [rel for rel, _mnodes in pre_uncached]
+                return (
+                    f"[SpecPreEditContext] Context for node(s) {', '.join(dedup_nodes)} "
+                    f"({', '.join(dedup_files)}) was already surfaced by a concurrent tool call in this turn; "
+                    "review the invariants above and retry."
+                )
 
-    ctx = build_spec_context_from_validated(root_res, mapped, validated, include_bodies=False)
-    if not ctx.get("ok"):
-        errs = "; ".join(str(e) for e in (ctx.get("errors") or ())[:5])
-        return f"[SpecUnmappedTarget] Context lookup failed for {', '.join(mapped)}: {errs}"
+            mapped = [rel for rel, _matched_nodes in uncached]
+            mapped_nodes = sorted({nid for _rel, mnodes in uncached for nid in mnodes})
+            validated = validate_spec(
+                root_res,
+                spec_dir=spec_rel,
+                hazards_dir=getattr(config.spec, "hazards_dir", None),
+                config=config,
+            )
+            if not validated.get("ok"):
+                errs = "; ".join(str(e) for e in (validated.get("errors") or ())[:5])
+                return f"[SpecPreEditContext] Spec validation failed before loading context for {', '.join(mapped)}: {errs}"
 
-    merge_and_save_context_receipts(
-        receipt_path,
-        fingerprint,
-        paths=mapped,
-        nodes=mapped_nodes,
-    )
+            ctx = build_spec_context_from_validated(root_res, mapped, validated, include_bodies=False)
+            if not ctx.get("ok"):
+                errs = "; ".join(str(e) for e in (ctx.get("errors") or ())[:5])
+                return f"[SpecUnmappedTarget] Context lookup failed for {', '.join(mapped)}: {errs}"
+
+            save_context_receipts_unlocked(
+                receipt_path,
+                fingerprint,
+                paths=mapped,
+                nodes=mapped_nodes,
+            )
+    except OSError as exc:
+        return f"[SpecPreEditContext] Failed acquiring context receipt lock for {receipt_path}: {exc}"
 
     summary = _format_pre_edit_context_summary(ctx)
     node_note = f" (nodes: {', '.join(mapped_nodes)})" if mapped_nodes else ""
@@ -1003,6 +1051,158 @@ def evaluate_pre_edit_context_gate(
         f"(session receipt recorded{node_note}; review invariants and retry):\n{summary}\n"
         "- Tip: for cold-start topic discovery across `spec/`, run `sdid spec --search \"<query>\"` instead of reading full `SPEC_INDEX.md`."
     )
+
+
+def evaluate_read_prewarm_context(
+    payload: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    hook_root: Path,
+    config: ProjectConfig,
+    cmd_worktree: Path,
+) -> Optional[Dict[str, Any]]:
+    """Non-blocking `PreToolUse` read-tool context pre-warm & node-level receipt stamper.
+
+    When pre-edit context enforcement is active and an agent reads a mapped production file whose
+    owning SDID node(s) have not yet been surfaced in this session, auto-injects the compact SDID
+    context via `additionalContext` (`decision: "allow"`) and stamps the node-level receipt so
+    subsequent `edit_file` calls in those nodes pass on the first try with zero deny retries.
+    Strictly fail-open: never denies a read tool call and never pre-warms unmapped targets.
+    """
+    if not _is_pre_edit_context_enforced(config):
+        return None
+
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), Mapping) else {}
+    tool_name = str(tool_call.get("name") or payload.get("tool_name") or payload.get("tool") or "").strip().lower()
+    if tool_name not in _PRE_READ_WARM_TOOL_NAMES:
+        return None
+
+    raw_args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else (
+        payload.get("tool_input") if isinstance(payload.get("tool_input"), Mapping) else payload
+    )
+    raw_target = ""
+    for key in _PRE_READ_PATH_ARG_KEYS:
+        val = raw_args.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_target = val.strip()
+            break
+    if not raw_target:
+        return None
+
+    cand_root = Path(hook_root).resolve()
+    fallback_root = Path(repo_root).resolve()
+    if (cand_root / ".git").exists() or (cand_root / ".agents" / "rule0.json").is_file() or (cand_root / ".rule0.json").is_file():
+        root_res = cand_root
+    else:
+        root_res = fallback_root
+    base_dir = Path(cmd_worktree).resolve() if cmd_worktree else root_res
+
+    rel = _normalize_repo_target_rel(raw_target, base_dir, root_res)
+    if not rel:
+        return None
+
+    spec_dir_val = str(getattr(config.spec, "spec_dir", "spec") or "spec")
+    try:
+        spec_path = resolve_inside_root(spec_dir_val, root_res, field="spec_dir", source="ReadPrewarmContext")
+        spec_rel = spec_path.relative_to(root_res).as_posix()
+        haz_val = getattr(config.spec, "hazards_dir", None)
+        hazards_rel = (
+            resolve_inside_root(haz_val, root_res, field="hazards_dir", source="ReadPrewarmContext")
+            .relative_to(root_res)
+            .as_posix()
+            if haz_val
+            else f"{spec_rel}/hazards"
+        )
+        pend_val = str(getattr(config.spec, "pending_dir", f"{spec_rel}/pending") or f"{spec_rel}/pending")
+        pending_rel = (
+            resolve_inside_root(pend_val, root_res, field="pending_dir", source="ReadPrewarmContext")
+            .relative_to(root_res)
+            .as_posix()
+        )
+    except SpecGuardError:
+        return None
+
+    graph_loaded = _load_system_graph_node_globs(root_res, spec_rel)
+    node_globs, graph_err = graph_loaded if graph_loaded is not None else ([], "Invalid system_graph.json")
+    if graph_err is not None or not node_globs:
+        return None
+
+    in_scope, matched_nodes = _is_target_in_pre_edit_scope(
+        rel,
+        config=config,
+        spec_rel=spec_rel,
+        hazards_rel=hazards_rel,
+        pending_rel=pending_rel,
+        node_globs=node_globs,
+    )
+    if not in_scope or not matched_nodes:
+        return None
+
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
+    artifact_dir = payload.get("artifactDirectoryPath")
+    try:
+        receipt_path = _resolve_session_context_receipt_path(
+            root_res,
+            artifact_dir if isinstance(artifact_dir, str) else None,
+            conv_id,
+        )
+    except ValueError:
+        return None
+
+    fingerprint = compute_spec_fingerprint(root_res, spec_dir=spec_rel, hazards_dir=getattr(config.spec, "hazards_dir", None))
+    cli_paths: Dict[str, str] = {}
+    cli_nodes: Dict[str, str] = {}
+    common_git = _resolve_common_git_dir_fs(root_res)
+    if common_git is not None:
+        cli_paths, cli_nodes = load_context_receipts(common_git / "rule0_context_receipts_cli.json", fingerprint)
+
+    def _is_cached(s_paths: Mapping[str, str], s_nodes: Mapping[str, str]) -> bool:
+        if s_paths.get(rel) == fingerprint or cli_paths.get(rel) == fingerprint:
+            return True
+        return all(
+            s_nodes.get(nid) == fingerprint or cli_nodes.get(nid) == fingerprint
+            for nid in matched_nodes
+        )
+
+    pre_paths, pre_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+    if _is_cached(pre_paths, pre_nodes):
+        return None
+
+    try:
+        with lock_receipt_file_with_contention(receipt_path):
+            session_paths, session_nodes = load_context_receipts_unlocked(receipt_path, fingerprint)
+            if _is_cached(session_paths, session_nodes):
+                return None
+            validated = validate_spec(
+                root_res,
+                spec_dir=spec_rel,
+                hazards_dir=getattr(config.spec, "hazards_dir", None),
+                config=config,
+            )
+            if not validated.get("ok"):
+                return None
+            ctx = build_spec_context_from_validated(root_res, [rel], validated, include_bodies=False)
+            if not ctx.get("ok"):
+                return None
+            save_context_receipts_unlocked(
+                receipt_path,
+                fingerprint,
+                paths=[rel],
+                nodes=list(matched_nodes),
+            )
+    except (OSError, SpecGuardError):
+        return None
+
+    summary = _format_pre_edit_context_summary(ctx)
+    node_note = f" (nodes: {', '.join(matched_nodes)})"
+    return {
+        "decision": "allow",
+        "additionalContext": (
+            f"[SpecPreEditContext] Auto-loaded SDID context on read for {rel} "
+            f"(session receipt recorded{node_note}; subsequent edits in these nodes will pass without retry):\n"
+            f"{summary}"
+        ),
+    }
 
 
 def _discover_spec_mutation_test_refs(
@@ -1271,6 +1471,37 @@ class SdidPlugin(_Rule0PluginBase):
                         violations.append(bv)
         return violations
 
+    def _evaluate_read_hooks(
+        self,
+        *,
+        orig_root: Path,
+        hook_root: Path,
+        cmd_wt: Path,
+        cfg: ProjectConfig,
+        payload: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        # Run spec-gap telemetry first so cold_start_read classification occurs BEFORE pre-warm stamps the receipt.
+        advisory = evaluate_read_before_spec_hook(
+            payload,
+            repo_root=orig_root,
+            hook_root=hook_root,
+            config=cfg,
+            cmd_worktree=cmd_wt,
+        )
+        prewarm = evaluate_read_prewarm_context(
+            payload,
+            repo_root=orig_root,
+            hook_root=hook_root,
+            config=cfg,
+            cmd_worktree=cmd_wt,
+        )
+        if prewarm and advisory:
+            pre_ctx = str(prewarm.get("additionalContext") or "").strip()
+            adv_ctx = str(advisory.get("additionalContext") or "").strip()
+            combined = "\n\n".join(part for part in (pre_ctx, adv_ctx) if part)
+            return {"decision": "allow", "additionalContext": combined}
+        return prewarm or advisory
+
     def on_pre_tool_use(
         self,
         repo_root: Path,
@@ -1288,12 +1519,12 @@ class SdidPlugin(_Rule0PluginBase):
             except ValueError as exc:
                 sys.stderr.write(f"WARNING: sdid read-tool advisory skipped (invalid config): {exc}\n")
                 return None
-            return evaluate_read_before_spec_hook(
-                payload,
-                repo_root=orig_root,
+            return self._evaluate_read_hooks(
+                orig_root=orig_root,
                 hook_root=hook_root,
-                config=read_cfg,
-                cmd_worktree=cmd_wt,
+                cmd_wt=cmd_wt,
+                cfg=read_cfg,
+                payload=payload,
             )
         config = coerce_project_config(config, hook_root)
         try:
@@ -1328,12 +1559,12 @@ class SdidPlugin(_Rule0PluginBase):
         except ValueError as exc:
             sys.stderr.write(f"WARNING: sdid read-tool advisory skipped (invalid config): {exc}\n")
             return None
-        return evaluate_read_before_spec_hook(
-            payload,
-            repo_root=orig_root,
+        return self._evaluate_read_hooks(
+            orig_root=orig_root,
             hook_root=hook_root,
-            config=cfg,
-            cmd_worktree=cmd_wt,
+            cmd_wt=cmd_wt,
+            cfg=cfg,
+            payload=payload,
         )
 
     def on_advise(
