@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.13.2 (2026-12-27)
+
+Drop-in patch release supporting unborn-`HEAD` (0-commit) repository empty-tree base SHAs (SHA-1 and SHA-256) passed by `rule0>=2.3.7` across `spec_first` diff, PR backstop, and contract-diff gates while keeping non-git and corrupt-`HEAD` repositories strictly fail-closed (`#87`, PR #88).
+
+### Fixed
+- **Unborn-`HEAD` Empty-Tree Base Support (`sdid/_spec_pending.py`, `sdid/_spec_brownfield.py`, `sdid/_spec_pr_backstop.py`, `sdid/_spec_contracts.py`, `spec/capabilities/CAP-002.md`, `tests/test_unborn_head_spec_first.py` — PR #88, closes #87):**
+  - Added `GIT_EMPTY_TREE_SHA`, `GIT_EMPTY_TREE_SHA256`, `GIT_EMPTY_TREE_SHAS`, `is_unborn_head_worktree()`, and `resolve_empty_tree_base_ref()` in `sdid/_spec_pending.py` and wired them into `resolve_merge_base()`, `_spec_pr_backstop._resolve_merge_base_sha()`, and `_spec_contracts._git_diff_entries()`.
+  - Guarded `collect_first_parent_merges()`, `build_spec_first_diff_segments()`, `_resolve_pr_metadata_texts()`, and `audit_spec_first_pr_backstop()` against invalid `git log <tree>..HEAD` and `HEAD^{commit}` calls on empty-tree bases so greenfield Stage-1 `spec/` commits pass cleanly while bundled production code still fails closed with `[SpecFirstMissingSpec]` and non-git / corrupt-`HEAD` repos fail closed.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.13.1` → `0.13.2`):** Zero breaking CLI, config, schema, or compiled-index changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.7" "rule0-sdid==0.13.2" "rule0-poweruser==0.2.7"`.
+
 ## 0.13.1 (2026-12-27)
 
 Drop-in patch release adding non-blocking `read_file` SDID context auto-prewarm (stamping node-level session receipts so subsequent edits pass on the first try with zero `[SpecPreEditContext]` retry denies) and advisory-locked same-turn parallel edit deduplication (PR #85).
