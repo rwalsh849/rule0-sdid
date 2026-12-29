@@ -28,18 +28,18 @@
       "name": "Twin-Loop SDID Validator, Index Compiler & Design Development Engine",
       "tier": "domain",
       "development_track": "engineering",
-      "purpose": "5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter.",
+      "purpose": "5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), declarative YAML state machines (sdid/machines.py), polyglot Java import & JUnit parity, 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter.",
       "depends_on": ["config_core", "ledger_engine"],
       "forbidden_deps": ["cli_entrypoint"],
       "capabilities": ["CAP-002", "CAP-004", "CAP-005", "CAP-007"],
-      "module_globs": ["sdid/spec.py", "sdid/_spec_*.py", "sdid/external_contracts.py", "sdid/rule0_plugin.py"]
+      "module_globs": ["sdid/spec.py", "sdid/_spec_*.py", "sdid/external_contracts.py", "sdid/machines.py", "sdid/rule0_plugin.py"]
     },
     {
       "id": "cli_entrypoint",
       "name": "Standalone SDID CLI",
       "tier": "adapter",
       "development_track": "engineering",
-      "purpose": "Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`.",
+      "purpose": "Zero-dependency CLI routing `sdid spec`, `sdid machines`, `sdid ledger`, `sdid split-audit`, and `sdid version`.",
       "depends_on": ["spec_engine", "ledger_engine"],
       "forbidden_deps": [],
       "capabilities": ["CAP-006"],

@@ -74,11 +74,294 @@ _NEGATIVE_KEYWORD_RE = re.compile(
 )
 
 
+_JAVA_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_JAVA_CLASS_DECL_PREFIX_RE = re.compile(r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b")
+_JAVA_NON_RETURN_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "return",
+        "new",
+        "throw",
+        "case",
+        "else",
+        "do",
+        "assert",
+        "yield",
+        "if",
+        "while",
+        "for",
+        "switch",
+        "catch",
+        "synchronized",
+        "package",
+        "import",
+    }
+)
+_JAVA_NEGATIVE_ASSERTION_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bassertThrows\s*\("),
+    re.compile(r"\bassertThrowsExactly\s*\("),
+    re.compile(r"\bassertFalse\s*\("),
+    re.compile(r"\bassertNotEquals\s*\("),
+    re.compile(r"\bassertNotSame\s*\("),
+    re.compile(r"\bfail\s*\("),
+    re.compile(r"\bverify\s*\([^;{}]*\bnever\s*\(\s*\)"),
+    re.compile(r"\bassertThatThrownBy\s*\("),
+    re.compile(r"\bassertThatExceptionOfType\s*\("),
+    re.compile(r"\bassertThatIllegalArgumentException\s*\("),
+    re.compile(r"\bassertThatIllegalStateException\s*\("),
+    re.compile(r"\.isFalse\s*\(\s*\)"),
+    re.compile(r"\.isNotEqualTo\s*\("),
+)
+_JAVA_JUNIT4_EXPECTED_RE = re.compile(r"@Test\s*\([^)]*\bexpected\s*=")
+
+
+def strip_java_comments_and_literals(source: str) -> str:
+    """Strip Java `//`, `/* ... */` comments, `"..."` strings, `'...'` chars, and `\"\"\"...\"\"\"` text blocks.
+
+    Preserves exact line counts by keeping every `\\n` and replacing stripped characters with spaces.
+    """
+    out: List[str] = []
+    n = len(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        # Single-line comment // ...
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # Block / Javadoc comment /* ... */
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        # Java 15+ text block """ ... """
+        if ch == '"' and i + 2 < n and source[i + 1] == '"' and source[i + 2] == '"':
+            out.append("   ")
+            i += 3
+            while i < n:
+                if source[i] == "\\":
+                    out.append(" ")
+                    i += 1
+                    if i < n:
+                        out.append("\n" if source[i] == "\n" else " ")
+                        i += 1
+                    continue
+                if source[i] == '"' and i + 2 < n and source[i + 1] == '"' and source[i + 2] == '"':
+                    out.append("   ")
+                    i += 3
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        # Regular double-quoted string literal "..."
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    out.append(" ")
+                    i += 1
+                    if i < n:
+                        out.append("\n" if source[i] == "\n" else " ")
+                        i += 1
+                    continue
+                if source[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                if source[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+            continue
+        # Char literal '...'
+        if ch == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    out.append(" ")
+                    i += 1
+                    if i < n:
+                        out.append("\n" if source[i] == "\n" else " ")
+                        i += 1
+                    continue
+                if source[i] == "'":
+                    out.append(" ")
+                    i += 1
+                    break
+                if source[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_balanced_delims(text: str, start_idx: int, open_ch: str, close_ch: str) -> Optional[Tuple[int, int]]:
+    if start_idx < 0 or start_idx >= len(text) or text[start_idx] != open_ch:
+        return None
+    depth = 0
+    for idx in range(start_idx, len(text)):
+        c = text[idx]
+        if c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return start_idx, idx
+    return None
+
+
+def _brace_depth_at(text: str, pos: int) -> int:
+    return text.count("{", 0, pos) - text.count("}", 0, pos)
+
+
+def _iter_java_direct_class_bodies(scope: str) -> List[Tuple[str, str]]:
+    """Return `(class_name, interior_body)` for all class/interface/enum/record declarations at depth 0 of `scope`."""
+    results: List[Tuple[str, str]] = []
+    for m in _JAVA_CLASS_DECL_PREFIX_RE.finditer(scope):
+        if _brace_depth_at(scope, m.start()) != 0:
+            continue
+        cls_name = m.group(1)
+        idx = m.end()
+        paren_depth = 0
+        brace_idx: Optional[int] = None
+        while idx < len(scope):
+            ch = scope[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif paren_depth == 0:
+                if ch == ";":
+                    break
+                if ch == "{":
+                    brace_idx = idx
+                    break
+            idx += 1
+        if brace_idx is None:
+            continue
+        span = _extract_balanced_delims(scope, brace_idx, "{", "}")
+        if span is None:
+            continue
+        results.append((cls_name, scope[span[0] + 1 : span[1]]))
+    return results
+
+
+def _find_java_method_in_class_body(class_body: str, method_name: str) -> Optional[Tuple[str, str]]:
+    """Find a direct method declaration `method_name(...) { ... }` at depth 0 of `class_body`."""
+    pat = re.compile(rf"(?<![A-Za-z0-9_$.]){re.escape(method_name)}\s*\(")
+    for m in pat.finditer(class_body):
+        if _brace_depth_at(class_body, m.start()) != 0:
+            continue
+        prefix = class_body[: m.start()].rstrip()
+        if not prefix:
+            continue
+        last_ch = prefix[-1]
+        if not (last_ch.isalnum() or last_ch in ("_", "$", ">", "]")):
+            continue
+        word_m = re.search(r"([A-Za-z_$][A-Za-z0-9_$]*)$", prefix)
+        if word_m and word_m.group(1) in _JAVA_NON_RETURN_KEYWORDS:
+            continue
+        open_paren = m.end() - 1
+        paren_span = _extract_balanced_delims(class_body, open_paren, "(", ")")
+        if paren_span is None:
+            continue
+        after_paren = class_body[paren_span[1] + 1 :]
+        throws_m = re.match(r"^\s*(?:throws\s+[A-Za-z0-9_.,\s<>?$]+)?\s*\{", after_paren)
+        if not throws_m:
+            continue
+        open_brace = paren_span[1] + 1 + throws_m.end() - 1
+        brace_span = _extract_balanced_delims(class_body, open_brace, "{", "}")
+        if brace_span is None:
+            continue
+        header_start = max(
+            class_body.rfind(";", 0, m.start()) + 1,
+            class_body.rfind("}", 0, m.start()) + 1,
+            class_body.rfind("{", 0, m.start()) + 1,
+            0,
+        )
+        method_header = class_body[header_start : m.start()]
+        method_body = class_body[brace_span[0] + 1 : brace_span[1]]
+        return method_header, method_body
+    return None
+
+
+def _find_java_test_method(
+    stripped: str,
+    node_parts: Sequence[str],
+    *,
+    file_rel: str,
+) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
+    """Resolve Java `node_parts` (`(method,)` or `(Class, ..., method)`) in comment/string-stripped Java source."""
+    if not node_parts:
+        return None, "empty node path"
+
+    if len(node_parts) >= 2:
+        current_scope = stripped
+        walked: List[str] = []
+        for cls_name in node_parts[:-1]:
+            found_body: Optional[str] = None
+            for cand_name, cand_body in _iter_java_direct_class_bodies(current_scope):
+                if cand_name == cls_name:
+                    found_body = cand_body
+                    break
+            if found_body is None:
+                scope = "::".join(walked) if walked else file_rel
+                return None, f"class {cls_name!r} not found in {scope}"
+            walked.append(cls_name)
+            current_scope = found_body
+        target_method = node_parts[-1]
+        found = _find_java_method_in_class_body(current_scope, target_method)
+        if found is not None:
+            return found, None
+        return None, f"method {target_method!r} not found in {'::'.join(walked)}"
+
+    # Single-segment form: `path/FooTest.java::testMethod` — search all top-level and nested classes.
+    target_method = node_parts[0]
+    queue: List[str] = [body for _name, body in _iter_java_direct_class_bodies(stripped)]
+    while queue:
+        body = queue.pop(0)
+        found = _find_java_method_in_class_body(body, target_method)
+        if found is not None:
+            return found, None
+        for _nested_name, nested_body in _iter_java_direct_class_bodies(body):
+            queue.append(nested_body)
+    return None, f"method {target_method!r} not found in {file_rel}"
+
+
+def java_method_has_negative_assertion(method_body: str, *, method_header: str = "") -> bool:
+    """Return True if a comment/string-stripped Java test method contains a negative/rejection assertion."""
+    if method_header and _JAVA_JUNIT4_EXPECTED_RE.search(method_header):
+        return True
+    return any(pat.search(method_body) for pat in _JAVA_NEGATIVE_ASSERTION_PATTERNS)
+
+
 def parse_test_ref(raw_ref: str) -> Tuple[str, Tuple[str, ...], Optional[str]]:
     """Split a verification test reference into `(file_part, node_parts, error)`.
 
-    Accepts bare file paths (`tests/test_foo.py`) or `::`-delimited Python AST node IDs
-    (`tests/test_foo.py::test_fn`, `tests/test_foo.py::TestClass::test_method`).
+    Accepts bare file paths (`tests/test_foo.py`, `src/test/java/FooTest.java`) or
+    `::`-delimited node IDs for Python (`tests/test_foo.py::test_fn`,
+    `tests/test_foo.py::TestClass::test_method`) and Java/JUnit
+    (`src/test/java/com/example/FooTest.java::testMethod`,
+    `src/test/java/com/example/FooTest.java::FooTest::testMethod`).
     """
     ref = raw_ref.strip()
     if not ref:
@@ -91,21 +374,29 @@ def parse_test_ref(raw_ref: str) -> Tuple[str, Tuple[str, ...], Optional[str]]:
     if not file_part:
         return "", (), f"missing file path before '::' in {raw_ref!r}"
 
+    is_java = file_part.endswith(".java")
+    is_python = file_part.endswith(".py")
+    if not (is_python or is_java):
+        node_parts_raw = tuple(seg.strip() for seg in segments[1:] if seg.strip())
+        return (
+            file_part,
+            node_parts_raw,
+            f"test node IDs require a Python '.py' or Java '.java' file for verification: {raw_ref!r}",
+        )
+
     node_parts: List[str] = []
     for seg in segments[1:]:
         part = seg.strip()
         if not part:
             return file_part, (), f"empty test node segment in {raw_ref!r}"
-        if not part.isidentifier():
-            return file_part, (), f"invalid Python identifier {part!r} in {raw_ref!r}"
+        if is_python:
+            if not part.isidentifier():
+                return file_part, (), f"invalid Python identifier {part!r} in {raw_ref!r}"
+        else:
+            if not (part.isidentifier() or _JAVA_IDENT_RE.fullmatch(part)):
+                return file_part, (), f"invalid Java identifier {part!r} in {raw_ref!r}"
         node_parts.append(part)
 
-    if not file_part.endswith(".py"):
-        return (
-            file_part,
-            tuple(node_parts),
-            f"test node IDs require a Python '.py' file for AST verification: {raw_ref!r}",
-        )
     return file_part, tuple(node_parts), None
 
 
@@ -525,7 +816,7 @@ def validate_verification_test_refs(
         if require_node_id and not node_parts:
             errors.append(
                 f"{prefix} [SpecNegativeVerificationTest] {rel}: "
-                f"{field} entry must be a test node ID (file.py::...::test_fn), got {raw!r}"
+                f"{field} entry must be a test node ID (file.py::...::test_fn or file.java::...::testMethod), got {raw!r}"
             )
             continue
 
@@ -580,14 +871,6 @@ def validate_verification_test_refs(
                 norm_refs.append(canonical)
                 continue
 
-            tree, ast_err = _parse_python_ast(resolved_t, t_rel, cache)
-            if ast_err is not None or tree is None:
-                errors.append(
-                    f"{prefix} {error_tag} {rel}: verification_test does not exist: {raw!r} ({ast_err})"
-                )
-                norm_refs.append(canonical)
-                continue
-
             def _record_node_outcome(rec: Dict[str, Any]) -> None:
                 if files_map is None or content_sha is None or eff_disk_cache is None:
                     return
@@ -603,6 +886,44 @@ def validate_verification_test_refs(
                     digests_map[content_sha] = {}
                 digests_map[content_sha][node_key] = rec
                 eff_disk_cache["_dirty"] = True
+
+            if t_rel.endswith(".java"):
+                try:
+                    java_src = resolved_t.read_text(encoding="utf-8-sig")
+                except (OSError, UnicodeDecodeError) as exc:
+                    errors.append(
+                        f"{prefix} {error_tag} {rel}: verification_test does not exist: {raw!r} "
+                        f"(failed reading Java source {t_rel!r}: {exc})"
+                    )
+                    norm_refs.append(canonical)
+                    continue
+                stripped_java = strip_java_comments_and_literals(java_src)
+                java_found, java_err = _find_java_test_method(stripped_java, node_parts, file_rel=t_rel)
+                if java_err is not None or java_found is None:
+                    _record_node_outcome({"exists": False, "has_negative": False, "error": java_err or "not found"})
+                    errors.append(
+                        f"{prefix} {error_tag} {rel}: verification_test does not exist: {raw!r} ({java_err})"
+                    )
+                    norm_refs.append(canonical)
+                    continue
+                method_header, method_body = java_found
+                has_neg = java_method_has_negative_assertion(method_body, method_header=method_header)
+                _record_node_outcome({"exists": True, "has_negative": has_neg})
+                if require_negative_assertion and not has_neg:
+                    errors.append(
+                        f"{prefix} [SpecNegativeVerificationTest] {rel}: "
+                        f"negative_verification_test lacks a negative/rejection assertion: {raw!r}"
+                    )
+                norm_refs.append(canonical)
+                continue
+
+            tree, ast_err = _parse_python_ast(resolved_t, t_rel, cache)
+            if ast_err is not None or tree is None:
+                errors.append(
+                    f"{prefix} {error_tag} {rel}: verification_test does not exist: {raw!r} ({ast_err})"
+                )
+                norm_refs.append(canonical)
+                continue
 
             fn_node, node_err = _find_test_node_in_ast(tree, node_parts, file_rel=t_rel)
             if node_err is not None or fn_node is None:

@@ -42,6 +42,10 @@ from sdid._spec_pending import (
     resolve_merge_base,
     resolve_pending_dir,
 )
+from sdid._spec_hygiene import (
+    audit_amendment_rationale,
+    decision_frontmatter_has_amendment_rationale,
+)
 from sdid._spec_yaml import (
     DEC_FLAT_MAPPING_KEYS,
     SIM_COVERAGE_STRUCTURED_KEYS,
@@ -838,7 +842,7 @@ def audit_spec_first_diff_impl(
     if all_segment_entries:
         violations.extend(
             audit_probe_to_production_distillation(
-                root, validated, cfg, diff_entries=all_segment_entries
+                root, validated, cfg, diff_entries=all_segment_entries, base_ref=merge_base
             )
         )
 
@@ -1271,6 +1275,7 @@ def audit_accepted_spec_amendments_impl(
     config: Optional[ProjectConfig] = None,
     fail_on_unacked: bool = False,
     editorial_amendment_manifest: Optional[Path | str] = None,
+    check_amendment_rationale: bool = False,
 ) -> Dict[str, Any]:
     """Audit `provisional -> accepted` / `open -> mitigated` promotions and already-`accepted` amendments."""
     root = Path(repo_root).resolve()
@@ -1317,6 +1322,14 @@ def audit_accepted_spec_amendments_impl(
     pending_by_target = _collect_pending_rationale_by_target(root, cfg, eff_spec_dir)
     decs_by_id, caps_by_id, hazards_by_id = validated["decisions"], validated["capabilities"], validated.get("hazards") or {}
     errors: List[str] = []
+    warnings: List[str] = []
+    eff_rat_policy = (
+        "error"
+        if check_amendment_rationale
+        else str(getattr(cfg.spec, "amendment_rationale_policy", "off") or "off")
+    )
+    if check_amendment_rationale and getattr(cfg.spec, "amendment_rationale_policy", "off") != "error":
+        errors.extend(audit_amendment_rationale(root, cfg, spec_dir=eff_spec_dir, force=True))
     conformance_promotions: List[Dict[str, Any]] = []
     amended_accepted_specs: List[Dict[str, Any]] = []
 
@@ -1451,6 +1464,22 @@ def audit_accepted_spec_amendments_impl(
                     "without evidence-backed rationale (cite run:<id>, existing test:<path>, a reopen_trigger, "
                     "or a diff-SHA-256-bound --editorial-amendment-manifest verified by Mode B cold audit)"
                 )
+            if (
+                kind == "decision"
+                and eff_rat_policy != "off"
+                and not (editorial_manifest is not None and rel in editorial_manifest["files"] and not editorial_ack_blocked)
+            ):
+                has_fm_rat, fm_rat_issues = decision_frontmatter_has_amendment_rationale(cur_parsed.frontmatter)
+                if not has_fm_rat or fm_rat_issues:
+                    detail = f" ({'; '.join(fm_rat_issues)})" if fm_rat_issues else ""
+                    rat_msg = (
+                        f"[SpecAmendmentRationaleMissing] {rel} ({doc_id}): accepted decision modified since {base_ref} "
+                        f"without a non-empty 'amendment_rationale' or rationale entries in 'amendment_history'{detail}"
+                    )
+                    if eff_rat_policy == "error":
+                        errors.append(rat_msg)
+                    else:
+                        warnings.append(rat_msg)
 
     cap_prefix, dec_prefix = f"{spec_rel}/capabilities/CAP-", f"{spec_rel}/decisions/DEC-"
     for status, old_p, _new_p in diff_entries:
@@ -1499,6 +1528,7 @@ def audit_accepted_spec_amendments_impl(
         validated,
         cfg,
         diff_entries=diff_entries,
+        base_ref=merge_base,
     )
     if distill_errors:
         errors.extend(distill_errors)
@@ -1512,6 +1542,8 @@ def audit_accepted_spec_amendments_impl(
         "amended_accepted_specs": amended_accepted_specs,
         "track_graduations": grad_res["track_graduations"],
     }
+    if warnings:
+        res_out["warnings"] = warnings
     if editorial_manifest is not None:
         res_out["editorial_amendment_manifest"] = {
             "source": editorial_manifest["source"],

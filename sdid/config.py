@@ -44,6 +44,7 @@ VALID_SPEC_INDEX_MODES: Tuple[str, ...] = ("auto", "full", "compact")
 DEFAULT_SPEC_INDEX_MAX_BYTES: int = 24_000
 VALID_HYGIENE_POLICIES: Tuple[str, ...] = ("off", "advise", "enforce")
 VALID_STALE_DECISION_LINK_POLICIES: Tuple[str, ...] = ("off", "warn", "enforce")
+VALID_SPEC_LINT_POLICIES: Tuple[str, ...] = ("off", "warn", "error")
 DEFAULT_MAX_PROSE_CODE_REFS_PER_DOC: int = 2
 DEFAULT_LEAF_DOC_MAX_BYTES: int = 16_384
 
@@ -235,6 +236,8 @@ class SpecConfig:
     leaf_doc_max_bytes_policy: str = "advise"
     leaf_doc_max_bytes: int = DEFAULT_LEAF_DOC_MAX_BYTES
     stale_decision_link_policy: str = "warn"
+    bare_issue_ref_policy: str = "off"
+    amendment_rationale_policy: str = "off"
     check_spec_links: bool = False
     behavior_coverage_include_companion_refs: bool = False
     require_sim_coverage_on_hazards: bool = False
@@ -335,6 +338,8 @@ _KNOWN_SPEC_KEYS = frozenset(
         "leaf_doc_max_bytes_policy",
         "leaf_doc_max_bytes",
         "stale_decision_link_policy",
+        "bare_issue_ref_policy",
+        "amendment_rationale_policy",
         "check_spec_links",
         "behavior_coverage_include_companion_refs",
         "require_sim_coverage_on_hazards",
@@ -677,6 +682,26 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
             f"Config field 'spec.stale_decision_link_policy' must be one of {VALID_STALE_DECISION_LINK_POLICIES}, "
             f"got {stale_decision_link_policy!r}"
         )
+    bare_issue_ref_policy = (
+        _require_str(raw["bare_issue_ref_policy"], "spec.bare_issue_ref_policy")
+        if "bare_issue_ref_policy" in raw
+        else defaults.bare_issue_ref_policy
+    )
+    if bare_issue_ref_policy not in VALID_SPEC_LINT_POLICIES:
+        raise ConfigError(
+            f"Config field 'spec.bare_issue_ref_policy' must be one of {VALID_SPEC_LINT_POLICIES}, "
+            f"got {bare_issue_ref_policy!r}"
+        )
+    amendment_rationale_policy = (
+        _require_str(raw["amendment_rationale_policy"], "spec.amendment_rationale_policy")
+        if "amendment_rationale_policy" in raw
+        else defaults.amendment_rationale_policy
+    )
+    if amendment_rationale_policy not in VALID_SPEC_LINT_POLICIES:
+        raise ConfigError(
+            f"Config field 'spec.amendment_rationale_policy' must be one of {VALID_SPEC_LINT_POLICIES}, "
+            f"got {amendment_rationale_policy!r}"
+        )
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -778,6 +803,8 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         leaf_doc_max_bytes_policy=leaf_doc_max_bytes_policy,
         leaf_doc_max_bytes=leaf_doc_max_bytes,
         stale_decision_link_policy=stale_decision_link_policy,
+        bare_issue_ref_policy=bare_issue_ref_policy,
+        amendment_rationale_policy=amendment_rationale_policy,
         check_spec_links=_require_bool(raw["check_spec_links"], "spec.check_spec_links")
         if "check_spec_links" in raw
         else defaults.check_spec_links,

@@ -1012,6 +1012,89 @@ class TestTwinLoopDesignDevelopment(unittest.TestCase):
                 sf_fail,
             )
 
+    def test_import_only_probe_refactor_avoids_false_positive_distillation_goal_gap(self) -> None:
+        """Issue #99: import-only probe AST refactor alongside extracted src/ module passes; logic edits & syntax errors fail closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mixed_mode_repo(root, include_design_dev=True)
+            cfg_path = root / ".agents" / "sdid.json"
+            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_doc["spec"]["workflow_mode"] = "spec_first"
+            cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+
+            probe_file = root / "probes" / "sweep_thresholds.py"
+            probe_file.write_text(
+                '"""Sweep probe docstring."""\n'
+                "from __future__ import annotations\n\n"
+                "from src.ml.ranker import score\n\n"
+                "def run_probe(val: float) -> float:\n"
+                "    return score(val) + 0.1\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(compile_index(root)["ok"])
+            _git_init_and_commit(root, "chore: baseline with below_goal ml_ranker and probe importing score")
+
+            subprocess.run(["git", "-C", str(root), "checkout", "-b", "refactor/extract-helper"], check=True, capture_output=True)
+
+            # (a) Positive case: extract helper into new src/ml/score_utils.py and update ONLY imports in probes/sweep_thresholds.py
+            (root / "src" / "ml" / "score_utils.py").write_text(
+                "def score(x: float) -> float:\n    return x\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "ml" / "ranker.py").write_text(
+                "from src.ml.score_utils import score\n",
+                encoding="utf-8",
+            )
+            probe_file.write_text(
+                '"""Sweep probe docstring."""\n'
+                "from __future__ import annotations\n\n"
+                "# updated import after extraction\n"
+                "from src.ml.score_utils import score\n\n"
+                "def run_probe(val: float) -> float:\n"
+                "    return score(val) + 0.1\n",
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "refactor: extract score helper and update probe import only")
+
+            amend_ok = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertTrue(amend_ok["ok"], amend_ok["errors"])
+            sf_ok = audit_spec_first_diff(root, base_ref="main")
+            self.assertEqual(sf_ok, [], sf_ok)
+
+            # (b) Negative case: actual logic change in probes/sweep_thresholds.py STILL triggers [SpecDistillationGoalGap]
+            probe_file.write_text(
+                '"""Sweep probe docstring."""\n'
+                "from __future__ import annotations\n\n"
+                "from src.ml.score_utils import score\n\n"
+                "def run_probe(val: float) -> float:\n"
+                "    return score(val) + 0.25\n",
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "feat: change probe algorithm logic alongside new src module")
+
+            amend_logic_fail = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertFalse(amend_logic_fail["ok"])
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-002" in e for e in amend_logic_fail["errors"]),
+                amend_logic_fail["errors"],
+            )
+            sf_logic_fail = audit_spec_first_diff(root, base_ref="main")
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-002" in e for e in sf_logic_fail),
+                sf_logic_fail,
+            )
+
+            # (c) Negative fail-closed case: unparseable Python in probe fails closed and STILL triggers [SpecDistillationGoalGap]
+            probe_file.write_text("from src.ml.score_utils import (\n", encoding="utf-8")
+            _git_commit_all(root, "test: syntax error in probe fails closed")
+
+            amend_syn_fail = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertFalse(amend_syn_fail["ok"])
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-002" in e for e in amend_syn_fail["errors"]),
+                amend_syn_fail["errors"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

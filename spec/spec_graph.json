@@ -129,6 +129,7 @@
       "id": "CAP-002",
       "negative_verification_tests": [
         "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_requires_fp_error_audit_fail_closed_and_holdout_leak_guard",
+        "tests/test_bare_issue_refs_and_amendment_rationale.py::TestBareIssueRefsAndAmendmentRationale::test_amendment_rationale_diff_guard_with_check_accepted_amendments",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs",
         "tests/test_design_first_qa_spec_gaps.py::TestDesignFirstQaAndSpecGaps::test_negative_config_cli_symlink_and_privacy_scrubbing_fail_closed",
@@ -137,6 +138,8 @@
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_cold_audit_s1_s2_hardening_fences_symlinks_globs_links_and_manifests",
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_editorial_manifest_tampering_and_h2_placement_fail_closed",
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_prose_hygiene_and_leaf_size_config_and_cli_fail_closed",
+        "tests/test_java_polyglot_parity.py::TestJavaPolyglotGraphImportsAndJUnitParity::test_java_graph_imports_forbidden_undeclared_sibling_and_comments_ignored",
+        "tests/test_machines.py::TestDeclarativeStateMachines::test_runtime_engine_before_after_checks_and_atomic_rollback",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_multi_owner_unmapped_partial_cli_and_symlink_fail_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_per_node_digest_edge_cases_sim_coverage_contracts_symlinks_v1_upgrade_and_gap_extractor",
@@ -157,8 +160,10 @@
       ],
       "source_issues": [
         "rwalsh849/rule0-sdid#1",
+        "rwalsh849/rule0-sdid#100",
         "rwalsh849/rule0-sdid#101",
         "rwalsh849/rule0-sdid#103",
+        "rwalsh849/rule0-sdid#105",
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
@@ -179,7 +184,9 @@
         "rwalsh849/rule0-sdid#82",
         "rwalsh849/rule0-sdid#87",
         "rwalsh849/rule0-sdid#90",
-        "rwalsh849/rule0-sdid#93"
+        "rwalsh849/rule0-sdid#93",
+        "rwalsh849/rule0-sdid#97",
+        "rwalsh849/rule0-sdid#99"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -189,7 +196,9 @@
         "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_ml_unmined_fp_gap_and_missing_section7_gates_and_capacity_wall_suppression",
         "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_numeric_ratchet_burndown_and_empty_suppression",
         "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_unmapped_sibling_modules_and_wildcard_suppression",
+        "tests/test_bare_issue_refs_and_amendment_rationale.py::TestBareIssueRefsAndAmendmentRationale::test_bare_issue_ref_default_off_warn_error_and_exclusions",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_eval_contract_goal_gap_staleness_and_design_maturity_end_to_end",
+        "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_import_only_probe_refactor_avoids_false_positive_distillation_goal_gap",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_dir_import_leak_guard_dual_profile",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_to_production_distillation_goal_gap_gate",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_research_to_engineering_graduation_gate_blocks_unready_and_passes_ready",
@@ -205,6 +214,9 @@
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_prose_code_ref_hygiene_enforce_anti_specs_wildcards_verify_and_diff",
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_retired_decisions_options_a_and_b_stale_links_co_amendment_dead_links_and_companion_ref_coverage",
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_spec_gaps_cold_start_vs_post_spec_fallback_ack_watermarks_and_scorecard_budget",
+        "tests/test_java_polyglot_parity.py::TestJavaPolyglotGraphImportsAndJUnitParity::test_end_to_end_pure_java_hazard_mitigated_validation_and_compile",
+        "tests/test_machines.py::TestDeclarativeStateMachines::test_exhaustive_conformance_helper",
+        "tests/test_machines.py::TestDeclarativeStateMachines::test_spec_compiler_byte_identity_cli_and_cross_repo_sha256_lock",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_node_level_session_receipt_covers_siblings_and_cli_prewarm_dual_profile",
@@ -364,9 +376,15 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 29,
+    "issue_count": 33,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#100": {
         "capabilities": [
           "CAP-002"
         ],
@@ -379,6 +397,12 @@
         "decisions": []
       },
       "rwalsh849/rule0-sdid#103": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#105": {
         "capabilities": [
           "CAP-002"
         ],
@@ -546,14 +570,28 @@
           "CAP-002"
         ],
         "decisions": []
+      },
+      "rwalsh849/rule0-sdid#97": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#99": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
       }
     },
     "pr_count": 0,
     "prs": {},
     "source_issues": [
       "rwalsh849/rule0-sdid#1",
+      "rwalsh849/rule0-sdid#100",
       "rwalsh849/rule0-sdid#101",
       "rwalsh849/rule0-sdid#103",
+      "rwalsh849/rule0-sdid#105",
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",
@@ -579,7 +617,9 @@
       "rwalsh849/rule0-sdid#82",
       "rwalsh849/rule0-sdid#87",
       "rwalsh849/rule0-sdid#90",
-      "rwalsh849/rule0-sdid#93"
+      "rwalsh849/rule0-sdid#93",
+      "rwalsh849/rule0-sdid#97",
+      "rwalsh849/rule0-sdid#99"
     ],
     "source_prs": []
   },
@@ -849,7 +889,7 @@
         "sdid/cli.py"
       ],
       "name": "Standalone SDID CLI",
-      "purpose": "Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`.",
+      "purpose": "Zero-dependency CLI routing `sdid spec`, `sdid machines`, `sdid ledger`, `sdid split-audit`, and `sdid version`.",
       "tier": "adapter"
     },
     {
@@ -911,10 +951,11 @@
         "sdid/spec.py",
         "sdid/_spec_*.py",
         "sdid/external_contracts.py",
+        "sdid/machines.py",
         "sdid/rule0_plugin.py"
       ],
       "name": "Twin-Loop SDID Validator, Index Compiler & Design Development Engine",
-      "purpose": "5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter.",
+      "purpose": "5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), declarative YAML state machines (sdid/machines.py), polyglot Java import & JUnit parity, 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter.",
       "tier": "domain"
     }
   ],

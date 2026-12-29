@@ -88,10 +88,17 @@ from sdid._spec_scorecard import (
     render_sdid_scorecard_markdown,
 )
 import sdid._spec_specialization as _spec_spec
+from sdid.machines import validate_machines
 from sdid._spec_search import (
     VALID_SEARCH_KINDS as VALID_SEARCH_KINDS,
     render_search_markdown,
     search_spec_corpus,
+)
+from sdid._spec_hygiene import (
+    apply_validate_spec_hygiene_policies,
+    audit_amendment_rationale as audit_amendment_rationale,
+    audit_bare_issue_refs as audit_bare_issue_refs,
+    dispatch_hygiene_and_machine_cli_checks,
 )
 from sdid._spec_validators import (
     CAP_REQUIRED_FRONTMATTER_KEYS as CAP_REQUIRED_FRONTMATTER_KEYS,
@@ -320,8 +327,10 @@ def validate_spec(
         spec_path, root, spec_rel, nodes_by_id, schemas_by_path, caps, errors
     )
     repo_inh = _spec_spec.load_repo_inheritance_header(spec_path, root, spec_rel, errors)
-    abs_decl = _spec_spec.collect_abstract_declarations(spec_path, root, spec_rel, errors, hazards_dir=eff_hazards_dir) if (repo_inh.get("repo_role") == "abstract" or (spec_path / "specializations").is_dir()) else {}
-    specializations = _spec_spec.validate_specializations(spec_path, root, spec_rel, nodes_by_id, caps, decs, errors, repo_role=str(repo_inh.get("repo_role") or "standalone"), verify_installed_base=verify_installed_base)
+    repo_role = str(repo_inh.get("repo_role") or "standalone")
+    machines = validate_machines(spec_path, root, spec_rel, errors, repo_role=repo_role)
+    abs_decl = _spec_spec.collect_abstract_declarations(spec_path, root, spec_rel, errors, hazards_dir=eff_hazards_dir) if (repo_role == "abstract" or (spec_path / "specializations").is_dir()) else {}
+    specializations = _spec_spec.validate_specializations(spec_path, root, spec_rel, nodes_by_id, caps, decs, errors, repo_role=repo_role, verify_installed_base=verify_installed_base, local_machines=machines)
     validate_brownfield_spec_ratchet(nodes_by_id, caps, decs, cfg, errors)
     if getattr(cfg.spec, "enforce_numeric_bounds", False) or getattr(cfg.spec, "enforce_si_units", False):
         audit_schema_numeric_bounds_and_units(spec_path, root, spec_rel, cfg, errors)
@@ -329,19 +338,17 @@ def validate_spec(
         audit_boundary_schemas_and_parity(spec_path, root, spec_rel, cfg, errors)
     if getattr(cfg.spec, "enforce_si_units", False):
         audit_spec_markdown_numeric_units(spec_path, root, spec_rel, cfg, errors)
-    if resolve_prose_code_ref_hygiene_policy(cfg.spec) == "enforce":
-        errors.extend(
-            audit_prose_code_ref_hygiene(
-                root,
-                cfg,
-                spec_dir=eff_spec_dir,
-                hazards_dir=eff_hazards_dir,
-            )
-        )
-    if getattr(cfg.spec, "leaf_doc_max_bytes_policy", "advise") == "enforce":
-        errors.extend(audit_leaf_doc_size(root, cfg, spec_dir=eff_spec_dir))
-    if getattr(cfg.spec, "check_spec_links", False):
-        errors.extend(audit_spec_links(root, cfg, spec_dir=eff_spec_dir, hazards_dir=eff_hazards_dir))
+    apply_validate_spec_hygiene_policies(
+        root,
+        cfg,
+        eff_spec_dir=eff_spec_dir,
+        eff_hazards_dir=eff_hazards_dir,
+        errors=errors,
+        warnings=warnings,
+        audit_prose_fn=audit_prose_code_ref_hygiene,
+        audit_leaf_fn=audit_leaf_doc_size,
+        audit_links_fn=audit_spec_links,
+    )
     coverage = build_coverage(caps, decs)
     pending_decisions = collect_pending_decisions(decs)
 
@@ -361,6 +368,8 @@ def validate_spec(
     }
     if evals:
         result["evals"] = {k: evals[k] for k in sorted(evals)}
+    if machines:
+        result["machines"] = {k: machines[k] for k in sorted(machines)}
     if governed_contracts:
         result["governed_contracts"] = {k: governed_contracts[k] for k in sorted(governed_contracts)}
     if contract_blast_radius:
@@ -748,6 +757,7 @@ def audit_accepted_spec_amendments(
     config: Optional[ProjectConfig] = None,
     fail_on_unacked: bool = False,
     editorial_amendment_manifest: Optional[Path | str] = None,
+    check_amendment_rationale: bool = False,
 ) -> Dict[str, Any]:
     """Audit `provisional -> accepted` / `open -> mitigated` promotions and already-`accepted` spec amendments."""
     return audit_accepted_spec_amendments_impl(
@@ -759,6 +769,7 @@ def audit_accepted_spec_amendments(
         config=config,
         fail_on_unacked=fail_on_unacked,
         editorial_amendment_manifest=editorial_amendment_manifest,
+        check_amendment_rationale=check_amendment_rationale,
     )
 
 
@@ -924,6 +935,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check-leaf-doc-size", action="store_true", help="Fail closed when any CAP-*.md, DEC-*.md, or CONTRACT-*.md exceeds leaf_doc_max_bytes (excluding spec/references/*-REF.md)")
     parser.add_argument("--max-leaf-doc-bytes", type=int, default=None, metavar="N", help="Maximum UTF-8 byte size for CAP-*/DEC-*/CONTRACT-* leaf docs (integer >= 1, default from config or 16384)")
     parser.add_argument("--check-spec-links", action="store_true", help="Fail closed on broken relative Markdown links or dead spec/... / scripts/... / probes/... local paths across spec/**/*.md")
+    parser.add_argument("--check-bare-issue-refs", action="store_true", help="Fail closed with [SpecBareIssueRef] on unqualified #NNNN issue references in spec/ Markdown prose")
+    parser.add_argument("--check-amendment-rationale", action="store_true", help="Fail closed with [SpecAmendmentRationaleMissing] on amended DEC-* docs lacking non-empty amendment_rationale or amendment_history rationale")
+    parser.add_argument("--check-machines", action="store_true", help="Validate declarative YAML state machines under spec/machines/*.fsm.yaml and cross-repo SHA-256 locks")
     parser.add_argument("--base-ref", type=str, default=None, help="Base git ref for --check (transition gate), --check-api-drift, --check-spec-first, --check-accepted-amendments, --check-pending-fragments, or --defrag (resolved via git merge-base <ref> HEAD)")
     parser.add_argument("--no-spec-change-manifest", type=str, default=None, help="Optional diff-SHA-256-bound JSON manifest acknowledging no_spec_change (default: <spec_dir>/.sdid_ack.json)")
     parser.add_argument("--check-polyglot-roots", action="store_true", help="Fail closed when top-level polyglot source roots contain unmapped non-Python source files")
@@ -1255,6 +1269,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.check_api_drift
         or args.check_spec_first
         or args.check_accepted_amendments
+        or args.check_amendment_rationale
         or args.check_pending_fragments
         or args.check_contracts
         or args.check_base_release
@@ -1362,6 +1377,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.check_prose_code_ref_hygiene,
             args.check_leaf_doc_size,
             args.check_spec_links,
+            args.check_bare_issue_refs,
+            args.check_amendment_rationale,
+            args.check_machines,
             _spec_spec.has_specialization_action(args),
         ]
     ):
@@ -1721,6 +1739,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config=cfg,
             fail_on_unacked=args.fail_on_unacked_accepted_amendment,
             editorial_amendment_manifest=args.editorial_amendment_manifest,
+            check_amendment_rationale=args.check_amendment_rationale,
         )
         if not am_res["ok"]:
             exit_code = 1
@@ -1744,43 +1763,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             audit_unmapped_source_roots(root, spec_dir=eff_spec_dir, config=cfg),
             f"OK: 0 unmapped polyglot source root violations in {root}",
         )
-    if args.check_prose_code_ref_hygiene:
-        _record_audit(
-            "check_prose_code_ref_hygiene",
-            audit_prose_code_ref_hygiene(
-                root,
-                cfg,
-                spec_dir=eff_spec_dir,
-                hazards_dir=args.hazards_dir,
-                max_refs_per_doc=args.max_prose_code_refs_per_doc,
-                force=True,
-            ),
-            f"OK: 0 prose code-ref hygiene violations in {root}",
-        )
-    if args.check_leaf_doc_size:
-        _record_audit(
-            "check_leaf_doc_size",
-            audit_leaf_doc_size(
-                root,
-                cfg,
-                spec_dir=eff_spec_dir,
-                threshold_bytes=args.max_leaf_doc_bytes,
-                force=True,
-            ),
-            f"OK: 0 leaf spec doc bloat violations in {root}",
-        )
-    if args.check_spec_links:
-        _record_audit(
-            "check_spec_links",
-            audit_spec_links(
-                root,
-                cfg,
-                spec_dir=eff_spec_dir,
-                hazards_dir=args.hazards_dir,
-                force=True,
-            ),
-            f"OK: 0 broken spec link violations in {root}",
-        )
+    dispatch_hygiene_and_machine_cli_checks(
+        args,
+        root=root,
+        cfg=cfg,
+        eff_spec_dir=eff_spec_dir,
+        record_audit_fn=_record_audit,
+        audit_prose_fn=audit_prose_code_ref_hygiene,
+        audit_leaf_fn=audit_leaf_doc_size,
+        audit_links_fn=audit_spec_links,
+        audit_accepted_fn=audit_accepted_spec_amendments,
+    )
     if args.check_module_coverage:
         _record_audit(
             "check_module_coverage",

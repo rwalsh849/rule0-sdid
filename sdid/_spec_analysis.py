@@ -19,6 +19,7 @@ from sdid._spec_decision_meta import (
     render_decision_lineage_and_alternatives_index_lines,
     render_decision_metadata_context_lines,
 )
+from sdid._spec_parity import strip_java_comments_and_literals
 from sdid._spec_specialization import (
     build_inherited_context_entries,
     render_inherited_context_markdown,
@@ -34,6 +35,10 @@ from sdid._spec_yaml import (
 from sdid.config import ProjectConfig, load_config, strip_leading_dot_slash
 
 _RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
+_JAVA_RULE0_OK_RE = re.compile(r"(?://|/\*|#)\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
+_JAVA_PACKAGE_RE = re.compile(r"(?:^|[;\s}])package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.MULTILINE)
+_JAVA_IMPORT_RE = re.compile(r"\bimport\s+(static\s+)?([A-Za-z_][A-Za-z0-9_.]*(?:\.\*)?)\s*;")
+_JAVA_TOP_TYPE_RE = re.compile(r"\b(?:class|interface|enum|record|@interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b")
 
 POLYGLOT_PROJECT_MANIFESTS: Tuple[str, ...] = (
     "Cargo.toml", "go.mod", "package.json", "pom.xml",
@@ -307,6 +312,182 @@ def audit_probe_dir_imports_impl(
     return violations
 
 
+def _mask_preserving_newlines(match: re.Match[str]) -> str:
+    return "".join("\n" if ch == "\n" else " " for ch in match.group(0))
+
+
+def _audit_java_graph_imports(
+    root: Path,
+    java_files: Sequence[Path],
+    *,
+    nodes_by_id: Mapping[str, Mapping[str, Any]],
+    matching_nodes_fn: Callable[[str], Set[str]],
+    spec_rel: str,
+    eff_strict: bool,
+) -> List[str]:
+    """Enforce `system_graph.json` forbidden/undeclared dependencies across owned `.java` files."""
+    if not java_files:
+        return []
+
+    fqcn_to_nodes: Dict[str, Set[str]] = {}
+    pkg_to_nodes: Dict[str, Set[str]] = {}
+    pkg_classes: Dict[str, Dict[str, Set[str]]] = {}
+    parsed_files: List[Tuple[str, str, Set[str], Set[str], List[str], str]] = []
+
+    for fp in sorted(java_files):
+        rel = fp.relative_to(root).as_posix()
+        src_nodes = matching_nodes_fn(rel)
+        if not src_nodes:
+            continue
+        raw_text = fp.read_text(encoding="utf-8-sig", errors="replace")
+        raw_lines = raw_text.splitlines()
+        stripped = strip_java_comments_and_literals(raw_text)
+
+        pkg_m = _JAVA_PACKAGE_RE.search(stripped)
+        pkg = pkg_m.group(1) if pkg_m else ""
+
+        own_types: Set[str] = {fp.stem}
+        for tm in _JAVA_TOP_TYPE_RE.finditer(stripped):
+            depth = stripped.count("{", 0, tm.start()) - stripped.count("}", 0, tm.start())
+            if depth == 0:
+                own_types.add(tm.group(1))
+
+        pkg_to_nodes.setdefault(pkg, set()).update(src_nodes)
+        cls_map = pkg_classes.setdefault(pkg, {})
+        for cls_name in own_types:
+            cls_map.setdefault(cls_name, set()).update(src_nodes)
+            fqcn = f"{pkg}.{cls_name}" if pkg else cls_name
+            fqcn_to_nodes.setdefault(fqcn, set()).update(src_nodes)
+
+        parsed_files.append((rel, pkg, own_types, src_nodes, raw_lines, stripped))
+
+    violations: List[str] = []
+    for rel, pkg, own_types, src_nodes, raw_lines, stripped in parsed_files:
+        forbidden_targets: Dict[str, Set[str]] = {}
+        declared_targets: Dict[str, Set[str]] = {}
+        for sn in src_nodes:
+            fdeps = set(nodes_by_id[sn].get("forbidden_deps") or ())
+            if fdeps:
+                forbidden_targets[sn] = fdeps
+            declared_targets[sn] = set(nodes_by_id[sn].get("depends_on") or ())
+        if not forbidden_targets and not eff_strict:
+            continue
+
+        file_findings: Dict[Tuple[str, int, str, str, str], Tuple[int, str]] = {}
+
+        def _record_edge(lineno: int, target_label: str, dst_nodes: Set[str]) -> None:
+            if not dst_nodes:
+                return
+            line_txt = raw_lines[lineno - 1] if 1 <= lineno <= len(raw_lines) else ""
+            if _JAVA_RULE0_OK_RE.search(line_txt):
+                return
+            spec_score = target_label.count(".")
+            for sn in sorted(src_nodes):
+                fdeps = forbidden_targets.get(sn, set())
+                for dn in sorted(dst_nodes & fdeps):
+                    key = (rel, lineno, sn, dn, "forbidden")
+                    prev = file_findings.get(key)
+                    if prev is None or spec_score > prev[0]:
+                        file_findings[key] = (spec_score, target_label)
+                if eff_strict:
+                    declared = declared_targets.get(sn, set())
+                    for dn in sorted(dst_nodes):
+                        if dn == sn or dn in fdeps or dn in declared:
+                            continue
+                        key = (rel, lineno, sn, dn, "undeclared")
+                        prev = file_findings.get(key)
+                        if prev is None or spec_score > prev[0]:
+                            file_findings[key] = (spec_score, target_label)
+
+        # 1. Explicit Java import statements (`import [static] ...;`, including wildcard `.*`).
+        explicit_imported_simple: Dict[str, str] = {}
+        for imp_m in _JAVA_IMPORT_RE.finditer(stripped):
+            is_static = bool(imp_m.group(1))
+            imp_target = imp_m.group(2)
+            lineno = stripped.count("\n", 0, imp_m.start()) + 1
+            if imp_target.endswith(".*"):
+                prefix = imp_target[:-2]
+                dst_nodes: Set[str] = set()
+                if prefix in fqcn_to_nodes:
+                    dst_nodes.update(fqcn_to_nodes[prefix])
+                if prefix in pkg_to_nodes:
+                    dst_nodes.update(pkg_to_nodes[prefix])
+                _record_edge(lineno, imp_target, dst_nodes)
+            else:
+                if not is_static and "." in imp_target:
+                    explicit_imported_simple[imp_target.rsplit(".", 1)[-1]] = imp_target
+                # Match exact FQCN or longest enclosing FQCN (handles static members & nested classes).
+                parts = imp_target.split(".")
+                matched_nodes: Set[str] = set()
+                for end_idx in range(len(parts), 0, -1):
+                    cand = ".".join(parts[:end_idx])
+                    if cand in fqcn_to_nodes:
+                        matched_nodes = set(fqcn_to_nodes[cand])
+                        break
+                _record_edge(lineno, imp_target, matched_nodes)
+
+        # Mask package & import declarations so body scanning does not double-count or match package paths.
+        body_stripped = _JAVA_IMPORT_RE.sub(_mask_preserving_newlines, stripped)
+        body_stripped = _JAVA_PACKAGE_RE.sub(_mask_preserving_newlines, body_stripped)
+
+        # 2. Inline fully-qualified class references (e.g. `com.example.other.Secret.run()`).
+        for fqcn, dst_nodes in sorted(fqcn_to_nodes.items()):
+            if "." not in fqcn:
+                continue
+            relevant = False
+            for sn in src_nodes:
+                if dst_nodes & forbidden_targets.get(sn, set()):
+                    relevant = True
+                    break
+                if eff_strict and any(dn != sn and dn not in declared_targets.get(sn, set()) for dn in dst_nodes):
+                    relevant = True
+                    break
+            if not relevant:
+                continue
+            fq_pat = re.compile(rf"(?<![A-Za-z0-9_$.]){re.escape(fqcn)}(?![A-Za-z0-9_$])")
+            for fm in fq_pat.finditer(body_stripped):
+                lineno = body_stripped.count("\n", 0, fm.start()) + 1
+                _record_edge(lineno, fqcn, dst_nodes)
+
+        # 3. Intra-package sibling class-name references (same Java package, no explicit import needed).
+        for sib_cls, sib_nodes in sorted(pkg_classes.get(pkg, {}).items()):
+            if sib_cls in own_types:
+                continue
+            fqcn = f"{pkg}.{sib_cls}" if pkg else sib_cls
+            if sib_cls in explicit_imported_simple and explicit_imported_simple[sib_cls] != fqcn:
+                continue
+            relevant = False
+            for sn in src_nodes:
+                if sib_nodes & forbidden_targets.get(sn, set()):
+                    relevant = True
+                    break
+                if eff_strict and any(dn != sn and dn not in declared_targets.get(sn, set()) for dn in sib_nodes):
+                    relevant = True
+                    break
+            if not relevant:
+                continue
+            sib_pat = re.compile(rf"(?<![A-Za-z0-9_$.]){re.escape(sib_cls)}(?![A-Za-z0-9_$])")
+            for sm in sib_pat.finditer(body_stripped):
+                lineno = body_stripped.count("\n", 0, sm.start()) + 1
+                _record_edge(lineno, fqcn, sib_nodes)
+
+        for (f_rel, lineno, sn, dn, kind), (_spec, target_label) in sorted(
+            file_findings.items(), key=lambda item: (item[0][1], item[0][2], item[0][3], item[0][4])
+        ):
+            if kind == "forbidden":
+                violations.append(
+                    f"[SpecForbiddenImport] {f_rel}:{lineno} (node '{sn}') imports `{target_label}` "
+                    f"(node '{dn}'), which is forbidden by {spec_rel}/architecture/system_graph.json"
+                )
+            else:
+                violations.append(
+                    f"[SpecUndeclaredImport] {f_rel}:{lineno} (node '{sn}') imports `{target_label}` "
+                    f"(node '{dn}'), which is not declared in '{sn}'.depends_on in {spec_rel}/architecture/system_graph.json"
+                )
+
+    return violations
+
+
 def audit_spec_graph_imports_impl(
     repo_root: Path,
     *,
@@ -361,16 +542,25 @@ def audit_spec_graph_imports_impl(
     skip_dirs = set(cfg.rule0.skip_dirs)
     seen: Set[Path] = set()
     py_files: List[Path] = []
+    seen_java: Set[Path] = set()
+    java_files: List[Path] = []
     for raw_dir in cfg.rule0.scan_dirs:
         base = (root / raw_dir).resolve()
         if base.is_file() and base.suffix == ".py" and base not in seen:
             seen.add(base)
             py_files.append(base)
+        elif base.is_file() and base.suffix.lower() == ".java" and base not in seen_java:
+            seen_java.add(base)
+            java_files.append(base)
         elif base.is_dir():
             for fp in _walk_spec_source_files(base, skip_dirs, (".py",)):
                 if fp not in seen:
                     seen.add(fp)
                     py_files.append(fp)
+            for fp in _walk_spec_source_files(base, skip_dirs, (".java",)):
+                if fp not in seen_java:
+                    seen_java.add(fp)
+                    java_files.append(fp)
 
     source_roots: List[str] = []
     for raw_src_root in (*cfg.rule0.strict_src_dirs, *cfg.rule0.scan_dirs):
@@ -473,6 +663,17 @@ def audit_spec_graph_imports_impl(
                     f"(node '{dn}'), which is not declared in '{sn}'.depends_on in {spec_rel}/architecture/system_graph.json"
                 )
 
+    if java_files:
+        violations.extend(
+            _audit_java_graph_imports(
+                root,
+                java_files,
+                nodes_by_id=nodes_by_id,
+                matching_nodes_fn=_matching_nodes,
+                spec_rel=spec_rel,
+                eff_strict=eff_strict,
+            )
+        )
     violations.extend(probe_violations)
     return violations
 
@@ -1606,6 +1807,8 @@ def render_compiled_index(
     )
     evals_map = validated.get("evals") or {}
     evals_list = [evals_map[k] for k in sorted(evals_map)]
+    machines_map = validated.get("machines") or {}
+    machines_list = [machines_map[k] for k in sorted(machines_map)]
 
     anti_specs: List[Dict[str, str]] = []
     for dec in decisions:
@@ -1629,6 +1832,8 @@ def render_compiled_index(
         graph_payload["hazards"] = hazards_list
     if evals_list:
         graph_payload["evals"] = evals_list
+    if machines_list:
+        graph_payload["machines"] = machines_list
     if validated.get("repo_inheritance"):
         graph_payload["repo_inheritance"] = validated["repo_inheritance"]
     if validated.get("abstract_declarations"):
@@ -1804,6 +2009,23 @@ def render_compiled_index(
                 f"{md_cell(', '.join(ev['invalid_for']) or '-')} | "
                 f"{md_cell(', '.join(ev['measures_metrics']) or '-')} | "
                 f"{md_cell(', '.join(ev.get('hard_case_slices') or ()) or '-')} |"
+            )
+
+    if machines_list:
+        lines.extend(
+            [
+                "",
+                "## Declarative State Machines (`spec/machines/*.fsm.yaml`)",
+                "",
+                "| ID | Version | Initial State | States | Transitions | SHA-256 | Path |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for mach in machines_list:
+            lines.append(
+                f"| `{md_cell(mach['id'])}` | `{md_cell(mach['version'])}` | `{md_cell(mach['initial_state'])}` | "
+                f"{md_cell(', '.join(mach['states']))} | {mach['transition_count']} | "
+                f"`{md_cell(str(mach['sha256'])[:12])}` | `{md_cell(mach['path'])}` |"
             )
 
     lines.extend(
