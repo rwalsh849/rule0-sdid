@@ -1445,6 +1445,186 @@ def _estimate_standalone_code_redo_pct(
     return None
 
 
+def _resolve_incident_log_path_for_sdid(root: Path) -> Optional[Path]:
+    """Resolve optional repo-confined S5 incident log path (default `.agents/prod_incidents.jsonl`)."""
+    rel = ".agents/prod_incidents.jsonl"
+    for cand_cfg in (".agents/rule0.json", ".rule0.json", ".agents/sdid.json"):
+        cfg_file = root / cand_cfg
+        if cfg_file.is_file() and not cfg_file.is_symlink():
+            try:
+                raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                sys.stderr.write(f"WARNING: unable to read {cfg_file} for incident_log_path: {exc}\n")
+                continue
+            if isinstance(raw, Mapping):
+                sc = raw.get("scorecard")
+                if isinstance(sc, Mapping) and "incident_log_path" in sc:
+                    raw_path = sc.get("incident_log_path")
+                    if raw_path is None:
+                        return None
+                    if isinstance(raw_path, str) and raw_path.strip():
+                        rel = raw_path.strip()
+                    break
+    if Path(rel).is_absolute():
+        return None
+    cur = root.resolve()
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    resolved = (root.resolve() / rel).resolve()
+    try:
+        resolved.relative_to(root.resolve())
+    except ValueError:
+        return None
+    return resolved
+
+
+def _collect_s0_negative_memory_corpus(spec_path: Path) -> Tuple[Set[int], Set[int], Set[str]]:
+    """Collect issue IDs, PR IDs, and lowercased tokens encoded in S0 hazards & decision negative memory."""
+    issues: Set[int] = set()
+    prs: Set[int] = set()
+    texts: Set[str] = set()
+    for subdir in ("hazards", "decisions"):
+        folder = spec_path / subdir
+        if not folder.is_dir():
+            continue
+        for md in sorted(folder.glob("*.md")):
+            if md.is_symlink() or not md.is_file():
+                continue
+            try:
+                raw = md.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                sys.stderr.write(f"WARNING: unable to read {md} for S5->S0 graduation check: {exc}\n")
+                continue
+            texts.add(raw.lower())
+            try:
+                parsed_md = parse_yaml_subset_frontmatter(
+                    raw,
+                    flat_mapping_keys=DEC_FLAT_MAPPING_KEYS if subdir == "decisions" else (),
+                    structured_mapping_keys=SIM_COVERAGE_STRUCTURED_KEYS,
+                )
+                fm = parsed_md.frontmatter
+            except (SpecGuardError, ValueError):
+                fm = {}
+            for key in ("source_issues", "tracking_issues"):
+                vals = fm.get(key)
+                if isinstance(vals, list):
+                    for item in vals:
+                        if isinstance(item, int) and not isinstance(item, bool):
+                            issues.add(item)
+                        elif isinstance(item, str):
+                            m = re.search(r"(\d+)$", item.strip())
+                            if m:
+                                issues.add(int(m.group(1)))
+            pr_vals = fm.get("source_prs")
+            if isinstance(pr_vals, list):
+                for item in pr_vals:
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        prs.add(item)
+                    elif isinstance(item, str):
+                        m = re.search(r"(\d+)$", item.strip())
+                        if m:
+                            prs.add(int(m.group(1)))
+            ev_vals = fm.get("evidence_refs")
+            if isinstance(ev_vals, list):
+                for item in ev_vals:
+                    if not isinstance(item, str):
+                        continue
+                    mi = re.match(r"^issue:(\d+)$", item.strip(), re.I)
+                    if mi:
+                        issues.add(int(mi.group(1)))
+                    mp = re.match(r"^pr:(\d+)$", item.strip(), re.I)
+                    if mp:
+                        prs.add(int(mp.group(1)))
+    return issues, prs, texts
+
+
+def _compute_s5_to_s0_graduation(
+    root: Path,
+    spec_path: Path,
+    *,
+    win_start: int,
+    now_ts: int,
+) -> Dict[str, Any]:
+    """Measure what share of recorded S5 prod incidents graduated back into S0 hazards/decisions."""
+    log_path = _resolve_incident_log_path_for_sdid(root)
+    if log_path is None or not log_path.is_file() or log_path.is_symlink():
+        return {
+            "observability": "unmeasured",
+            "incident_log_exists": False,
+            "incidents_in_window": 0,
+            "graduated_to_s0_count": 0,
+            "graduation_pct": None,
+            "ungraduated_incidents": [],
+        }
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        sys.stderr.write(f"WARNING: unable to read incident log {log_path}: {exc}\n")
+        return {
+            "observability": "unmeasured",
+            "incident_log_exists": False,
+            "incidents_in_window": 0,
+            "graduated_to_s0_count": 0,
+            "graduation_pct": None,
+            "ungraduated_incidents": [],
+        }
+
+    s0_issues, s0_prs, s0_texts = _collect_s0_negative_memory_corpus(spec_path)
+    total = 0
+    graduated = 0
+    ungraduated: List[Dict[str, Any]] = []
+    for raw_line in lines:
+        s = raw_line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"WARNING: malformed JSONL line in {log_path}: {exc}\n")
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts = _parse_iso_ts(obj.get("ts") or obj.get("timestamp") or obj.get("created_at"))
+        if ts is None or not (win_start <= ts <= now_ts):
+            continue
+        total += 1
+        iss = obj.get("issue")
+        pr = obj.get("pr")
+        ref = str(obj.get("ref") or "").strip().lower()
+        is_grad = False
+        if isinstance(iss, int) and not isinstance(iss, bool) and iss in s0_issues:
+            is_grad = True
+        elif isinstance(pr, int) and not isinstance(pr, bool) and pr in s0_prs:
+            is_grad = True
+        elif ref and len(ref) >= 6 and any(ref in txt for txt in s0_texts):
+            is_grad = True
+        if is_grad:
+            graduated += 1
+        else:
+            ungraduated.append(
+                {
+                    "ts": obj.get("ts") or obj.get("timestamp") or obj.get("created_at"),
+                    "kind": str(obj.get("kind") or "unspecified"),
+                    "ref": obj.get("ref"),
+                    "issue": iss if isinstance(iss, int) and not isinstance(iss, bool) else None,
+                }
+            )
+    return {
+        "observability": "instrumented",
+        "incident_log_exists": True,
+        "incidents_in_window": total,
+        "graduated_to_s0_count": graduated,
+        "graduation_pct": _pct(graduated, total),
+        "ungraduated_incidents": ungraduated[:10],
+    }
+
+
 def build_sdid_scorecard(
     repo_root: Path,
     *,
@@ -1563,6 +1743,7 @@ def build_sdid_scorecard(
     }
 
     sim_cov_summary = summarize_sim_coverage_from_disk(root, cfg, spec_dir=eff_spec_dir)
+    s5_to_s0 = _compute_s5_to_s0_graduation(root, spec_path, win_start=win_start, now_ts=now_ts)
     return {
         "schema_version": "1.0",
         "human_diagnostic_only": True,
@@ -1600,6 +1781,7 @@ def build_sdid_scorecard(
         "spec_self_sufficiency": spec_gaps,
         "self_sufficiency_budget": self_sufficiency_budget,
         "sim_coverage": sim_cov_summary,
+        "s5_to_s0_graduation": s5_to_s0,
     }
 
 
@@ -1712,4 +1894,12 @@ def render_sdid_scorecard_markdown(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"  - Uncalibrated `accepted` decisions: {', '.join(sc['uncalibrated_accepted_decision_ids'])}"
             )
+    s5_grad = report.get("s5_to_s0_graduation") or {}
+    if s5_grad.get("observability") == "instrumented":
+        lines.append(
+            f"- **S5→S0 Negative-Memory Graduation:** `{_fmt(s5_grad.get('graduation_pct'), '%')}` "
+            f"({s5_grad.get('graduated_to_s0_count', 0)}/{s5_grad.get('incidents_in_window', 0)} recorded prod incidents encoded in `HAZ-*`/`DEC-*`)"
+        )
+    else:
+        lines.append("- **S5→S0 Negative-Memory Graduation:** `n/a` (no `.agents/prod_incidents.jsonl` incident log)")
     return "\n".join(lines) + "\n"

@@ -562,6 +562,68 @@ class TestSdidDesignScorecard(unittest.TestCase):
             serialized = json.dumps(rep_safe, allow_nan=False)
             self.assertIn('"human_diagnostic_only": true', serialized)
 
+    def test_s5_to_s0_graduation_unmeasured_partial_complete_and_symlink_rejection(self) -> None:
+        base_ts = 1_760_000_000
+        day = 86400
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            subprocess.run(["git", "-C", str(root), "init", "-q", "-b", "main"], check=True, timeout=15)
+            _write_minimal_spec_repo(root)
+            (root / "spec" / "decisions" / "DEC-001.md").write_text(
+                _dec_md("DEC-001", "accepted", decision_text="Use strict validation."),
+                encoding="utf-8",
+            )
+            (root / "src" / "core.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "src" / "adapter.py").write_text("y = 2\n", encoding="utf-8")
+            _git_commit_at(root, "feat: baseline", base_ts)
+
+            # 1. No incident log -> fail closed as unmeasured (graduation_pct = None, never 100%!)
+            rep0 = build_sdid_scorecard(root, window_days=30, as_of_ts=base_ts + 2 * day)
+            self.assertEqual(rep0["s5_to_s0_graduation"]["observability"], "unmeasured")
+            self.assertIsNone(rep0["s5_to_s0_graduation"]["graduation_pct"])
+
+            # 2. Two S5 incidents logged; only issue #901 is encoded in HAZ-001 -> 50% graduation
+            import datetime as _dt
+
+            inc_ts = _dt.datetime.fromtimestamp(base_ts + day, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (root / ".agents" / "prod_incidents.jsonl").write_text(
+                json.dumps({"ts": inc_ts, "kind": "deploy_rollback", "issue": 901, "ref": "rel_20251010_010000"}) + "\n"
+                + json.dumps({"ts": inc_ts, "kind": "cx_impact", "issue": 902, "ref": "rel_20251010_020000"}) + "\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "hazards").mkdir(parents=True, exist_ok=True)
+            (root / "spec" / "hazards" / "HAZ-001.md").write_text(
+                "---\n"
+                "id: HAZ-001\n"
+                "title: Canary Rollback Hazard\n"
+                "status: mitigated\n"
+                "severity: high\n"
+                "affected_nodes: [core]\n"
+                "mitigated_by_decisions: [DEC-001]\n"
+                "tracking_issues: [901]\n"
+                "---\n\n"
+                "## Failure Mode\nCanary rollback captured for issue 901.\n",
+                encoding="utf-8",
+            )
+            rep1 = build_sdid_scorecard(root, window_days=30, as_of_ts=base_ts + 2 * day)
+            g1 = rep1["s5_to_s0_graduation"]
+            self.assertEqual(g1["observability"], "instrumented")
+            self.assertEqual(g1["incidents_in_window"], 2)
+            self.assertEqual(g1["graduated_to_s0_count"], 1)
+            self.assertEqual(g1["graduation_pct"], 50.0)
+            self.assertEqual(len(g1["ungraduated_incidents"]), 1)
+            self.assertIn("S5→S0 Negative-Memory Graduation", render_sdid_scorecard_markdown(rep1))
+
+            # 3. Symlinked incident log MUST be rejected fail-closed as unmeasured
+            outside = root.parent / "outside_inc.jsonl"
+            outside.write_text(json.dumps({"ts": inc_ts, "kind": "prod_bug", "issue": 901}) + "\n", encoding="utf-8")
+            (root / ".agents" / "prod_incidents.jsonl").unlink()
+            (root / ".agents" / "prod_incidents.jsonl").symlink_to(outside)
+            rep_sym = build_sdid_scorecard(root, window_days=30, as_of_ts=base_ts + 2 * day)
+            self.assertFalse(rep_sym["s5_to_s0_graduation"]["incident_log_exists"])
+            self.assertEqual(rep_sym["s5_to_s0_graduation"]["observability"], "unmeasured")
+            self.assertIsNone(rep_sym["s5_to_s0_graduation"]["graduation_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()
