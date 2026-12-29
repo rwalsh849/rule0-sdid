@@ -2,6 +2,18 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.14.2 (2026-12-29)
+
+Drop-in patch release generalizing synthetic test package fixture names in `tests/test_spec.py` (PR #98).
+
+### Changed
+- **Test Fixture Neutrality (`tests/test_spec.py` — PR #98):**
+  - Generalized synthetic package fixture naming in `tests/test_spec.py` (`shared_core`) to maintain strict domain-neutral repository hygiene.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.14.1` → `0.14.2`):** Zero breaking CLI, config, schema, or compiled-index changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.12" "rule0-sdid==0.14.2" "rule0-poweruser==0.2.11"`.
+
 ## 0.14.1 (2026-12-28)
 
 Drop-in patch release filtering exported hazards and decision anti-specs in `export_base_spec` (`build_base_spec_lock_payload`) by explicit `inheritance: final` declarations and adding `.local_env` to the skip-directory set in `--audit-base-leaks`.
