@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.14.4 (2026-12-29)
+
+Drop-in patch release adding per-series `series_cache` memoization to `build_sdid_scorecard()` and `SdidPlugin.on_scorecard()` (`#103`, PR #104), eliminating repeated Git log, `git show`, and static spec scans across `rule0.scorecard.build_scorecard_series()` historical backfills.
+
+### Performance
+- **Per-Series Scorecard Cache (`sdid/_spec_scorecard.py`, `sdid/rule0_plugin.py`, `spec/capabilities/CAP-002.md`, `tests/test_scorecard.py` — PR #104, closes #103):**
+  - Added optional `series_cache: Optional[Dict[str, Any]] = None` to `build_sdid_scorecard()` and forwarded `context.get("series_cache")` from `SdidPlugin.on_scorecard()`, isolating cached entries by `(repo_root, spec_rel)` so shared caches never leak across repositories.
+  - Memoized immutable Git history scans (`_collect_all_prod_commits`, `_collect_path_history_commits`, `_git_show_text`, `_git_latest_commit_ts`) and current-disk static checks (`validate_spec`, `audit_tier_inversion`, `verify_external_locks`, `summarize_sim_coverage_from_disk`, `_collect_s0_negative_memory_corpus`, module coverage scan) while continuing to compute every `(win_start, now_ts)` metric freshly per `as_of_ts` with bit-for-bit parity.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.14.3` → `0.14.4`):** Zero breaking CLI, config, schema, or compiled-index changes (`series_cache` defaults to `None`). Pair with `rule0==2.3.14` to activate single-pass plugin caching during `build_scorecard_series()` backfills.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.14" "rule0-sdid==0.14.4" "rule0-poweruser==0.2.13"`.
+
 ## 0.14.3 (2026-12-29)
 
 Drop-in patch release adding fail-closed `s5_to_s0_graduation` tracking in `sdid spec --scorecard` (`sdid/_spec_scorecard.py`, PR #102, closes #101) and documenting the unified S0–S5 Fault-Slippage & S5→S0 Negative-Memory Closure principle in `standards/SDID.md` §19.
