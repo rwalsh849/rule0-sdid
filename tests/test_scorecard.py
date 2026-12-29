@@ -624,6 +624,114 @@ class TestSdidDesignScorecard(unittest.TestCase):
             self.assertEqual(rep_sym["s5_to_s0_graduation"]["observability"], "unmeasured")
             self.assertIsNone(rep_sym["s5_to_s0_graduation"]["graduation_pct"])
 
+    def test_series_cache_reuses_git_scans_with_exact_parity_and_repo_isolation(self) -> None:
+        from unittest import mock
+        from sdid import _spec_scorecard as ssc
+        from sdid.rule0_plugin import SdidPlugin
+
+        base_ts = 1_760_000_000
+        day = 86400
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td).resolve()
+            root_a = td_path / "repo_a"
+            root_b = td_path / "repo_b"
+            root_a.mkdir()
+            root_b.mkdir()
+            subprocess.run(["git", "-C", str(root_a), "init", "-q", "-b", "main"], check=True, timeout=15)
+            subprocess.run(["git", "-C", str(root_b), "init", "-q", "-b", "main"], check=True, timeout=15)
+
+            _write_minimal_spec_repo(root_a)
+            (root_a / "spec" / "decisions" / "DEC-001.md").write_text(
+                _dec_md("DEC-001", "provisional", decision_text="Initial draft."),
+                encoding="utf-8",
+            )
+            (root_a / "src" / "core.py").write_text("x = 1\n", encoding="utf-8")
+            (root_a / "src" / "adapter.py").write_text("y = 1\n", encoding="utf-8")
+            _git_commit_at(root_a, "feat: baseline spec", base_ts)
+
+            (root_a / "spec" / "decisions" / "DEC-001.md").write_text(
+                _dec_md("DEC-001", "accepted", decision_text="Accepted baseline."),
+                encoding="utf-8",
+            )
+            _git_commit_at(root_a, "feat: accept DEC-001", base_ts + 2 * day)
+
+            (root_a / "src" / "core.py").write_text("x = 2\n", encoding="utf-8")
+            _git_commit_at(root_a, "fix: refine core", base_ts + 5 * day)
+
+            # Repo B has a different spec & commit history to verify zero cross-repo cache leakage
+            _write_minimal_spec_repo(root_b)
+            (root_b / "spec" / "decisions" / "DEC-001.md").write_text(
+                _dec_md("DEC-001", "accepted", decision_text="Repo B policy."),
+                encoding="utf-8",
+            )
+            (root_b / "src" / "core.py").write_text("b = 1\n", encoding="utf-8")
+            (root_b / "src" / "adapter.py").write_text("b2 = 2\n", encoding="utf-8")
+            _git_commit_at(root_b, "feat: repo b baseline", base_ts)
+
+            timestamps = [base_ts + 12 * day, base_ts + 6 * day, base_ts + 3 * day]
+            uncached = [
+                build_sdid_scorecard(root_a, window_days=30, as_of_ts=ts, code_redos={"14d_pct": 5.0})
+                for ts in timestamps
+            ]
+
+            plugin = SdidPlugin()
+            shared_cache: dict[str, object] = {}
+            with (
+                mock.patch.object(ssc, "_collect_all_prod_commits", wraps=ssc._collect_all_prod_commits) as spy_prod,
+                mock.patch.object(
+                    ssc, "_collect_path_history_commits", wraps=ssc._collect_path_history_commits
+                ) as spy_hist,
+                mock.patch.object(ssc, "_git_show_text", wraps=ssc._git_show_text) as spy_show,
+            ):
+                cached = [
+                    plugin.on_scorecard(
+                        root_a,
+                        None,
+                        {
+                            "window_days": 30,
+                            "as_of_ts": ts,
+                            "code_redos": {"14d_pct": 5.0},
+                            "series_cache": shared_cache,
+                        },
+                    )
+                    for ts in timestamps
+                ]
+                first_pass_show_calls = spy_show.call_count
+                # Call again at the same timestamps: 0 additional git log or git show calls!
+                _ = plugin.on_scorecard(
+                    root_a,
+                    None,
+                    {
+                        "window_days": 30,
+                        "as_of_ts": timestamps[1],
+                        "code_redos": {"14d_pct": 5.0},
+                        "series_cache": shared_cache,
+                    },
+                )
+
+            self.assertEqual(spy_prod.call_count, 1)
+            # 5 distinct pathspecs (decisions, capabilities, contracts, schemas, system_graph.json) called once each
+            self.assertEqual(spy_hist.call_count, 5)
+            self.assertEqual(spy_show.call_count, first_pass_show_calls)
+            self.assertEqual(cached, uncached)
+
+            # Reusing the same shared_cache dict on Repo B MUST NOT leak Repo A's repo_root or history
+            rep_b_cached = plugin.on_scorecard(
+                root_b,
+                None,
+                {
+                    "window_days": 30,
+                    "as_of_ts": timestamps[0],
+                    "code_redos": {"14d_pct": 5.0},
+                    "series_cache": shared_cache,
+                },
+            )
+            rep_b_uncached = build_sdid_scorecard(
+                root_b, window_days=30, as_of_ts=timestamps[0], code_redos={"14d_pct": 5.0}
+            )
+            self.assertEqual(rep_b_cached, rep_b_uncached)
+            self.assertNotEqual(rep_b_cached["repo_root"], cached[0]["repo_root"])
+
 
 if __name__ == "__main__":
     unittest.main()

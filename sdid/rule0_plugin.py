@@ -2002,6 +2002,8 @@ class SdidPlugin(_Rule0PluginBase):
         as_of_ts = int(raw_as_of) if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) else None
         raw_code_redos = context.get("code_redos")
         code_redos = raw_code_redos if isinstance(raw_code_redos, Mapping) else None
+        raw_cache = context.get("series_cache")
+        sdid_cache = raw_cache.setdefault("sdid", {}) if isinstance(raw_cache, dict) else None
         return build_sdid_scorecard(
             root,
             spec_dir=cfg.spec.spec_dir,
@@ -2009,6 +2011,7 @@ class SdidPlugin(_Rule0PluginBase):
             window_days=win_days,
             as_of_ts=as_of_ts,
             code_redos=code_redos,
+            series_cache=sdid_cache,
         )
 
     def resolve_spec_cli(
