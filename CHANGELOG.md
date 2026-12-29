@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.14.3 (2026-12-29)
+
+Drop-in patch release adding fail-closed `s5_to_s0_graduation` tracking in `sdid spec --scorecard` (`sdid/_spec_scorecard.py`, PR #102, closes #101) and documenting the unified S0–S5 Fault-Slippage & S5→S0 Negative-Memory Closure principle in `standards/SDID.md` §19.
+
+### Added
+- **Fail-Closed `S5→S0` Negative-Memory Graduation & `SDID.md` §19 (`sdid/_spec_scorecard.py`, `standards/SDID.md`, `spec/capabilities/CAP-002.md`, `tests/test_scorecard.py` — PR #102, closes #101):**
+  - Added `_compute_s5_to_s0_graduation()` measuring what share of recorded S5 prod/rollback incidents (`.agents/prod_incidents.jsonl` or configured `scorecard.incident_log_path`) graduated into `spec/hazards/HAZ-*.md` or `spec/decisions/DEC-*.md` negative memory, returning `observability: "unmeasured"` / `None` when absent and failing closed on symlinks/traversal.
+  - Added Section 19 (*Multi-Stage Fault Slippage (S0–S5) & S5→S0 Negative-Memory Closure*) to `standards/SDID.md`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.14.2` → `0.14.3`):** Zero breaking CLI, config, schema, or compiled-index changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.13" "rule0-sdid==0.14.3" "rule0-poweruser==0.2.12"`.
+
 ## 0.14.2 (2026-12-29)
 
 Drop-in patch release generalizing synthetic test package fixture names in `tests/test_spec.py` (PR #98).
