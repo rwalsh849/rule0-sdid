@@ -51,6 +51,7 @@ from sdid._spec_yaml import (
 )
 from sdid.config import ProjectConfig, load_config
 from sdid.external_contracts import verify_handler_ref
+from sdid.machines import check_locked_machines_match
 
 BASE_SPEC_LOCK_SCHEMA_VERSION = "1.0"
 VALID_REPO_ROLES: Tuple[str, ...] = ("standalone", "abstract", "concrete")
@@ -87,6 +88,7 @@ SPEC_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
         *SPEC_MANIFEST_REQUIRED_KEYS,
         "pinned_spec_version",
         "envelope_overrides",
+        "machine_locks",
         "notes",
         "source_issues",
         "source_prs",
@@ -494,12 +496,128 @@ def _validate_base_lock_doc(obj: Mapping[str, Any], *, source: str) -> Dict[str,
         _validate_overridable_envelopes(raw_env, source=source, errors=env_errs)
         if env_errs:
             raise SpecGuardError("; ".join(env_errs))
+    raw_machines = obj.get("machines")
+    if raw_machines is not None:
+        if not isinstance(raw_machines, Mapping):
+            raise SpecGuardError(f"{source}: 'machines' must be an object mapping machine_id -> {{path, version, sha256}}")
+        for mid, mdef in raw_machines.items():
+            if not isinstance(mid, str) or not mid.strip():
+                raise SpecGuardError(f"{source}: invalid empty machine id in 'machines'")
+            if not isinstance(mdef, Mapping):
+                raise SpecGuardError(f"{source}: machines[{mid!r}] must be an object")
+            for mk in ("path", "version", "sha256"):
+                if not isinstance(mdef.get(mk), str) or not str(mdef[mk]).strip():
+                    raise SpecGuardError(f"{source}: machines[{mid!r}] missing or empty field {mk!r}")
+            if not _HEX64_RE.fullmatch(str(mdef["sha256"]).strip()):
+                raise SpecGuardError(f"{source}: machines[{mid!r}] has invalid sha256")
     return dict(obj)
 
 
 def _load_base_lock_file(lock_path: Path, *, source: str) -> Dict[str, Any]:
     obj = load_json_object(lock_path, source=source)
     return _validate_base_lock_doc(obj, source=source)
+
+
+def _validate_specialization_machine_locks(
+    manifest: Mapping[str, Any],
+    lock_doc: Mapping[str, Any],
+    local_machines: Mapping[str, Mapping[str, Any]],
+    *,
+    rel_md: str,
+    errors: List[str],
+) -> None:
+    """Enforce fail-closed machine SHA-256 parity across `lock_doc`, `manifest.machine_locks`, and `local_machines`."""
+    lock_machines = lock_doc.get("machines") if isinstance(lock_doc.get("machines"), Mapping) else {}
+    declared_lock_ids: Set[str] = set()
+    for midx, mlock in enumerate(manifest.get("machine_locks") or ()):
+        mctx = f"{rel_md} machine_locks[{midx}]"
+        if not isinstance(mlock, Mapping):
+            errors.append(f"[SpecMachineLockMismatch] {mctx}: entry must be a mapping with 'id' and 'sha256'")
+            continue
+        mid = str(mlock.get("id") or "").strip()
+        msha = str(mlock.get("sha256") or "").strip()
+        if not mid or not _HEX64_RE.fullmatch(msha):
+            errors.append(f"[SpecMachineLockMismatch] {mctx}: requires non-empty 'id' and 64-hex 'sha256'")
+            continue
+        declared_lock_ids.add(mid)
+        if mid not in lock_machines:
+            errors.append(
+                f"[SpecMachineLockMismatch] {mctx}: machine {mid!r} is not declared in pinned lock {manifest['pinned_lock']}"
+            )
+            if mid not in local_machines:
+                errors.append(
+                    f"[SpecMachineLockMismatch] {mctx}: required locked machine {mid!r} is missing from spec/machines/"
+                )
+        elif str(lock_machines[mid].get("sha256") or "").strip() != msha:
+            errors.append(
+                f"[SpecMachineLockMismatch] {mctx}: pinned sha256={msha[:12]}... for {mid!r} "
+                f"does not match base lock sha256={str(lock_machines[mid].get('sha256') or '')[:12]}..."
+            )
+        if mid in local_machines and str(local_machines[mid].get("sha256") or "").strip() != msha:
+            errors.append(
+                f"[SpecMachineLockMismatch] {mctx}: local machine {mid!r} sha256="
+                f"{str(local_machines[mid].get('sha256') or '')[:12]}... does not match pinned sha256={msha[:12]}..."
+            )
+    if lock_machines:
+        check_locked_machines_match(
+            lock_machines,
+            local_machines,
+            source=f"{rel_md} ({manifest['pinned_lock']})",
+            errors=errors,
+            required_ids=declared_lock_ids,
+        )
+
+
+def audit_specialization_machine_locks(
+    spec_path: Path,
+    repo_root: Path,
+    spec_rel: str,
+    local_machines: Mapping[str, Mapping[str, Any]],
+    errors: List[str],
+) -> None:
+    """Verify SHA-256 parity between pinned specialization `base_spec.lock.json` machines and `local_machines`."""
+    specs_dir = spec_path / "specializations"
+    if not specs_dir.exists() and not specs_dir.is_symlink():
+        return
+    try:
+        resolved_dir, _ = ensure_path_inside_root(specs_dir, repo_root, source=f"{spec_rel}/specializations")
+    except SpecGuardError as exc:
+        errors.append(f"[SpecMachineLockMismatch] {exc}")
+        return
+    if not resolved_dir.is_dir():
+        return
+    for md_file in sorted(resolved_dir.glob("*.md")):
+        try:
+            res_md, rel_md = ensure_path_inside_root(
+                md_file, repo_root, source=f"{spec_rel}/specializations/{md_file.name}"
+            )
+        except SpecGuardError as exc:
+            errors.append(f"[SpecMachineLockMismatch] {exc}")
+            continue
+        parse_errs: List[str] = []
+        manifest = _parse_specialization_manifest(res_md, repo_root, rel_md, parse_errs)
+        if parse_errs:
+            errors.extend(parse_errs)
+        if manifest is None:
+            continue
+        try:
+            lock_fp = resolve_inside_root(manifest["pinned_lock"], repo_root, field="pinned_lock", source=rel_md)
+            if not lock_fp.is_file():
+                errors.append(
+                    f"[SpecMachineLockMismatch] {rel_md}: pinned_lock does not exist: {manifest['pinned_lock']}"
+                )
+                continue
+            lock_doc = _load_base_lock_file(lock_fp, source=manifest["pinned_lock"])
+        except SpecGuardError as exc:
+            errors.append(f"[SpecMachineLockMismatch] {exc}")
+            continue
+        _validate_specialization_machine_locks(
+            manifest,
+            lock_doc,
+            local_machines,
+            rel_md=rel_md,
+            errors=errors,
+        )
 
 
 def _parse_specialization_manifest(
@@ -554,6 +672,10 @@ def _parse_specialization_manifest(
     if raw_overrides is not None and not isinstance(raw_overrides, list):
         errors.append(f"[Specialization] {rel}: 'envelope_overrides' must be a list of mappings")
         return None
+    raw_machine_locks = fm.get("machine_locks")
+    if raw_machine_locks is not None and not isinstance(raw_machine_locks, list):
+        errors.append(f"[Specialization] {rel}: 'machine_locks' must be a list of mappings")
+        return None
 
     return {
         "id": sid,
@@ -566,6 +688,7 @@ def _parse_specialization_manifest(
         "pinned_spec_version": pinned_spec_ver,
         "slot_bindings": raw_bindings,
         "envelope_overrides": list(raw_overrides or ()),
+        "machine_locks": list(raw_machine_locks or ()),
         "conformance_tests": conf_tests,
     }
 
@@ -582,6 +705,7 @@ def validate_specializations(
     repo_role: str = "standalone",
     verify_installed_base: bool = False,
     installed_versions_override: Optional[Mapping[str, str]] = None,
+    local_machines: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Validate all `spec/specializations/*.md` manifests and pinned `base_spec.lock.json` files fail-closed."""
     specs_dir = spec_path / "specializations"
@@ -867,6 +991,15 @@ def validate_specializations(
                                 "is not referenced by any test file in conformance_tests"
                             )
 
+        # Verify declarative state machine SHA-256 locks (`#105`).
+        _validate_specialization_machine_locks(
+            manifest,
+            lock_doc,
+            local_machines or {},
+            rel_md=rel_md,
+            errors=errors,
+        )
+
         validated_specs[manifest["base_id"]] = {
             **manifest,
             "lock": lock_doc,
@@ -950,6 +1083,14 @@ def build_base_spec_lock_payload(
     }
     conformance_suites: Set[str] = set(decl.get("conformance_suites") or ())
     deprecations: List[Dict[str, Any]] = list(header.get("deprecations") or ())
+    locked_machines: Dict[str, Dict[str, str]] = {}
+    for mid, mobj in sorted((validated.get("machines") or {}).items()):
+        if isinstance(mobj, Mapping) and mobj.get("sha256"):
+            locked_machines[str(mid)] = {
+                "path": str(mobj.get("path") or ""),
+                "version": str(mobj.get("version") or ""),
+                "sha256": str(mobj["sha256"]),
+            }
 
     explicit_final_hazards = {f["id"] for f in (decl.get("final_invariants") or ()) if f.get("kind") == "hazard"}
     explicit_final_decisions = {f["id"] for f in (decl.get("final_invariants") or ()) if f.get("kind") == "decision"}
@@ -1046,6 +1187,21 @@ def build_base_spec_lock_payload(
             else:
                 envelopes[str(ek)] = eff_env
         conformance_suites.update(str(s) for s in (plock.get("conformance_suites") or ()))
+        for pmid, pmdef in sorted((plock.get("machines") or {}).items()):
+            if not isinstance(pmdef, Mapping):
+                continue
+            if pmid in locked_machines:
+                if locked_machines[pmid].get("sha256") != pmdef.get("sha256"):
+                    raise SpecGuardError(
+                        f"[SpecMachineLockMismatch] Intermediate abstract repo machine {pmid!r} sha256 "
+                        f"conflicts with inherited parent lock from {parent_repo}"
+                    )
+            else:
+                locked_machines[str(pmid)] = {
+                    "path": str(pmdef.get("path") or ""),
+                    "version": str(pmdef.get("version") or ""),
+                    "sha256": str(pmdef.get("sha256") or ""),
+                }
 
     payload: Dict[str, Any] = {
         "schema_version": BASE_SPEC_LOCK_SCHEMA_VERSION,
@@ -1068,6 +1224,8 @@ def build_base_spec_lock_payload(
         "conformance_suites": sorted(conformance_suites),
         "deprecations": deprecations,
     }
+    if locked_machines:
+        payload["machines"] = {k: locked_machines[k] for k in sorted(locked_machines)}
     if parent_locks:
         payload["parent_bases"] = parent_locks
     return payload
@@ -1339,6 +1497,25 @@ def _classify_lock_pair_changes(
     for s in sorted(new_suites - old_suites):
         breaking.append(
             {"kind": "new_conformance_suite", "suite": s, "detail": f"New base conformance suite {s!r} required"}
+        )
+
+    old_machines = old_lock.get("machines") if isinstance(old_lock.get("machines"), Mapping) else {}
+    new_machines = new_lock.get("machines") if isinstance(new_lock.get("machines"), Mapping) else {}
+    for mid, nm in sorted(new_machines.items()):
+        if mid not in old_machines:
+            minor.append({"kind": "new_state_machine", "machine_id": mid, "detail": f"Added state machine {mid!r}"})
+        elif isinstance(nm, Mapping) and isinstance(old_machines[mid], Mapping):
+            if old_machines[mid].get("sha256") != nm.get("sha256"):
+                breaking.append(
+                    {
+                        "kind": "state_machine_sha_changed",
+                        "machine_id": mid,
+                        "detail": f"State machine {mid!r} SHA-256 changed",
+                    }
+                )
+    for mid in sorted(set(old_machines) - set(new_machines)):
+        breaking.append(
+            {"kind": "removed_state_machine", "machine_id": mid, "detail": f"State machine {mid!r} was removed"}
         )
 
     old_deps = len(old_lock.get("deprecations") or ())
@@ -1743,6 +1920,8 @@ def register_specialization_cli_args(parser: argparse.ArgumentParser) -> None:
     """Register Phase 1 cross-repo specialization CLI flags on `sdid spec`'s ArgumentParser."""
     parser.add_argument(
         "--export-base-spec",
+        "--lock-base",
+        dest="export_base_spec",
         action="store_true",
         help="Export content-addressed base_spec.lock.json for an abstract repository (repo_role='abstract')",
     )

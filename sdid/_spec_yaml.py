@@ -710,3 +710,7 @@ def validate_blocking_for(val: Any, *, field: str, source: str) -> str:
         raise SpecGuardError(f"{source}: Invalid {field} {s!r}; allowed={sorted(VALID_BLOCKING_FOR)}")
     return s
 
+
+strip_inline_comment = _strip_inline_comment
+parse_quoted_string = _parse_quoted_string
+

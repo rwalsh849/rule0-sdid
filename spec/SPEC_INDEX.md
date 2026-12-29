@@ -6,10 +6,10 @@
 
 | ID | Name | Tier | Track | Depends On | Forbidden Deps | Capabilities | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `cli_entrypoint` | Standalone SDID CLI | `adapter` | `engineering` | spec_engine, ledger_engine | - | CAP-006 | Zero-dependency CLI routing `sdid spec`, `sdid ledger`, `sdid split-audit`, and `sdid version`. |
+| `cli_entrypoint` | Standalone SDID CLI | `adapter` | `engineering` | spec_engine, ledger_engine | - | CAP-006 | Zero-dependency CLI routing `sdid spec`, `sdid machines`, `sdid ledger`, `sdid split-audit`, and `sdid version`. |
 | `config_core` | SDID Configuration Loader | `core` | `engineering` | - | spec_engine, ledger_engine, cli_entrypoint | CAP-001 | Pure-stdlib configuration loader supporting standalone .agents/sdid.json and rule0 interoperability via .agents/rule0.json and plugins.sdid overlays. |
 | `ledger_engine` | Empirical Experiment Ledger & Split Audit Engine | `domain` | `engineering` | - | spec_engine, cli_entrypoint | CAP-003 | Append-only JSONL experiment ledger, checkpoint vault integrity, environment provenance hashing, and train/eval split-disjointness auditing. |
-| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | `engineering` | config_core, ledger_engine | cli_entrypoint | CAP-002, CAP-004, CAP-005, CAP-007 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
+| `spec_engine` | Twin-Loop SDID Validator, Index Compiler & Design Development Engine | `domain` | `engineering` | config_core, ledger_engine | cli_entrypoint | CAP-002, CAP-004, CAP-005, CAP-007 | 5-layer clean-room spec validator, Layer 6 hazards, opt-in Layer 7 governed evaluation contracts (EVAL-*), declarative YAML state machines (sdid/machines.py), polyglot Java import & JUnit parity, 4-mode goal-gap decision resolution, cascade staleness, epistemic maturity, and Rule0Plugin adapter. |
 
 ## Schemas
 
@@ -98,8 +98,10 @@
 | Source Type | Ref | Capabilities | Decisions |
 | :--- | :--- | :--- | :--- |
 | `issue` | `rwalsh849/rule0-sdid#1` | CAP-002 | - |
+| `issue` | `rwalsh849/rule0-sdid#100` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#101` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#103` | CAP-002 | - |
+| `issue` | `rwalsh849/rule0-sdid#105` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#13` | CAP-005 | DEC-004 |
 | `issue` | `rwalsh849/rule0-sdid#23` | CAP-006 | - |
 | `issue` | `rwalsh849/rule0-sdid#3` | CAP-002 | - |
@@ -126,3 +128,5 @@
 | `issue` | `rwalsh849/rule0-sdid#87` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#90` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#93` | CAP-002 | - |
+| `issue` | `rwalsh849/rule0-sdid#97` | CAP-002 | - |
+| `issue` | `rwalsh849/rule0-sdid#99` | CAP-002 | - |

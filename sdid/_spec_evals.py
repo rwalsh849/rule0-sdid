@@ -17,6 +17,7 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_brownfield import match_module_glob
+from sdid._spec_hygiene import probe_diff_entry_is_substantive
 from sdid._spec_parity import validate_optional_test_field, validate_verification_test_refs
 from sdid._spec_yaml import (
     SpecGuardError,
@@ -2054,6 +2055,7 @@ def audit_probe_to_production_distillation(
     cfg: ProjectConfig,
     *,
     diff_entries: Sequence[Tuple[str, Optional[str], str]],
+    base_ref: Optional[str] = None,
 ) -> List[str]:
     """Fail closed with `[SpecDistillationGoalGap]` when probe-related `strict_src_dirs` modules land while linked `EVAL-*`/`project_goals` are unmet or unverified."""
     probe_dirs = tuple(getattr(cfg.spec, "probe_dirs", ()))
@@ -2077,8 +2079,8 @@ def audit_probe_to_production_distillation(
         return []
 
     diff_touches_probe = bool(probe_dirs) and any(
-        _is_under_any_prefix(new_p, probe_dirs) or (old_p is not None and _is_under_any_prefix(old_p, probe_dirs))
-        for _st, old_p, new_p in diff_entries
+        probe_diff_entry_is_substantive(root, st, old_p, new_p, probe_dirs, base_ref)
+        for st, old_p, new_p in diff_entries
     )
 
     candidate_new_modules: List[Tuple[str, bool]] = []
