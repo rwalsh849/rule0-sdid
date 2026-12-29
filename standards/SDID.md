@@ -441,3 +441,24 @@ For component families split into an **abstract base repository** (`repo_role: "
 - **Software-Engineering Change Management Gates:**
   - Upstream PRs: `sdid spec --check-base-release --base-ref <ref>` fails closed (`[SpecBaseSemverViolation]`) if breaking slot/envelope/final changes lack a MAJOR SemVer bump.
   - Downstream upgrades: `sdid spec --diff-base-upgrade <base_id> --candidate <new_base_spec.lock.json>` classifies changes into `patch_safe` | `minor_compatible` | `major_breaking`, exiting non-zero (`[SpecUpgradeBreaking]`) with a concrete migration checklist on breaking updates.
+
+---
+
+## 19. Multi-Stage Fault Slippage (S0–S5) & S5→S0 Negative-Memory Closure
+
+SDID is **Stage 0 (`S0`)** of the repository's unified 6-stage Fault Slippage & Left-Shift model (`rule0 scorecard` + `sdid spec --scorecard`, strictly human-diagnostic per `DEC-023`):
+
+| Stage | Owner | What It Catches |
+| :--- | :--- | :--- |
+| **S0 — Pre-Code Design & Research** | **`rule0-sdid`** | Spec friction blocks (`tool == "spec"`), tier inversions, broken contracts/schemas, `reopen_triggers`, external lock violations, `stage0_zero_blast_catches`, ML `wasted_run_avoidance`, and uncalibrated `sim_coverage` promotions |
+| **S1 — Local Hooks & Tests** | `rule0` | Pre-commit / pre-push / `PreToolUse` / `Stop` AST & test gates (excluding `tool == "spec"` to guarantee zero S0/S1 double-counting) |
+| **S2 — PR CI** | `rule0` | Pull-request CI failures (disaggregated into app CI vs. governance CI) |
+| **S3 — Pre-`main` Review, Cold Audit & Train** | `rule0` + `rule0-poweruser` | `review-pack` / Cold-Context Diff Audit findings, PR `CHANGES_REQUESTED` reviews, and rolling `integrate/train` sweep rejections |
+| **S4 — Post-`main` Escapes (`72h`)** | `rule0` | Production reverts or `fix` commits landing on `main` within `72h` of a prior change to the same file |
+| **S5 — Production & Rollback Escapes** | `rule0` (`RELEASE_AND_DEPLOY.md` §9) | Live prod bugs, deployment rollbacks, canary aborts, and CX impacts recorded via `rule0 record-incident` (`.agents/prod_incidents.jsonl`), verified `escape:prod` labels, or fix-only hotfix tags (`unmeasured` fails closed to `null` — never a false `0` or `100%` pre-prod claim) |
+
+### Closing the Loop: S5→S0 Negative-Memory Graduation
+Fixing a production escape or deployment rollback with only a code patch + unit test (`S1`) leaves clean-room specs blind to the failure class. Whenever an `S5` incident is logged in `.agents/prod_incidents.jsonl` (referencing `issue`, `pr`, or release `ref`), close the loop all the way back to **S0**:
+1. Encode the operational boundary or failure class in **`spec/hazards/HAZ-*.md`** (or `anti_specs` / `reopen_triggers` on the owning **`DEC-*.md`**) linking the incident's `issue` / `pr` / `ref`.
+2. Upgrade `sim_coverage` (e.g., `sim_modeled_uncalibrated` → `sim_executable` with empirical calibration or `hw_gate_refs`) so future designs cannot silently assume unverified runtime behavior.
+3. Track closure read-only via `s5_to_s0_graduation` in `sdid spec --scorecard` (`observability: "unmeasured"` when no incident log exists, never a false `100%`).
