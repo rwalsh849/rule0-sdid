@@ -306,6 +306,13 @@ class TestDeclarativeStateMachines(unittest.TestCase):
         with self.assertRaises(SpecMachineError):
             validate_fsm_spec(bad_bounds)
 
+        # P2-1: Unreachable dead state from initial_state fails closed
+        bad_unreach = parse_safe_yaml(SAMPLE_ORDER_FSM_YAML, source="order.fsm.yaml")
+        bad_unreach["states"]["ORPHAN_DEAD"] = {"terminal": True}
+        with self.assertRaises(SpecMachineError) as cm_unreach:
+            validate_fsm_spec(bad_unreach)
+        self.assertIn("unreachable", str(cm_unreach.exception))
+
     def test_runtime_engine_before_after_checks_and_atomic_rollback(self) -> None:
         spec = validate_fsm_spec(parse_safe_yaml(SAMPLE_ORDER_FSM_YAML, source="order.fsm.yaml"))
         sm = DeclarativeStateMachine(
@@ -419,6 +426,64 @@ class TestDeclarativeStateMachines(unittest.TestCase):
         self.assertEqual(sm.state, "CANCELLED")
         self.assertTrue(sm.is_terminal)
         self.assertEqual(len(sm.history), 2)
+
+    def test_named_guards_and_invariants_receive_readonly_context_copy(self) -> None:
+        """P2-2: guards & invariants cannot mutate committed machine context (MappingProxyType + deepcopy)."""
+        spec = validate_fsm_spec(parse_safe_yaml(SAMPLE_ORDER_FSM_YAML, source="order.fsm.yaml"))
+
+        def mutating_top_guard(ctx) -> bool:
+            ctx["injected"] = True  # must raise TypeError on MappingProxyType
+            return True
+
+        sm1 = DeclarativeStateMachine(
+            spec,
+            initial_context={"tenant_id": "t-1", "tags": ["orig"]},
+            guards={"has_inventory": mutating_top_guard},
+            invariants={"audit_trail_present": lambda st, ctx: True},
+        )
+        with self.assertRaises(BeforeCheckError) as cm_g:
+            sm1.transition(
+                "SUBMIT",
+                actor_role="customer",
+                updates={
+                    "order_id": "ORD-1",
+                    "verified": True,
+                    "currency": "USD",
+                    "total_cents": 500,
+                    "discount_pct": 10.0,
+                    "submitted_at": "2026-03-01T10:00:00Z",
+                },
+            )
+        self.assertIn("TypeError", str(cm_g.exception))
+        self.assertNotIn("injected", sm1.context)
+
+        def mutating_nested_guard(ctx) -> bool:
+            ctx["tags"].append("mutated_in_guard")
+            return True
+
+        def mutating_nested_inv(state, ctx) -> bool:
+            ctx["tags"].append("mutated_in_inv")
+            return True
+
+        sm2 = DeclarativeStateMachine(
+            spec,
+            initial_context={"tenant_id": "t-1", "tags": ["orig"]},
+            guards={"has_inventory": mutating_nested_guard},
+            invariants={"audit_trail_present": mutating_nested_inv},
+        )
+        sm2.transition(
+            "SUBMIT",
+            actor_role="customer",
+            updates={
+                "order_id": "ORD-1",
+                "verified": True,
+                "currency": "USD",
+                "total_cents": 500,
+                "discount_pct": 10.0,
+                "submitted_at": "2026-03-01T10:00:00Z",
+            },
+        )
+        self.assertEqual(sm2.context["tags"], ["orig"])
 
     def test_exhaustive_conformance_helper(self) -> None:
         spec = validate_fsm_spec(parse_safe_yaml(SAMPLE_ORDER_FSM_YAML, source="order.fsm.yaml"))
@@ -649,6 +714,59 @@ class TestDeclarativeStateMachines(unittest.TestCase):
             val_evil = validate_spec(consumer)
             self.assertFalse(val_evil["ok"])
             self.assertTrue(any("[SpecMachineInvalid]" in e for e in val_evil["errors"]), val_evil["errors"])
+
+            # P1-1a: Deleting locked local machine fails closed on BOTH --check-specialization AND `sdid machines --check`
+            (consumer / "spec" / "machines" / "evil.fsm.yaml").unlink()
+            (consumer / "spec" / "machines" / "order.fsm.yaml").unlink()
+            rc_del_spec, out_del_spec = _run_cli(
+                spec_main, ["--repo-root", str(consumer), "--check-specialization", "--json"]
+            )
+            self.assertEqual(rc_del_spec, 1, out_del_spec)
+            del_errs = json.loads(out_del_spec)["check_specialization"]["errors"]
+            self.assertTrue(
+                any("[SpecMachineLockMismatch]" in e and "missing from spec/machines/" in e for e in del_errs),
+                del_errs,
+            )
+            rc_del_m, out_del_m = _run_cli(
+                sdid_cli_main, ["machines", "--repo-root", str(consumer), "--check", "--json"]
+            )
+            self.assertEqual(rc_del_m, 1, out_del_m)
+            self.assertTrue(
+                any("[SpecMachineLockMismatch]" in e and "missing from spec/machines/" in e for e in json.loads(out_del_m)["errors"])
+            )
+
+            # P1-1b: Missing pinned_lock or bad machine_locks in specialization manifest fails `sdid machines --check`
+            (consumer / "spec" / "locks" / "order_base.lock.json").unlink()
+            rc_miss_lock, out_miss_lock = _run_cli(
+                sdid_cli_main, ["machines", "--repo-root", str(consumer), "--check", "--json"]
+            )
+            self.assertEqual(rc_miss_lock, 1, out_miss_lock)
+            self.assertTrue(
+                any("[SpecMachineLockMismatch]" in e and "pinned_lock does not exist" in e for e in json.loads(out_miss_lock)["errors"])
+            )
+
+            # P1-1c: Standalone consumer with spec/base_spec.lock.json fails closed when spec/machines/ is absent OR lock JSON is corrupted
+            standalone_consumer = td / "standalone_consumer"
+            _create_minimal_spec_repo(standalone_consumer, repo_role="concrete")
+            _write(
+                standalone_consumer / "spec" / "base_spec.lock.json",
+                json.dumps(lock_payload, indent=2) + "\n",
+            )
+            # spec/machines/ does NOT exist at all -> must fail closed because base_spec.lock.json pins FSM-ORDER-LIFECYCLE
+            val_no_dir = validate_spec(standalone_consumer)
+            self.assertFalse(val_no_dir["ok"])
+            self.assertTrue(
+                any("[SpecMachineLockMismatch]" in e and "missing from spec/machines/" in e for e in val_no_dir["errors"]),
+                val_no_dir["errors"],
+            )
+            # Corrupted spec/base_spec.lock.json -> must fail closed (never swallowed!)
+            _write(standalone_consumer / "spec" / "base_spec.lock.json", "{corrupt json\n")
+            val_corrupt = validate_spec(standalone_consumer)
+            self.assertFalse(val_corrupt["ok"])
+            self.assertTrue(
+                any("[SpecMachineLockMismatch]" in e for e in val_corrupt["errors"]),
+                val_corrupt["errors"],
+            )
 
 
 if __name__ == "__main__":

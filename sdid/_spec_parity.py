@@ -292,12 +292,17 @@ def _find_java_method_in_class_body(class_body: str, method_name: str) -> Option
         brace_span = _extract_balanced_delims(class_body, open_brace, "{", "}")
         if brace_span is None:
             continue
-        header_start = max(
-            class_body.rfind(";", 0, m.start()) + 1,
-            class_body.rfind("}", 0, m.start()) + 1,
-            class_body.rfind("{", 0, m.start()) + 1,
-            0,
-        )
+        header_start = 0
+        paren_depth = 0
+        for hidx in range(m.start() - 1, -1, -1):
+            hch = class_body[hidx]
+            if hch == ")":
+                paren_depth += 1
+            elif hch == "(":
+                paren_depth = max(0, paren_depth - 1)
+            elif paren_depth == 0 and hch in (";", "{", "}"):
+                header_start = hidx + 1
+                break
         method_header = class_body[header_start : m.start()]
         method_body = class_body[brace_span[0] + 1 : brace_span[1]]
         return method_header, method_body

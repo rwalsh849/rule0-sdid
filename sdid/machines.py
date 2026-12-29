@@ -26,6 +26,7 @@ import math
 from pathlib import Path
 import re
 import sys
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_yaml import (
@@ -1111,6 +1112,24 @@ def validate_fsm_spec(
             if prev is None or priority > prev.priority:
                 best_by_edge[edge_key] = tr_obj
 
+    # BFS reachability check from initial_state: fail closed on dead/unreachable states.
+    adj: Dict[str, Set[str]] = {sname: set() for sname in states}
+    for (src_state, _ev), tr_obj in best_by_edge.items():
+        adj[src_state].add(tr_obj.to_state)
+    reachable: Set[str] = {initial_state}
+    bfs_queue: List[str] = [initial_state]
+    while bfs_queue:
+        curr_s = bfs_queue.pop(0)
+        for nxt_s in sorted(adj.get(curr_s, ())):
+            if nxt_s not in reachable:
+                reachable.add(nxt_s)
+                bfs_queue.append(nxt_s)
+    unreachable = sorted(set(states.keys()) - reachable)
+    if unreachable:
+        raise SpecMachineError(
+            f"{source}.states: unreachable state(s) from initial_state {initial_state!r}: {unreachable}"
+        )
+
     invariants: List[GlobalInvariantSpec] = []
     if "invariants" in data and data["invariants"] is not None:
         raw_invs = data["invariants"]
@@ -1414,7 +1433,8 @@ class DeclarativeStateMachine:
                 failures.append(f"named_guards failed: guard {gname!r} is unbound")
                 continue
             try:
-                ok = _invoke_named_predicate(fn, state=self._state, ctx=candidate_ctx, prefer_state_first=False)
+                guard_ctx = MappingProxyType(copy.deepcopy(dict(candidate_ctx)))
+                ok = _invoke_named_predicate(fn, state=self._state, ctx=guard_ctx, prefer_state_first=False)
             except Exception as exc:  # rule0-ok: fail closed if guard callback raises
                 failures.append(f"named_guards failed: guard {gname!r} raised {type(exc).__name__}: {exc}")
                 continue
@@ -1485,7 +1505,8 @@ class DeclarativeStateMachine:
                 failures.append(f"named_invariants failed: invariant {iname!r} is unbound")
                 continue
             try:
-                ok = _invoke_named_predicate(fn, state=candidate_state, ctx=candidate_ctx, prefer_state_first=True)
+                inv_ctx = MappingProxyType(copy.deepcopy(dict(candidate_ctx)))
+                ok = _invoke_named_predicate(fn, state=candidate_state, ctx=inv_ctx, prefer_state_first=True)
             except Exception as exc:  # rule0-ok: fail closed and roll back if invariant raises
                 failures.append(f"named_invariants failed: invariant {iname!r} raised {type(exc).__name__}: {exc}")
                 continue
@@ -1775,52 +1796,60 @@ def validate_machines(
     repo_role: str = "standalone",
 ) -> Dict[str, Dict[str, Any]]:
     """Validate optional `spec/machines/*.fsm.yaml` files and standalone lockfile SHA-256 parity."""
-    machines_dir = spec_path / "machines"
-    if not machines_dir.exists() and not machines_dir.is_symlink():
-        return {}
-    try:
-        resolved_dir, _ = ensure_path_inside_root(machines_dir, repo_root, source=f"{spec_rel}/machines")
-    except SpecGuardError as exc:
-        errors.append(f"[SpecMachineInvalid] {exc}")
-        return {}
-    if not resolved_dir.is_dir():
-        errors.append(f"[SpecMachineInvalid] {spec_rel}/machines must be a directory")
-        return {}
-
     validated: Dict[str, Dict[str, Any]] = {}
-    for fsm_file in sorted(resolved_dir.glob("*.fsm.yaml")):
+    machines_dir = spec_path / "machines"
+    if machines_dir.exists() or machines_dir.is_symlink():
         try:
-            resolved_fsm, rel = ensure_path_inside_root(
-                fsm_file, repo_root, source=f"{spec_rel}/machines/{fsm_file.name}"
-            )
-            fsm_spec = load_fsm_spec(resolved_fsm, source=rel)
+            resolved_dir, _ = ensure_path_inside_root(machines_dir, repo_root, source=f"{spec_rel}/machines")
         except SpecGuardError as exc:
             errors.append(f"[SpecMachineInvalid] {exc}")
-            continue
-        if fsm_spec.id in validated:
-            errors.append(
-                f"[SpecMachineInvalid] {rel}: duplicate state machine id {fsm_spec.id!r} "
-                f"(already defined in {validated[fsm_spec.id]['path']})"
-            )
-            continue
-        validated[fsm_spec.id] = fsm_spec.to_index_dict(rel)
+            resolved_dir = None  # type: ignore[assignment]
+        if resolved_dir is not None:
+            if not resolved_dir.is_dir():
+                errors.append(f"[SpecMachineInvalid] {spec_rel}/machines must be a directory")
+            else:
+                for fsm_file in sorted(resolved_dir.glob("*.fsm.yaml")):
+                    try:
+                        resolved_fsm, rel = ensure_path_inside_root(
+                            fsm_file, repo_root, source=f"{spec_rel}/machines/{fsm_file.name}"
+                        )
+                        fsm_spec = load_fsm_spec(resolved_fsm, source=rel)
+                    except SpecGuardError as exc:
+                        errors.append(f"[SpecMachineInvalid] {exc}")
+                        continue
+                    if fsm_spec.id in validated:
+                        errors.append(
+                            f"[SpecMachineInvalid] {rel}: duplicate state machine id {fsm_spec.id!r} "
+                            f"(already defined in {validated[fsm_spec.id]['path']})"
+                        )
+                        continue
+                    validated[fsm_spec.id] = fsm_spec.to_index_dict(rel)
 
-    # If a standalone consumer pins `spec/base_spec.lock.json` with a `machines` section, enforce SHA-256 parity.
+    # Always inspect standalone `spec/base_spec.lock.json` for non-abstract repos (even if `spec/machines/` was deleted).
     if repo_role != "abstract":
         direct_lock = spec_path / "base_spec.lock.json"
-        if direct_lock.is_file() and not direct_lock.is_symlink():
+        if direct_lock.exists() or direct_lock.is_symlink():
+            lock_rel = f"{spec_rel}/base_spec.lock.json"
             try:
-                lock_obj = load_json_object(direct_lock, source=f"{spec_rel}/base_spec.lock.json")
-            except SpecGuardError:
-                lock_obj = {}
-            lock_machines = lock_obj.get("machines")
-            if isinstance(lock_machines, Mapping):
-                check_locked_machines_match(
-                    lock_machines,
-                    validated,
-                    source=f"{spec_rel}/base_spec.lock.json",
-                    errors=errors,
-                )
+                resolved_lock, _ = ensure_path_inside_root(direct_lock, repo_root, source=lock_rel)
+                if resolved_lock.is_file():
+                    lock_obj = load_json_object(resolved_lock, source=lock_rel)
+                    if "machines" in lock_obj and lock_obj["machines"] is not None:
+                        lock_machines = lock_obj["machines"]
+                        if not isinstance(lock_machines, Mapping):
+                            errors.append(
+                                f"[SpecMachineLockMismatch] {lock_rel}: 'machines' must be a JSON object"
+                            )
+                        else:
+                            check_locked_machines_match(
+                                lock_machines,
+                                validated,
+                                source=lock_rel,
+                                errors=errors,
+                                required_ids=lock_machines.keys(),
+                            )
+            except SpecGuardError as exc:
+                errors.append(f"[SpecMachineLockMismatch] {exc}")
 
     return validated
 

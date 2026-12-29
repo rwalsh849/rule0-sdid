@@ -306,6 +306,28 @@ class TestBareIssueRefsAndAmendmentRationale(unittest.TestCase):
             res_compat = audit_accepted_spec_amendments(root, base_ref="main", fail_on_unacked=True)
             self.assertTrue(res_compat["ok"], res_compat["errors"])
 
+            # P2-3: policy 'warn' prints SPEC WARNING in non-JSON --check-accepted-amendments output
+            cfg_path = root / ".agents" / "sdid.json"
+            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_doc["spec"]["amendment_rationale_policy"] = "warn"
+            cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+            rc_warn_txt, out_warn_txt = _run_cli(
+                ["--repo-root", str(root), "--check-accepted-amendments", "--base-ref", "main"]
+            )
+            self.assertEqual(rc_warn_txt, 0, out_warn_txt)
+            self.assertIn("SPEC WARNING:", out_warn_txt)
+            self.assertIn("[SpecAmendmentRationaleMissing]", out_warn_txt)
+            cfg_doc["spec"]["amendment_rationale_policy"] = "off"
+            cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+
+            # Standalone --check-amendment-rationale --base-ref main reports only [SpecAmendmentRationaleMissing]
+            rc_standalone, out_standalone = _run_cli(
+                ["--repo-root", str(root), "--check-amendment-rationale", "--base-ref", "main", "--json"]
+            )
+            self.assertEqual(rc_standalone, 1, out_standalone)
+            sa_viols = json.loads(out_standalone)["check_amendment_rationale"]["violations"]
+            self.assertTrue(sa_viols and all("[SpecAmendmentRationaleMissing]" in v for v in sa_viols), sa_viols)
+
             # With --check-amendment-rationale active -> fails closed with [SpecAmendmentRationaleMissing]
             rc_fail, out_fail = _run_cli(
                 [

@@ -1095,6 +1095,55 @@ class TestTwinLoopDesignDevelopment(unittest.TestCase):
                 amend_syn_fail["errors"],
             )
 
+            # (d) P1-2 unit & integration regressions: alias symbol swap, __future__ toggle, and pure re-export file
+            from sdid._spec_hygiene import is_python_import_only_diff
+
+            # Same leaf symbol moved across modules with same alias IS import-only
+            self.assertTrue(
+                is_python_import_only_diff(
+                    "from src.old import score as fn\n\ndef run(x):\n    return fn(x)\n",
+                    "from src.new import score as fn\n\ndef run(x):\n    return fn(x)\n",
+                )
+            )
+            # Swapping imported leaf symbol under same alias is SUBSTANTIVE (False!)
+            self.assertFalse(
+                is_python_import_only_diff(
+                    "from src.ml.ranker import real_score as fn\n\ndef run(x):\n    return fn(x)\n",
+                    "from src.ml.ranker import fake_score as fn\n\ndef run(x):\n    return fn(x)\n",
+                )
+            )
+            # Toggling `from __future__ import annotations` is SUBSTANTIVE (False!)
+            self.assertFalse(
+                is_python_import_only_diff(
+                    "from src.old import score\n\ndef run(x: int) -> int:\n    return score(x)\n",
+                    "from __future__ import annotations\nfrom src.new import score\n\ndef run(x: int) -> int:\n    return score(x)\n",
+                )
+            )
+            # Pure import/re-export file (no non-import statements) is SUBSTANTIVE (False!)
+            self.assertFalse(
+                is_python_import_only_diff(
+                    '"""Re-exports."""\nfrom src.old import score\n',
+                    '"""Re-exports."""\nfrom src.new import score\n',
+                )
+            )
+
+            # End-to-end check: swapping `score` to `other_score as score` in probe triggers [SpecDistillationGoalGap]
+            probe_file.write_text(
+                '"""Sweep probe docstring."""\n'
+                "from __future__ import annotations\n\n"
+                "from src.ml.score_utils import other_score as score\n\n"
+                "def run_probe(val: float) -> float:\n"
+                "    return score(val) + 0.1\n",
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "test: alias swap in probe must trigger distillation gate")
+            amend_swap_fail = audit_accepted_spec_amendments(root, base_ref="main")
+            self.assertFalse(amend_swap_fail["ok"])
+            self.assertTrue(
+                any("[SpecDistillationGoalGap]" in e and "DEC-002" in e for e in amend_swap_fail["errors"]),
+                amend_swap_fail["errors"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

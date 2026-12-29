@@ -1749,6 +1749,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             for err in am_res["errors"]:
                 print(f"SPEC VIOLATION: {err}")
+            for warn in am_res.get("warnings") or ():
+                print(f"SPEC WARNING: {warn}")
             for item in am_res["amended_accepted_specs"]:
                 rat_state = "evidenced" if item["has_evidence_rationale"] else "unacked"
                 print(f"AMENDED ACCEPTED SPEC ({rat_state}): {item['id']} ({item['path']})")

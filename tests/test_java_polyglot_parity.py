@@ -433,6 +433,33 @@ class TestJavaPolyglotGraphImportsAndJUnitParity(unittest.TestCase):
             self.assertEqual(len(errs_happy), 1, errs_happy)
             self.assertIn("[SpecNegativeVerificationTest]", errs_happy[0])
 
+            # P2-4: JUnit 4 @Test(expected = ...) followed by array-valued @SuppressWarnings({"unchecked"}) is preserved
+            junit4_test = root / "src" / "test" / "java" / "com" / "example" / "JUnit4OrderTest.java"
+            _write(
+                junit4_test,
+                "package com.example;\n\n"
+                "import org.junit.Test;\n\n"
+                "public class JUnit4OrderTest {\n"
+                "    @Test(expected = IllegalArgumentException.class)\n"
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                "    public void testRejectsViaJUnit4Expected() {\n"
+                "        throw new IllegalArgumentException(\"bad\");\n"
+                "    }\n"
+                "}\n",
+            )
+            errs_j4: list[str] = []
+            validate_verification_test_refs(
+                ["src/test/java/com/example/JUnit4OrderTest.java::testRejectsViaJUnit4Expected"],
+                repo_root=root,
+                rel="spec/hazards/HAZ-001.md",
+                prefix="[Hazards]",
+                field="negative_verification_tests",
+                errors=errs_j4,
+                require_node_id=True,
+                require_negative_assertion=True,
+            )
+            self.assertEqual(errs_j4, [], errs_j4)
+
     def test_end_to_end_pure_java_hazard_mitigated_validation_and_compile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

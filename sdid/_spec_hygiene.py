@@ -47,27 +47,93 @@ _CSS_COLOR_PREFIX_RE = re.compile(
 
 
 class _StripImportsTransformer(ast.NodeTransformer):
-    """Strip `ast.Import` and `ast.ImportFrom` statements for import-only diff detection."""
+    """Strip non-`__future__` `ast.Import` and `ast.ImportFrom` statements for import-only diff detection."""
 
     def visit_Import(self, node: ast.Import) -> None:
         return None
 
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> Optional[ast.AST]:
+        if node.level == 0 and node.module == "__future__":
+            return node
         return None
 
 
-def is_python_import_only_diff(base_text: str, head_text: str) -> bool:
-    """Return True iff base and head Python ASTs are identical after removing import statements.
+def _has_non_import_code(tree: ast.Module) -> bool:
+    """Return True iff `tree` has at least one statement beyond `__future__` imports and a module docstring."""
+    for idx, stmt in enumerate(tree.body):
+        if isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module == "__future__":
+            continue
+        if (
+            idx == 0
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        return True
+    return False
 
-    Fails closed (returns False) if either side fails to parse as valid Python.
+
+def _collect_import_symbol_bindings(
+    tree: ast.Module,
+) -> Optional[Dict[Tuple[str, ...], Dict[str, str]]]:
+    """Map each scope path to `{local_bound_name: imported_leaf_symbol_name}` (None on star-import)."""
+    scopes: Dict[Tuple[str, ...], Dict[str, str]] = {}
+
+    def _walk(node: ast.AST, scope_path: Tuple[str, ...]) -> bool:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Import):
+                bucket = scopes.setdefault(scope_path, {})
+                for alias in child.names:
+                    if alias.asname:
+                        bucket[alias.asname] = alias.name.rsplit(".", 1)[-1]
+                    else:
+                        top = alias.name.split(".", 1)[0]
+                        bucket[top] = top
+            elif isinstance(child, ast.ImportFrom):
+                if child.level == 0 and child.module == "__future__":
+                    continue
+                bucket = scopes.setdefault(scope_path, {})
+                for alias in child.names:
+                    if alias.name == "*":
+                        return False
+                    local_name = alias.asname or alias.name
+                    bucket[local_name] = alias.name
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if not _walk(child, (*scope_path, child.name)):
+                    return False
+            else:
+                if not _walk(child, scope_path):
+                    return False
+        return True
+
+    if not _walk(tree, ("<module>",)):
+        return None
+    return scopes
+
+
+def is_python_import_only_diff(base_text: str, head_text: str) -> bool:
+    """Return True iff base and head Python ASTs are identical after removing non-`__future__` imports.
+
+    Also requires:
+      - Both sides parse cleanly as Python (fail closed on SyntaxError).
+      - Non-import body is non-empty (pure import/re-export files are treated as substantive).
+      - Per-scope `{local_bound_name -> imported_leaf_symbol_name}` bindings are identical
+        (catching symbol swaps like `from m import real as fn` -> `from m import fake as fn`).
     """
     try:
         base_tree = ast.parse(base_text)
         head_tree = ast.parse(head_text)
     except SyntaxError:
         return False
+    base_bindings = _collect_import_symbol_bindings(base_tree)
+    head_bindings = _collect_import_symbol_bindings(head_tree)
+    if base_bindings is None or head_bindings is None or base_bindings != head_bindings:
+        return False
     base_stripped = _StripImportsTransformer().visit(base_tree)
     head_stripped = _StripImportsTransformer().visit(head_tree)
+    if not (_has_non_import_code(base_stripped) and _has_non_import_code(head_stripped)):
+        return False
     return ast.dump(base_stripped, include_attributes=False) == ast.dump(
         head_stripped, include_attributes=False
     )
@@ -80,7 +146,7 @@ def _git_show_text_strict(root: Path, base_ref: str, rel_path: str) -> Optional[
             ["git", "-C", str(root), "show", f"{base_ref}:{norm_rel}"],
             capture_output=True,
             text=True,
-            encoding="utf-8",
+            encoding="utf-8-sig",
             errors="strict",
             check=False,
             timeout=10.0,
@@ -468,7 +534,7 @@ def dispatch_hygiene_and_machine_cli_checks(
                 check_amendment_rationale=True,
             )
             for err in am_rat_res["errors"]:
-                if err not in rat_viols:
+                if "[SpecAmendmentRationaleMissing]" in err and err not in rat_viols:
                     rat_viols.append(err)
         record_audit_fn(
             "check_amendment_rationale",
