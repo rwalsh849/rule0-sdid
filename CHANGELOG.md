@@ -2,6 +2,30 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.15.0 (2026-12-29)
+
+Minor feature & bugfix release adding pure-stdlib YAML-only declarative state machine specs (`#105`), Java `--check-graph-imports` & JUnit test/negative parity (`#97`), opt-in spec hygiene guards for bare `#NNNN` refs and missing `amendment_rationale` (`#100`), and import-only `probes/` refactor filtering for `[SpecDistillationGoalGap]` (`#99`) in PR #106.
+
+### Added
+- **Pure YAML-Only Declarative State Machines (`sdid/machines.py`, `sdid/spec.py`, `sdid/_spec_specialization.py`, `sdid/cli.py`, `tests/test_machines.py` — `#105`, PR #106):**
+  - Pure-stdlib safe YAML loader (`parse_safe_yaml`) rejecting YAML tags (`!`/`!!`), anchors/aliases, tabs, duplicate keys, and non-finite floats.
+  - Closed schema validator (`load_fsm_spec`, `validate_fsm_spec`) enforcing state/event integrity, deterministic `(from_state, event, priority)` tables, universal `"*"` preemption, terminal-state exit guards, and BFS reachability from `initial_state`.
+  - Atomic 4-step `DeclarativeStateMachine` runtime with declarative `before_checks`, `after_checks`, global `invariants`, read-only `MappingProxyType` guard/invariant context, and automatic rollback on `AfterInvariantError`.
+  - Exhaustive `verify_fsm_spec_conformance()` verifier exercising 100% of legal edges and automatically probing 100% of undeclared `(state, event)` pairs for zero mutation.
+  - Integrated `spec/machines/*.fsm.yaml` validation, `sdid machines --check`, and cross-repo SHA-256 lock enforcement (`base_spec.lock.json` & specialization `machine_locks` -> `[SpecMachineLockMismatch]`), omitting `machines` from `spec_graph.json`/`SPEC_INDEX.md` when absent for byte-identical output on existing repos.
+- **Java Polyglot Graph-Import & JUnit Parity (`sdid/_spec_analysis.py`, `sdid/_spec_parity.py`, `tests/test_java_polyglot_parity.py` — `#97`, PR #106):**
+  - Added `.java` comment/string/char/text-block stripping, explicit/wildcard/FQCN/intra-package sibling import graph verification, `.java::method` & `.java::Class::method` parity, and JUnit/AssertJ/Mockito `negative_verification_tests` checks.
+- **Opt-In Spec Hygiene Guards (`sdid/_spec_hygiene.py`, `sdid/config.py`, `sdid/spec.py`, `tests/test_bare_issue_refs_and_amendment_rationale.py` — `#100`, PR #106):**
+  - Added `spec.bare_issue_ref_policy` / `--check-bare-issue-refs` (`[SpecBareIssueRef]`) and `spec.amendment_rationale_policy` / `--check-amendment-rationale` (`[SpecAmendmentRationaleMissing]`), defaulting `"off"` for backwards compatibility.
+
+### Fixed
+- **Import-Only `probes/` Refactor Filtering (`sdid/_spec_hygiene.py`, `sdid/_spec_evals.py`, `tests/test_design_development.py` — `#99`, PR #106):**
+  - Ignores pure module-path import refactors in `probes/*.py` when computing `[SpecDistillationGoalGap]`, while still failing closed on alias symbol swaps, `from __future__` toggles, `*` imports, pure re-export files, and syntax errors.
+
+### Upgrade Notes
+- **Backwards-compatible minor release (`0.14.4` → `0.15.0`):** Pure Python >= 3.12 stdlib (`dependencies = []`), zero breaking CLI/API changes, 100% byte-identical `spec_graph.json` and `SPEC_INDEX.md` for existing repos without `spec/machines/`.
+- **Recommended companion trio:** `pip install -U "rule0==2.4.0" "rule0-sdid==0.15.0" "rule0-poweruser==0.2.13"`.
+
 ## 0.14.4 (2026-12-29)
 
 Drop-in patch release adding per-series `series_cache` memoization to `build_sdid_scorecard()` and `SdidPlugin.on_scorecard()` (`#103`, PR #104), eliminating repeated Git log, `git show`, and static spec scans across `rule0.scorecard.build_scorecard_series()` historical backfills.
