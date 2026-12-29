@@ -1912,8 +1912,8 @@ class TestSpecGuard(unittest.TestCase):
                     {
                         "schema_version": "1.0",
                         "rule0": {
-                            "scan_dirs": ["backend", "wiki_core"],
-                            "strict_src_dirs": ["backend/app", "wiki_core"],
+                            "scan_dirs": ["backend", "shared_core"],
+                            "strict_src_dirs": ["backend/app", "shared_core"],
                         },
                     }
                 ),
@@ -1923,14 +1923,14 @@ class TestSpecGuard(unittest.TestCase):
             graph = json.loads(graph_path.read_text(encoding="utf-8"))
             graph["nodes"] = [
                 {
-                    "id": "wiki_core_engine",
-                    "name": "Wiki Core",
+                    "id": "shared_core_engine",
+                    "name": "Shared Core",
                     "tier": "core",
-                    "purpose": "Wiki core.",
+                    "purpose": "Shared core.",
                     "depends_on": [],
                     "forbidden_deps": ["serving_api_boundary"],
                     "capabilities": ["CAP-001"],
-                    "module_globs": ["wiki_core/**"],
+                    "module_globs": ["shared_core/**"],
                 },
                 {
                     "id": "serving_api_boundary",
@@ -1946,31 +1946,31 @@ class TestSpecGuard(unittest.TestCase):
             graph_path.write_text(json.dumps(graph, indent=2), encoding="utf-8")
 
             (root / "backend" / "app").mkdir(parents=True)
-            (root / "wiki_core").mkdir(parents=True)
+            (root / "shared_core").mkdir(parents=True)
             (root / "backend" / "__init__.py").write_text("", encoding="utf-8")
             (root / "backend" / "app" / "__init__.py").write_text("", encoding="utf-8")
             (root / "backend" / "app" / "server.py").write_text("APP = 1\n", encoding="utf-8")
-            (root / "wiki_core" / "__init__.py").write_text("", encoding="utf-8")
-            (root / "wiki_core" / "sdk.py").write_text("SDK = 1\n", encoding="utf-8")
-            (root / "wiki_core" / "sub.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
-            (root / "wiki_core" / "cli.py").write_text(
+            (root / "shared_core" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "shared_core" / "sdk.py").write_text("SDK = 1\n", encoding="utf-8")
+            (root / "shared_core" / "sub.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+            (root / "shared_core" / "cli.py").write_text(
                 "from typing import Any\n"
                 "import requests\n"
-                "import wiki_core.sdk\n"
+                "import shared_core.sdk\n"
                 "from .sub import helper\n",
                 encoding="utf-8",
             )
 
             self.assertEqual(audit_spec_graph_imports(root), [])
 
-            (root / "wiki_core" / "bad.py").write_text(
+            (root / "shared_core" / "bad.py").write_text(
                 "from backend.app import server\n",
                 encoding="utf-8",
             )
             viols = audit_spec_graph_imports(root)
             self.assertTrue(viols)
             self.assertTrue(
-                all("[SpecForbiddenImport]" in v and "wiki_core/bad.py" in v and "serving_api_boundary" in v for v in viols),
+                all("[SpecForbiddenImport]" in v and "shared_core/bad.py" in v and "serving_api_boundary" in v for v in viols),
                 viols,
             )
             self.assertTrue(any("backend.app.server" in v for v in viols), viols)
