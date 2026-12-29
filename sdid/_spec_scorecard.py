@@ -440,6 +440,34 @@ def _collect_all_prod_commits(root: Path, spec_rel: str) -> List[Dict[str, Any]]
     return res
 
 
+def _git_show_text_cached(
+    root: Path,
+    sha: str,
+    rel_posix: str,
+    cache: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    if cache is None:
+        return _git_show_text(root, sha, rel_posix)
+    show_map = cache.setdefault("git_show", {})
+    key = (sha, rel_posix)
+    if key not in show_map:
+        show_map[key] = _git_show_text(root, sha, rel_posix)
+    return show_map[key]
+
+
+def _collect_path_history_cached(
+    root: Path,
+    pathspec: str,
+    cache: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if cache is None:
+        return _collect_path_history_commits(root, pathspec)
+    hist_map = cache.setdefault("path_history", {})
+    if pathspec not in hist_map:
+        hist_map[pathspec] = _collect_path_history_commits(root, pathspec)
+    return hist_map[pathspec]
+
+
 def _compute_dec_survival_and_blast_radius(
     root: Path,
     spec_rel: str,
@@ -447,9 +475,10 @@ def _compute_dec_survival_and_blast_radius(
     win_start: int,
     now_ts: int,
     prod_commits: Sequence[Mapping[str, Any]],
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     dec_dir_rel = f"{spec_rel}/decisions"
-    history = _collect_path_history_commits(root, dec_dir_rel)
+    history = _collect_path_history_cached(root, dec_dir_rel, cache)
 
     # Track per-DEC lifecycle state across git history
     dec_tracks: Dict[str, Dict[str, Any]] = {}
@@ -501,7 +530,7 @@ def _compute_dec_survival_and_blast_radius(
                 track["last_status"] = "deleted"
                 continue
 
-            raw_text = _git_show_text(root, sha, fpath)
+            raw_text = _git_show_text_cached(root, sha, fpath, cache)
             if raw_text is None:
                 continue
             try:
@@ -778,10 +807,11 @@ def _compute_contract_and_schema_survival(
     *,
     win_start: int,
     now_ts: int,
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     tracks: Dict[str, Dict[str, Any]] = {}
     for sub in ("contracts", "schemas"):
-        history = _collect_path_history_commits(root, f"{spec_rel}/{sub}")
+        history = _collect_path_history_cached(root, f"{spec_rel}/{sub}", cache)
         for commit in history:
             sha = commit["sha"]
             ts = int(commit["ts"])
@@ -812,7 +842,7 @@ def _compute_contract_and_schema_survival(
                 if status_code == "D":
                     tr["breaking_events"].append({"sha": sha, "ts": ts, "dt_sec": ts - int(tr["created_ts"])})
                     continue
-                raw = _git_show_text(root, sha, fpath)
+                raw = _git_show_text_cached(root, sha, fpath, cache)
                 if raw is None:
                     continue
                 if is_schema:
@@ -899,15 +929,16 @@ def _compute_architecture_graph_stability(
     spec_rel: str,
     *,
     now_ts: int,
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     graph_rel = f"{spec_rel}/architecture/system_graph.json"
-    history = _collect_path_history_commits(root, graph_rel)
+    history = _collect_path_history_cached(root, graph_rel, cache)
     snapshots: List[Tuple[int, str, Dict[str, Dict[str, Any]]]] = []
     for commit in history:
         ts = int(commit["ts"])
         if ts > now_ts:
             continue
-        raw = _git_show_text(root, commit["sha"], graph_rel)
+        raw = _git_show_text_cached(root, commit["sha"], graph_rel, cache)
         if raw is None:
             continue
         snap = _parse_graph_snapshot(raw, f"{commit['sha'][:8]}:{graph_rel}")
@@ -995,8 +1026,9 @@ def _compute_cap_t_design_and_stall(
     spec_rel: str,
     *,
     now_ts: int,
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[float], int, List[str]]:
-    cap_history = _collect_path_history_commits(root, f"{spec_rel}/capabilities")
+    cap_history = _collect_path_history_cached(root, f"{spec_rel}/capabilities", cache)
     tracks: Dict[str, Dict[str, Any]] = {}
     for commit in cap_history:
         ts = int(commit["ts"])
@@ -1006,7 +1038,7 @@ def _compute_cap_t_design_and_stall(
             fname = Path(fpath).name
             if not (fname.startswith("CAP-") and fname.endswith(".md")) or status_code == "D":
                 continue
-            raw = _git_show_text(root, commit["sha"], fpath)
+            raw = _git_show_text_cached(root, commit["sha"], fpath, cache)
             if raw is None:
                 continue
             try:
@@ -1055,14 +1087,59 @@ def _compute_architectural_coupling(
     win_start: int,
     now_ts: int,
     prod_commits: Sequence[Mapping[str, Any]],
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    graph_file = root / spec_rel / "architecture" / "system_graph.json"
-    node_globs: List[Tuple[str, Tuple[str, ...]]] = []
-    if graph_file.is_file():
-        snap = _parse_graph_snapshot(graph_file.read_text(encoding="utf-8"), str(graph_file))
-        if snap:
-            for nid, info in sorted(snap.items()):
-                node_globs.append((nid, tuple(sorted(info["module_globs"]))))
+    static_coupling = cache.get("coupling_static") if cache is not None else None
+    if static_coupling is not None:
+        node_globs, total_modules, covered_modules = static_coupling
+    else:
+        graph_file = root / spec_rel / "architecture" / "system_graph.json"
+        node_globs = []
+        if graph_file.is_file():
+            snap = _parse_graph_snapshot(graph_file.read_text(encoding="utf-8"), str(graph_file))
+            if snap:
+                for nid, info in sorted(snap.items()):
+                    node_globs.append((nid, tuple(sorted(info["module_globs"]))))
+
+        def _nodes_for_scan(rel_posix: str) -> Set[str]:
+            return {nid for nid, globs in node_globs if any(match_module_glob(rel_posix, g) for g in globs)}
+
+        # Current spec/ module coverage %
+        skip_dirs = set(cfg.rule0.skip_dirs)
+        ignore_globs = cfg.spec.module_coverage_ignore_globs
+        source_exts = {ext.lower() for ext in cfg.spec.source_extensions}
+        scan_roots = cfg.rule0.strict_src_dirs or cfg.rule0.scan_dirs
+        total_modules = 0
+        covered_modules = 0
+        seen_rel_modules: Set[str] = set()
+        for rel_dir in scan_roots:
+            raw_base = root / rel_dir
+            if raw_base.is_symlink():
+                continue
+            base = raw_base.resolve()
+            if not base.is_dir() or not base.is_relative_to(root):
+                continue
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                cur = Path(dirpath)
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not (cur / d).is_symlink())
+                for fname in sorted(filenames):
+                    fp = cur / fname
+                    if fp.is_symlink() or fp.suffix.lower() not in source_exts:
+                        continue
+                    try:
+                        rel_posix = fp.resolve().relative_to(root).as_posix()
+                    except ValueError:
+                        continue
+                    if rel_posix in seen_rel_modules:
+                        continue
+                    seen_rel_modules.add(rel_posix)
+                    if any(match_module_glob(rel_posix, g) for g in ignore_globs):
+                        continue
+                    total_modules += 1
+                    if _nodes_for_scan(rel_posix):
+                        covered_modules += 1
+        if cache is not None:
+            cache["coupling_static"] = (node_globs, total_modules, covered_modules)
 
     def _nodes_for_file(rel_posix: str) -> Set[str]:
         return {nid for nid, globs in node_globs if any(match_module_glob(rel_posix, g) for g in globs)}
@@ -1078,41 +1155,6 @@ def _compute_architectural_coupling(
             touched_nodes.update(_nodes_for_file(fp))
         if touched_nodes:
             feat_node_counts.append(len(touched_nodes))
-
-    # Current spec/ module coverage %
-    skip_dirs = set(cfg.rule0.skip_dirs)
-    ignore_globs = cfg.spec.module_coverage_ignore_globs
-    source_exts = {ext.lower() for ext in cfg.spec.source_extensions}
-    scan_roots = cfg.rule0.strict_src_dirs or cfg.rule0.scan_dirs
-    total_modules = 0
-    covered_modules = 0
-    seen_rel_modules: Set[str] = set()
-    for rel_dir in scan_roots:
-        raw_base = root / rel_dir
-        if raw_base.is_symlink():
-            continue
-        base = raw_base.resolve()
-        if not base.is_dir() or not base.is_relative_to(root):
-            continue
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            cur = Path(dirpath)
-            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not (cur / d).is_symlink())
-            for fname in sorted(filenames):
-                fp = cur / fname
-                if fp.is_symlink() or fp.suffix.lower() not in source_exts:
-                    continue
-                try:
-                    rel_posix = fp.resolve().relative_to(root).as_posix()
-                except ValueError:
-                    continue
-                if rel_posix in seen_rel_modules:
-                    continue
-                seen_rel_modules.add(rel_posix)
-                if any(match_module_glob(rel_posix, g) for g in ignore_globs):
-                    continue
-                total_modules += 1
-                if _nodes_for_file(rel_posix):
-                    covered_modules += 1
 
     total_graph_nodes = len(node_globs)
     avg_nodes = round(sum(feat_node_counts) / len(feat_node_counts), 2) if feat_node_counts else None
@@ -1194,49 +1236,80 @@ def _compute_s0_catches_and_hill_climbing(
     now_ts: int,
     window_days: int,
     contract_breaking_in_window: int,
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     from sdid.external_contracts import resolve_external_lock_path, verify_external_locks
     from sdid.spec import analyze_hill_climbing, audit_tier_inversion, validate_spec
 
     spec_friction_blocks = _count_spec_friction_blocks(root, win_start=win_start, now_ts=now_ts)
-    tier_inversion_count = 0
-    external_lock_violations = 0
-    reopen_trigger_alerts = 0
+    static_s0 = cache.get("s0_static") if cache is not None else None
+    if static_s0 is not None:
+        (
+            tier_inversion_count,
+            external_lock_violations,
+            reopen_trigger_alerts,
+            validated,
+            ledger_files,
+            hc_flags_all,
+        ) = static_s0
+    else:
+        tier_inversion_count = 0
+        external_lock_violations = 0
+        reopen_trigger_alerts = 0
 
-    ti = audit_tier_inversion(root, spec_dir=spec_rel, config=cfg)
-    tier_inversion_count = len(ti.get("errors") or ()) + len(ti.get("advisories") or ())
+        ti = audit_tier_inversion(root, spec_dir=spec_rel, config=cfg)
+        tier_inversion_count = len(ti.get("errors") or ()) + len(ti.get("advisories") or ())
 
-    try:
-        ext_path = resolve_external_lock_path(root, spec_dir=spec_rel, config=cfg)
-    except SpecGuardError:
-        ext_path = None
-    if ext_path is not None:
-        ext_res = verify_external_locks(root, lock_path=str(ext_path), spec_dir=spec_rel, config=cfg)
-        if not ext_res.get("ok"):
-            external_lock_violations = len(ext_res.get("errors") or ())
+        try:
+            ext_path = resolve_external_lock_path(root, spec_dir=spec_rel, config=cfg)
+        except SpecGuardError:
+            ext_path = None
+        if ext_path is not None:
+            ext_res = verify_external_locks(root, lock_path=str(ext_path), spec_dir=spec_rel, config=cfg)
+            if not ext_res.get("ok"):
+                external_lock_violations = len(ext_res.get("errors") or ())
 
-    # Validate current spec to inspect EVAL-* / hill climbing & reopen triggers
-    validated = validate_spec(root, spec_dir=spec_rel, config=cfg, use_cache=False)
-    for dec in (validated.get("decisions") or {}).values():
-        if isinstance(dec, Mapping):
-            triggers = dec.get("reopen_triggers") or ()
-            st = str(dec.get("status") or "").strip().lower()
-            if triggers and st == "reopened":
-                reopen_trigger_alerts += 1
+        # Validate current spec to inspect EVAL-* / hill climbing & reopen triggers
+        validated = validate_spec(root, spec_dir=spec_rel, config=cfg, use_cache=False)
+        for dec in (validated.get("decisions") or {}).values():
+            if isinstance(dec, Mapping):
+                triggers = dec.get("reopen_triggers") or ()
+                st = str(dec.get("status") or "").strip().lower()
+                if triggers and st == "reopened":
+                    reopen_trigger_alerts += 1
 
-    # Hill-climbing efficiency & wasted-run avoidance from ledgers + EVAL-*
-    ledger_files: List[Path] = []
-    seen_ledgers: Set[Path] = set()
-    for pat in cfg.spec.ledger_paths:
-        for cand in sorted(root.glob(pat)):
-            rc = cand.resolve()
-            if rc.is_file() and rc.is_relative_to(root) and rc not in seen_ledgers:
-                seen_ledgers.add(rc)
-                ledger_files.append(rc)
-    default_l = (root / (cfg.ledger.default_ledger_relpath or "experiments/ledger.jsonl")).resolve()
-    if default_l.is_file() and default_l.is_relative_to(root) and default_l not in seen_ledgers:
-        seen_ledgers.add(default_l)
-        ledger_files.append(default_l)
+        ledger_files = []
+        seen_ledgers: Set[Path] = set()
+        for pat in cfg.spec.ledger_paths:
+            for cand in sorted(root.glob(pat)):
+                rc = cand.resolve()
+                if rc.is_file() and rc.is_relative_to(root) and rc not in seen_ledgers:
+                    seen_ledgers.add(rc)
+                    ledger_files.append(rc)
+        default_l = (root / (cfg.ledger.default_ledger_relpath or "experiments/ledger.jsonl")).resolve()
+        if default_l.is_file() and default_l.is_relative_to(root) and default_l not in seen_ledgers:
+            seen_ledgers.add(default_l)
+            ledger_files.append(default_l)
+
+        hc_flags_all: List[str] = []
+        if validated.get("ok") and validated.get("evals"):
+            try:
+                hc = analyze_hill_climbing(root, validated, cfg)
+                for tr in hc.get("tracks") or ():
+                    if isinstance(tr, Mapping):
+                        hc_flags_all.extend(str(flag) for flag in (tr.get("flags") or ()))
+            except SpecGuardError as exc:
+                sys.stderr.write(f"WARNING: hill_climb enrichment skipped: {exc}\n")
+
+        if cache is not None:
+            cache["s0_static"] = (
+                tier_inversion_count,
+                external_lock_violations,
+                reopen_trigger_alerts,
+                validated,
+                ledger_files,
+                hc_flags_all,
+            )
 
     total_runs = 0
     promoted_runs = 0
@@ -1302,21 +1375,13 @@ def _compute_s0_catches_and_hill_climbing(
             if isinstance(ev, Mapping) and ev.get("primary_metric"):
                 primary_metric_name = str(ev["primary_metric"])
                 break
-        try:
-            hc = analyze_hill_climbing(root, validated, cfg)
-            for tr in hc.get("tracks") or ():
-                if not isinstance(tr, Mapping):
-                    continue
-                for flag in tr.get("flags") or ():
-                    fstr = str(flag)
-                    if "WARMSTART_NOOP_EPOCH0" in fstr:
-                        noop_warmstart_catches = max(noop_warmstart_catches, 1)
-                    if "ENV_DRIFT" in fstr:
-                        env_drift_catches = max(env_drift_catches, 1)
-                    if "SPLIT" in fstr.upper():
-                        split_leakage_catches = max(split_leakage_catches, 1)
-        except SpecGuardError as exc:
-            sys.stderr.write(f"WARNING: hill_climb enrichment skipped: {exc}\n")
+        for fstr in hc_flags_all:
+            if "WARMSTART_NOOP_EPOCH0" in fstr:
+                noop_warmstart_catches = max(noop_warmstart_catches, 1)
+            if "ENV_DRIFT" in fstr:
+                env_drift_catches = max(env_drift_catches, 1)
+            if "SPLIT" in fstr.upper():
+                split_leakage_catches = max(split_leakage_catches, 1)
 
     # Validated primary-metric lift per week across promoted runs
     metric_lift_per_week: Optional[float] = None
@@ -1550,6 +1615,7 @@ def _compute_s5_to_s0_graduation(
     *,
     win_start: int,
     now_ts: int,
+    cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Measure what share of recorded S5 prod incidents graduated back into S0 hazards/decisions."""
     log_path = _resolve_incident_log_path_for_sdid(root)
@@ -1575,7 +1641,12 @@ def _compute_s5_to_s0_graduation(
             "ungraduated_incidents": [],
         }
 
-    s0_issues, s0_prs, s0_texts = _collect_s0_negative_memory_corpus(spec_path)
+    if cache is not None:
+        if "s0_neg_corpus" not in cache:
+            cache["s0_neg_corpus"] = _collect_s0_negative_memory_corpus(spec_path)
+        s0_issues, s0_prs, s0_texts = cache["s0_neg_corpus"]
+    else:
+        s0_issues, s0_prs, s0_texts = _collect_s0_negative_memory_corpus(spec_path)
     total = 0
     graduated = 0
     ungraduated: List[Dict[str, Any]] = []
@@ -1633,6 +1704,7 @@ def build_sdid_scorecard(
     window_days: int = 30,
     as_of_ts: Optional[int] = None,
     code_redos: Optional[Mapping[str, Any]] = None,
+    series_cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute the pure-stdlib, read-only SDID Design Survival & Hill-Climbing Scorecard (`#46`)."""
     if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
@@ -1644,16 +1716,31 @@ def build_sdid_scorecard(
     spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="build_sdid_scorecard")
     spec_rel = spec_path.relative_to(root).as_posix()
 
+    # Isolate per-(repo_root, spec_rel) cache bucket so shared series_cache dicts never cross-contaminate repos
+    cache_bucket: Optional[Dict[str, Any]] = (
+        series_cache.setdefault((str(root), spec_rel), {}) if isinstance(series_cache, dict) else None
+    )
+
     if as_of_ts is not None:
         if isinstance(as_of_ts, bool) or not isinstance(as_of_ts, int):
             raise ValueError(f"as_of_ts must be an integer Unix timestamp, got {as_of_ts!r}")
         now_ts = as_of_ts
     else:
-        latest_ts = _git_latest_commit_ts(root)
+        if cache_bucket is not None:
+            if "latest_commit_ts" not in cache_bucket:
+                cache_bucket["latest_commit_ts"] = _git_latest_commit_ts(root)
+            latest_ts = cache_bucket["latest_commit_ts"]
+        else:
+            latest_ts = _git_latest_commit_ts(root)
         now_ts = latest_ts if latest_ts is not None else int(datetime.now(tz=timezone.utc).timestamp())
 
     win_start = now_ts - window_days * 86400
-    prod_commits = _collect_all_prod_commits(root, spec_rel)
+    if cache_bucket is not None:
+        if "prod_commits" not in cache_bucket:
+            cache_bucket["prod_commits"] = _collect_all_prod_commits(root, spec_rel)
+        prod_commits = cache_bucket["prod_commits"]
+    else:
+        prod_commits = _collect_all_prod_commits(root, spec_rel)
 
     dec_info = _compute_dec_survival_and_blast_radius(
         root,
@@ -1661,10 +1748,15 @@ def build_sdid_scorecard(
         win_start=win_start,
         now_ts=now_ts,
         prod_commits=prod_commits,
+        cache=cache_bucket,
     )
-    cap_t_hours, cap_prov_total, cap_stalled = _compute_cap_t_design_and_stall(root, spec_rel, now_ts=now_ts)
-    contract_info = _compute_contract_and_schema_survival(root, spec_rel, win_start=win_start, now_ts=now_ts)
-    graph_info = _compute_architecture_graph_stability(root, spec_rel, now_ts=now_ts)
+    cap_t_hours, cap_prov_total, cap_stalled = _compute_cap_t_design_and_stall(
+        root, spec_rel, now_ts=now_ts, cache=cache_bucket
+    )
+    contract_info = _compute_contract_and_schema_survival(
+        root, spec_rel, win_start=win_start, now_ts=now_ts, cache=cache_bucket
+    )
+    graph_info = _compute_architecture_graph_stability(root, spec_rel, now_ts=now_ts, cache=cache_bucket)
     coupling_info = _compute_architectural_coupling(
         root,
         cfg,
@@ -1672,6 +1764,7 @@ def build_sdid_scorecard(
         win_start=win_start,
         now_ts=now_ts,
         prod_commits=prod_commits,
+        cache=cache_bucket,
     )
     s0_breakdown, hill_climbing = _compute_s0_catches_and_hill_climbing(
         root,
@@ -1681,6 +1774,7 @@ def build_sdid_scorecard(
         now_ts=now_ts,
         window_days=window_days,
         contract_breaking_in_window=int(contract_info["breaking_edits_in_window"]),
+        cache=cache_bucket,
     )
 
     # Pick design redo % (14d -> 7d -> 30d) and code redo % (from rule0 context or standalone proxy)
@@ -1742,8 +1836,13 @@ def build_sdid_scorecard(
         "breached": budget_breached,
     }
 
-    sim_cov_summary = summarize_sim_coverage_from_disk(root, cfg, spec_dir=eff_spec_dir)
-    s5_to_s0 = _compute_s5_to_s0_graduation(root, spec_path, win_start=win_start, now_ts=now_ts)
+    if cache_bucket is not None:
+        if "sim_cov_summary" not in cache_bucket:
+            cache_bucket["sim_cov_summary"] = summarize_sim_coverage_from_disk(root, cfg, spec_dir=eff_spec_dir)
+        sim_cov_summary = cache_bucket["sim_cov_summary"]
+    else:
+        sim_cov_summary = summarize_sim_coverage_from_disk(root, cfg, spec_dir=eff_spec_dir)
+    s5_to_s0 = _compute_s5_to_s0_graduation(root, spec_path, win_start=win_start, now_ts=now_ts, cache=cache_bucket)
     return {
         "schema_version": "1.0",
         "human_diagnostic_only": True,

@@ -143,6 +143,7 @@
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_read_prewarm_fail_open_unmapped_and_parallel_read_dedup",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_negative_invalid_window_days_and_missing_spec_dir_fail_closed",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_s5_to_s0_graduation_unmeasured_partial_complete_and_symlink_rejection",
+        "tests/test_scorecard.py::TestSdidDesignScorecard::test_series_cache_reuses_git_scans_with_exact_parity_and_repo_isolation",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_forbid_uncalibrated_sim_for_accepted_and_ledger_calibration_status",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_negative_invalid_missing_sim_coverage_and_required_config_gates_fail_closed",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_negative_search_and_budget_validation_fail_closed",
@@ -156,6 +157,8 @@
       ],
       "source_issues": [
         "rwalsh849/rule0-sdid#1",
+        "rwalsh849/rule0-sdid#101",
+        "rwalsh849/rule0-sdid#103",
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
@@ -214,6 +217,7 @@
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_dec_survival_lifecycle_vs_triggered_vs_unplanned_right_censoring_and_blast_radius",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_four_quadrant_diagnosis_cli_and_sdid_plugin_on_scorecard",
         "tests/test_scorecard.py::TestSdidDesignScorecard::test_s5_to_s0_graduation_unmeasured_partial_complete_and_symlink_rejection",
+        "tests/test_scorecard.py::TestSdidDesignScorecard::test_series_cache_reuses_git_scans_with_exact_parity_and_repo_isolation",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_all_three_sim_coverage_modes_compile_and_surface_in_context_scorecard_audit_gaps",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_ast_guard_all_dec_frontmatter_callers_pass_structured_mapping_keys",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_sim_coverage_frontmatter_supported_across_all_six_spec_surfaces",
@@ -360,9 +364,21 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 27,
+    "issue_count": 29,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#101": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#103": {
         "capabilities": [
           "CAP-002"
         ],
@@ -536,6 +552,8 @@
     "prs": {},
     "source_issues": [
       "rwalsh849/rule0-sdid#1",
+      "rwalsh849/rule0-sdid#101",
+      "rwalsh849/rule0-sdid#103",
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",
