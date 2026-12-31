@@ -895,10 +895,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Layer 6 hazards directory relative to --repo-root (default: spec.hazards_dir or <spec_dir>/hazards if present)",
     )
-    parser.add_argument("--check", action="store_true", help="Validate all 5 core clean-room spec layers (and optional Layer 6 hazards) fail-closed")
+    parser.add_argument("--check", action="store_true", help="Validate all 5 core clean-room spec layers (and optional Layer 6 hazards) fail-closed; verifies compiled index freshness when index files exist unless --no-check-index-fresh")
     parser.add_argument("--hazards", action="store_true", help="Emit subsystem-grouped Hazard / FMEA safety-case readout")
     parser.add_argument("--compile-index", action="store_true", help="Write spec_graph.json and SPEC_INDEX.md")
     parser.add_argument("--check-index-fresh", action="store_true", help="Verify compiled index files match spec/")
+    parser.add_argument("--no-check-index-fresh", action="store_true", help="Skip automatic index freshness check during --check")
     parser.add_argument(
         "--index-mode",
         choices=("auto", "full", "compact"),
@@ -1231,6 +1232,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.disallow_ambiguous_ownership and not args.check_module_coverage:
         parser.error("--disallow-ambiguous-ownership requires --check-module-coverage")
+    if args.check_index_fresh and args.no_check_index_fresh:
+        parser.error("--check-index-fresh and --no-check-index-fresh are mutually exclusive")
     if args.strict_undeclared_deps and not args.check_graph_imports:
         parser.error("--strict-undeclared-deps requires --check-graph-imports")
     if args.check_api_drift and not args.base_ref:
@@ -1676,7 +1679,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for err in comp["errors"]:
                     print(f"SPEC VIOLATION: {err}")
 
-    if args.check_index_fresh:
+    from sdid._spec_context_surfaces import should_auto_check_index_fresh
+    auto_check_index_fresh = should_auto_check_index_fresh(
+        root, eff_spec_dir=eff_spec_dir, default_spec_dir=cfg.spec.spec_dir,
+        check_flag=bool(args.check), explicit_check_index_fresh=bool(args.check_index_fresh),
+        no_check_index_fresh=bool(args.no_check_index_fresh), compile_index_flag=bool(args.compile_index),
+        resolve_inside_root_fn=resolve_inside_root,
+    )
+    if args.check_index_fresh or auto_check_index_fresh:
         fresh = check_index_fresh(
             root,
             spec_dir=eff_spec_dir,

@@ -659,11 +659,18 @@ def advise_spec_index_bloat(
     }
 
 
-def _is_pre_edit_context_enforced(config: ProjectConfig) -> bool:
+def _is_pre_edit_context_enforced(config: ProjectConfig, *, repo_root: Optional[Path] = None) -> bool:
     explicit = config.spec.enforce_pre_edit_context
     if explicit is not None:
         return bool(explicit)
-    return config.spec.workflow_mode == "spec_first"
+    if config.spec.workflow_mode == "spec_first":
+        return True
+    if repo_root is not None:
+        spec_rel = str(getattr(config.spec, "spec_dir", "spec") or "spec").strip() or "spec"
+        graph_path = Path(repo_root).resolve() / spec_rel / "architecture" / "system_graph.json"
+        if graph_path.is_file():
+            return True
+    return False
 
 
 def _resolve_session_context_receipt_path(
@@ -858,18 +865,18 @@ def evaluate_pre_edit_context_gate(
     issue_create_targets: Sequence[str] = (),
 ) -> Optional[str]:
     """Enforce session-cached `--context-for` surfacing before file edits or issue-create commands."""
-    if not _is_pre_edit_context_enforced(config):
-        return None
-
-    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), Mapping) else {}
-    tool_name = str(tool_call.get("name") or "").strip()
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else {}
     cand_root = Path(hook_root).resolve()
     fallback_root = Path(repo_root).resolve()
     if (cand_root / ".git").exists() or (cand_root / ".agents" / "rule0.json").is_file() or (cand_root / ".rule0.json").is_file():
         root_res = cand_root
     else:
         root_res = fallback_root
+    if not _is_pre_edit_context_enforced(config, repo_root=root_res):
+        return None
+
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), Mapping) else {}
+    tool_name = str(tool_call.get("name") or "").strip()
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else {}
     base_dir = Path(cmd_worktree).resolve() if cmd_worktree else root_res
 
     raw_targets: List[str] = []
@@ -1093,7 +1100,13 @@ def evaluate_read_prewarm_context(
     subsequent `edit_file` calls in those nodes pass on the first try with zero deny retries.
     Strictly fail-open: never denies a read tool call and never pre-warms unmapped targets.
     """
-    if not _is_pre_edit_context_enforced(config):
+    cand_root = Path(hook_root).resolve()
+    fallback_root = Path(repo_root).resolve()
+    if (cand_root / ".git").exists() or (cand_root / ".agents" / "rule0.json").is_file() or (cand_root / ".rule0.json").is_file():
+        root_res = cand_root
+    else:
+        root_res = fallback_root
+    if not _is_pre_edit_context_enforced(config, repo_root=root_res):
         return None
 
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), Mapping) else {}
@@ -1113,12 +1126,6 @@ def evaluate_read_prewarm_context(
     if not raw_target:
         return None
 
-    cand_root = Path(hook_root).resolve()
-    fallback_root = Path(repo_root).resolve()
-    if (cand_root / ".git").exists() or (cand_root / ".agents" / "rule0.json").is_file() or (cand_root / ".rule0.json").is_file():
-        root_res = cand_root
-    else:
-        root_res = fallback_root
     base_dir = Path(cmd_worktree).resolve() if cmd_worktree else root_res
 
     rel = _normalize_repo_target_rel(raw_target, base_dir, root_res)
