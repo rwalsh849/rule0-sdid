@@ -20,6 +20,7 @@ from sdid._spec_decision_meta import (
     render_decision_metadata_context_lines,
 )
 from sdid._spec_parity import strip_java_comments_and_literals
+from sdid._spec_rust import audit_rust_graph_imports
 from sdid._spec_specialization import (
     build_inherited_context_entries,
     render_inherited_context_markdown,
@@ -544,6 +545,8 @@ def audit_spec_graph_imports_impl(
     py_files: List[Path] = []
     seen_java: Set[Path] = set()
     java_files: List[Path] = []
+    seen_rs: Set[Path] = set()
+    rs_files: List[Path] = []
     for raw_dir in cfg.rule0.scan_dirs:
         base = (root / raw_dir).resolve()
         if base.is_file() and base.suffix == ".py" and base not in seen:
@@ -552,6 +555,9 @@ def audit_spec_graph_imports_impl(
         elif base.is_file() and base.suffix.lower() == ".java" and base not in seen_java:
             seen_java.add(base)
             java_files.append(base)
+        elif base.is_file() and base.suffix.lower() == ".rs" and base not in seen_rs:
+            seen_rs.add(base)
+            rs_files.append(base)
         elif base.is_dir():
             for fp in _walk_spec_source_files(base, skip_dirs, (".py",)):
                 if fp not in seen:
@@ -561,6 +567,10 @@ def audit_spec_graph_imports_impl(
                 if fp not in seen_java:
                     seen_java.add(fp)
                     java_files.append(fp)
+            for fp in _walk_spec_source_files(base, skip_dirs, (".rs",)):
+                if fp not in seen_rs:
+                    seen_rs.add(fp)
+                    rs_files.append(fp)
 
     source_roots: List[str] = []
     for raw_src_root in (*cfg.rule0.strict_src_dirs, *cfg.rule0.scan_dirs):
@@ -668,6 +678,18 @@ def audit_spec_graph_imports_impl(
             _audit_java_graph_imports(
                 root,
                 java_files,
+                nodes_by_id=nodes_by_id,
+                matching_nodes_fn=_matching_nodes,
+                spec_rel=spec_rel,
+                eff_strict=eff_strict,
+            )
+        )
+
+    if rs_files:
+        violations.extend(
+            audit_rust_graph_imports(
+                root,
+                rs_files,
                 nodes_by_id=nodes_by_id,
                 matching_nodes_fn=_matching_nodes,
                 spec_rel=spec_rel,
