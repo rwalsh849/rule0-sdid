@@ -2,6 +2,25 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.16.0 (2026-12-30)
+
+Minor feature & fail-closed default release driven by empirical findings from the 3-arm Rule 0 enforcement ablation study: enforcing compiled index freshness by default on `sdid spec --check` (`#107`), surfacing declared contract symbols, error-code constants, schema enums, and polyglot parity mirrors in `sdid spec --context-for` (`#108`), aligning `Rule0Plugin` pre-edit context enforcement with `rule0 v2.5.0`, and pre-release cold-audit hardening (PR #109, PR #110).
+
+### Added & Hardened
+- **Default Index Freshness Check on `sdid spec --check` (`sdid/spec.py`, `sdid/_spec_context_surfaces.py`, `tests/test_default_index_fresh_and_context_surfaces.py` — `#107`, PR #109, PR #110):**
+  - `sdid spec --check` now automatically verifies `spec_graph.json` and `SPEC_INDEX.md` freshness whenever compiled index files exist on disk (skipping cleanly when `--compile-index` is passed, when `--no-check-index-fresh` is set, when `validate_spec` already failed, or on escaping `--spec-dir`).
+  - Added `--no-check-index-fresh` opt-out flag (mutually exclusive with `--check-index-fresh`, exit code `2`).
+- **Contract Surfaces & Polyglot Parity Mirrors in `sdid spec --context-for` (`sdid/_spec_context_surfaces.py`, `sdid/_spec_analysis.py` — `#108`, PR #109):**
+  - Deterministically extracts bounded (`<= 16`) declared public symbols & `UPPER_SNAKE_CASE` error/constant tokens from matched contract docs, `enum`/`const` values from matched JSON schemas, and sibling language globs (`parity_mirrors`) whenever matched nodes span `>= 2` implementation languages (e.g., Python + Rust).
+- **Aligned `Rule0Plugin` Pre-Edit Context Enforcement (`sdid/rule0_plugin.py` — PR #109, PR #110):**
+  - `_is_pre_edit_context_enforced(config, repo_root=...)` now defaults ON when `spec.enforce_pre_edit_context is None` and a repo-confined `<spec_dir>/architecture/system_graph.json` exists (rejecting absolute paths, `..` traversal, and symlinks), matching `rule0 v2.5.0`.
+
+### Upgrade Notes
+- **New default-ON behaviors (`0.15.0` → `0.16.0`):**
+  1. **`sdid spec --check`** now fails closed (`INDEX STALE:`) if `spec_graph.json` or `SPEC_INDEX.md` exists and is stale (and includes `"check_index_fresh"` in `--json` output). Pass `--no-check-index-fresh` to opt out, or run `sdid spec --compile-index` after editing `spec/`.
+  2. **Runtime `PreToolUse` pre-edit context gate** now defaults ON when `<spec_dir>/architecture/system_graph.json` exists unless `"spec": {"enforce_pre_edit_context": false}` is set in `.agents/rule0.json`.
+- **Recommended companion trio:** `pip install -U "rule0==2.5.0" "rule0-sdid==0.16.0" "rule0-poweruser==0.2.15"`.
+
 ## 0.15.0 (2026-12-29)
 
 Minor feature & bugfix release adding pure-stdlib YAML-only declarative state machine specs (`#105`), Java `--check-graph-imports` & JUnit test/negative parity (`#97`), opt-in spec hygiene guards for bare `#NNNN` refs and missing `amendment_rationale` (`#100`), and import-only `probes/` refactor filtering for `[SpecDistillationGoalGap]` (`#99`) in PR #106.
