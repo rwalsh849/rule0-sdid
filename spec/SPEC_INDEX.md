@@ -102,6 +102,8 @@
 | `issue` | `rwalsh849/rule0-sdid#101` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#103` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#105` | CAP-002 | - |
+| `issue` | `rwalsh849/rule0-sdid#111` | CAP-002 | - |
+| `issue` | `rwalsh849/rule0-sdid#112` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-sdid#13` | CAP-005 | DEC-004 |
 | `issue` | `rwalsh849/rule0-sdid#23` | CAP-006 | - |
 | `issue` | `rwalsh849/rule0-sdid#3` | CAP-002 | - |

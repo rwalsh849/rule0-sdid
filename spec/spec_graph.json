@@ -140,6 +140,9 @@
         "tests/test_hygiene_gaps_drift_manifests.py::TestHygieneGapsDriftManifests::test_negative_prose_hygiene_and_leaf_size_config_and_cli_fail_closed",
         "tests/test_java_polyglot_parity.py::TestJavaPolyglotGraphImportsAndJUnitParity::test_java_graph_imports_forbidden_undeclared_sibling_and_comments_ignored",
         "tests/test_machines.py::TestDeclarativeStateMachines::test_runtime_engine_before_after_checks_and_atomic_rollback",
+        "tests/test_machines_thresholds_and_product.py::TestMachineProductVerification::test_cold_audit_hardening_block_scalar_monotonicity_global_product_and_confinement",
+        "tests/test_machines_thresholds_and_product.py::TestMachineProductVerification::test_negative_forbidden_joint_state_and_deadlock_trap_fail_closed",
+        "tests/test_machines_thresholds_and_product.py::TestMachineThresholdRefsAndSIUnits::test_negative_imperial_units_unknown_units_dangling_refs_and_cycles_fail_closed",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_multi_owner_unmapped_partial_cli_and_symlink_fail_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_per_node_digest_edge_cases_sim_coverage_contracts_symlinks_v1_upgrade_and_gap_extractor",
@@ -164,6 +167,8 @@
         "rwalsh849/rule0-sdid#101",
         "rwalsh849/rule0-sdid#103",
         "rwalsh849/rule0-sdid#105",
+        "rwalsh849/rule0-sdid#111",
+        "rwalsh849/rule0-sdid#112",
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
@@ -217,6 +222,8 @@
         "tests/test_java_polyglot_parity.py::TestJavaPolyglotGraphImportsAndJUnitParity::test_end_to_end_pure_java_hazard_mitigated_validation_and_compile",
         "tests/test_machines.py::TestDeclarativeStateMachines::test_exhaustive_conformance_helper",
         "tests/test_machines.py::TestDeclarativeStateMachines::test_spec_compiler_byte_identity_cli_and_cross_repo_sha256_lock",
+        "tests/test_machines_thresholds_and_product.py::TestMachineProductVerification::test_check_product_passes_valid_coupled_cluster_and_pairwise_summary",
+        "tests/test_machines_thresholds_and_product.py::TestMachineThresholdRefsAndSIUnits::test_valid_si_threshold_refs_ordered_boundaries_runtime_and_json_export",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_node_level_session_receipt_covers_siblings_and_cli_prewarm_dual_profile",
@@ -376,7 +383,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 33,
+    "issue_count": 35,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -403,6 +410,18 @@
         "decisions": []
       },
       "rwalsh849/rule0-sdid#105": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#111": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#112": {
         "capabilities": [
           "CAP-002"
         ],
@@ -592,6 +611,8 @@
       "rwalsh849/rule0-sdid#101",
       "rwalsh849/rule0-sdid#103",
       "rwalsh849/rule0-sdid#105",
+      "rwalsh849/rule0-sdid#111",
+      "rwalsh849/rule0-sdid#112",
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",

@@ -16,7 +16,6 @@ Provides:
 
 from __future__ import annotations
 
-import argparse
 import copy
 from dataclasses import dataclass
 import hashlib
@@ -25,10 +24,24 @@ import json
 import math
 from pathlib import Path
 import re
-import sys
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from sdid._spec_machines_thresholds import (
+    FORBIDDEN_IMPERIAL_UNITS,
+    SpecMachineError,
+    ThresholdRefSpec,
+    VALID_MACHINE_SI_UNITS,
+    collect_transition_threshold_summary,
+    evaluate_threshold_guards,
+    is_finite_real_number,
+    validate_all_transition_threshold_references,
+    validate_before_threshold_guards,
+    validate_ordered_boundaries,
+    validate_runtime_thresholds,
+    validate_si_unit,
+    validate_threshold_refs,
+)
 from sdid._spec_yaml import (
     SpecGuardError,
     ensure_path_inside_root,
@@ -37,13 +50,14 @@ from sdid._spec_yaml import (
     resolve_inside_root,
     strip_inline_comment,
 )
-from sdid.config import ProjectConfig, load_config
+from sdid.config import ProjectConfig
 
 _INT_RE = re.compile(r"^-?[0-9]+$")
 _FLOAT_RE = re.compile(r"^-?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MACHINE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _FORBIDDEN_YAML_PREFIXES = ("!", "&", "*", "@", "`", "|", ">", "%")
+_BLOCK_SCALAR_HEADERS: frozenset[str] = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
 
 _ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
     {
@@ -56,6 +70,8 @@ _ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
         "transitions",
         "invariants",
         "cross_repo_contract",
+        "threshold_refs",
+        "ordered_boundaries",
     }
 )
 _REQUIRED_TOP_KEYS: Tuple[str, ...] = (
@@ -88,6 +104,8 @@ _ALLOWED_BEFORE_CHECK_KEYS: frozenset[str] = frozenset(
         "fields_in",
         "numeric_bounds",
         "named_guards",
+        "threshold_refs",
+        "threshold_guards",
     }
 )
 _ALLOWED_NUMERIC_BOUND_KEYS: frozenset[str] = frozenset(
@@ -109,10 +127,6 @@ _ALLOWED_INVARIANT_KEYS: frozenset[str] = _ALLOWED_AFTER_CHECK_KEYS | frozenset(
 _ALLOWED_CROSS_REPO_CONTRACT_KEYS: frozenset[str] = frozenset(
     {"owner", "consumers", "air_gap_safe"}
 )
-
-
-class SpecMachineError(SpecGuardError):
-    """Raised fail-closed when an FSM YAML file fails safe parsing or schema validation."""
 
 
 class StateMachineError(ValueError):
@@ -406,14 +420,25 @@ def parse_safe_yaml(text: str, *, source: str = "<yaml>") -> Any:
     raw_lines = cleaned_text.splitlines()
 
     # Preprocess into (line_no, indent, stripped_content) skipping blank/comment-only lines.
+    # Track block-scalar parent indentation so literal/folded prose containing `---`, `...`, or `%`
+    # inside `|`/`>` blocks is not misclassified as top-level directives or document markers.
     tokens: List[Tuple[int, int, str]] = []
     started = False
     ended = False
+    in_block_scalar_indent: Optional[int] = None
     for idx, raw_line in enumerate(raw_lines):
         line_no = idx + 1
         _check_no_tabs(raw_line, source=source, line_no=line_no)
         stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if in_block_scalar_indent is not None:
+            if indent > in_block_scalar_indent:
+                tokens.append((line_no, indent, stripped))
+                continue
+            in_block_scalar_indent = None
+        if stripped.startswith("#"):
             continue
         if stripped.startswith("%"):
             raise SpecMachineError(f"{source}:{line_no}: YAML directives are forbidden: {stripped!r}")
@@ -428,11 +453,82 @@ def parse_safe_yaml(text: str, *, source: str = "<yaml>") -> Any:
         if ended:
             raise SpecMachineError(f"{source}:{line_no}: Unexpected content after YAML document end ('...')")
         started = True
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
         tokens.append((line_no, indent, stripped))
+        check_part = stripped[2:].strip() if stripped.startswith("- ") else stripped
+        b_parent = (
+            indent + 2 + (len(stripped[2:]) - len(stripped[2:].lstrip(" ")))
+            if stripped.startswith("- ")
+            else indent
+        )
+        m_entry = _split_mapping_entry(check_part, source=source, line_no=line_no)
+        if m_entry is not None and strip_inline_comment(m_entry[1]).strip() in _BLOCK_SCALAR_HEADERS:
+            in_block_scalar_indent = b_parent
 
     if not tokens:
         raise SpecMachineError(f"{source}:1: Empty YAML document")
+
+    def _consume_block_scalar(header: str, header_line_no: int, parent_indent: int, next_idx: int) -> Tuple[str, int]:
+        style = header[0]
+        chomp = header[1:] if len(header) > 1 else ""
+        collected: List[Tuple[int, str]] = []
+        raw_i = header_line_no  # 0-based index of the line immediately after header_line_no
+        last_line_no = header_line_no
+        block_indent: Optional[int] = None
+        while raw_i < len(raw_lines):
+            rline = raw_lines[raw_i]
+            cur_lno = raw_i + 1
+            _check_no_tabs(rline, source=source, line_no=cur_lno)
+            if not rline.strip():
+                collected.append((cur_lno, ""))
+                last_line_no = cur_lno
+                raw_i += 1
+                continue
+            rindent = len(rline) - len(rline.lstrip(" "))
+            if rindent <= parent_indent:
+                break
+            if block_indent is None:
+                block_indent = rindent
+            elif rindent < block_indent:
+                raise SpecMachineError(
+                    f"{source}:{cur_lno}: Invalid dedent inside block scalar "
+                    f"(indent {rindent} < block indent {block_indent}, > parent indent {parent_indent})"
+                )
+            collected.append((cur_lno, rline))
+            last_line_no = cur_lno
+            raw_i += 1
+
+        while next_idx < len(tokens) and tokens[next_idx][0] <= last_line_no:
+            next_idx += 1
+
+        if block_indent is None:
+            return "", next_idx
+
+        # Trim trailing blank lines for chomp handling.
+        trailing_blanks = 0
+        while collected and collected[-1][1] == "":
+            collected.pop()
+            trailing_blanks += 1
+
+        content_lines = [("" if ln == "" else ln[block_indent:]) for _, ln in collected]
+        if style == "|":
+            body = "\n".join(content_lines)
+        else:
+            # Folded scalar ('>'): join adjacent non-empty lines with a space; preserve blank lines as newlines.
+            parts: List[str] = []
+            for idx_l, cl in enumerate(content_lines):
+                if cl == "":
+                    parts.append("\n")
+                elif idx_l > 0 and content_lines[idx_l - 1] != "":
+                    parts.append(" " + cl)
+                else:
+                    parts.append(cl)
+            body = "".join(parts)
+
+        if chomp == "-":
+            return body, next_idx
+        if chomp == "+":
+            return body + ("\n" * (trailing_blanks + 1)), next_idx
+        return (body + "\n") if body else "", next_idx
 
     def _parse_block(idx: int, min_indent: int) -> Tuple[Any, int]:
         line_no, indent, stripped = tokens[idx]
@@ -485,7 +581,10 @@ def parse_safe_yaml(text: str, *, source: str = "<yaml>") -> Any:
                 item_dict: Dict[str, Any] = {}
                 val_nc = strip_inline_comment(entry_val_raw).strip()
                 idx += 1
-                if val_nc == "":
+                if val_nc in _BLOCK_SCALAR_HEADERS:
+                    scalar_val, idx = _consume_block_scalar(val_nc, line_no, item_indent, idx)
+                    item_dict[entry_key] = scalar_val
+                elif val_nc == "":
                     if idx < len(tokens) and tokens[idx][1] > item_indent:
                         child, idx = _parse_block(idx, item_indent + 1)
                         item_dict[entry_key] = child
@@ -521,7 +620,10 @@ def parse_safe_yaml(text: str, *, source: str = "<yaml>") -> Any:
                         )
                     sv_nc = strip_inline_comment(sv_raw).strip()
                     idx += 1
-                    if sv_nc == "":
+                    if sv_nc in _BLOCK_SCALAR_HEADERS:
+                        scalar_val, idx = _consume_block_scalar(sv_nc, s_line_no, item_indent, idx)
+                        item_dict[sk] = scalar_val
+                    elif sv_nc == "":
                         if idx < len(tokens) and tokens[idx][1] > item_indent:
                             child, idx = _parse_block(idx, item_indent + 1)
                             item_dict[sk] = child
@@ -559,7 +661,10 @@ def parse_safe_yaml(text: str, *, source: str = "<yaml>") -> Any:
                 raise SpecMachineError(f"{source}:{line_no}: Duplicate mapping key {key!r}")
             val_nc = strip_inline_comment(val_raw).strip()
             idx += 1
-            if val_nc == "":
+            if val_nc in _BLOCK_SCALAR_HEADERS:
+                scalar_val, idx = _consume_block_scalar(val_nc, line_no, map_indent, idx)
+                mapping[key] = scalar_val
+            elif val_nc == "":
                 if idx < len(tokens) and tokens[idx][1] > map_indent:
                     child, idx = _parse_block(idx, map_indent + 1)
                     mapping[key] = child
@@ -610,6 +715,8 @@ class BeforeChecksSpec:
     fields_in: Mapping[str, Tuple[Any, ...]] = None  # type: ignore[assignment]
     numeric_bounds: Mapping[str, NumericBoundSpec] = None  # type: ignore[assignment]
     named_guards: Tuple[str, ...] = ()
+    threshold_refs: Tuple[str, ...] = ()
+    threshold_guards: Mapping[str, Mapping[str, str]] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.fields_equal is None:
@@ -618,6 +725,8 @@ class BeforeChecksSpec:
             object.__setattr__(self, "fields_in", {})
         if self.numeric_bounds is None:
             object.__setattr__(self, "numeric_bounds", {})
+        if self.threshold_guards is None:
+            object.__setattr__(self, "threshold_guards", {})
 
 
 @dataclass(frozen=True)
@@ -677,6 +786,12 @@ class FsmSpec:
     transition_table: Mapping[Tuple[str, str], TransitionSpec]
     spec_sha256: str
     source: str
+    threshold_refs: Mapping[str, ThresholdRefSpec] = None  # type: ignore[assignment]
+    ordered_boundaries: Tuple[Tuple[str, ...], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.threshold_refs is None:
+            object.__setattr__(self, "threshold_refs", {})
 
     def to_index_dict(self, rel_path: str) -> Dict[str, Any]:
         entry: Dict[str, Any] = {
@@ -701,6 +816,15 @@ class FsmSpec:
                 crc["air_gap_safe"] = self.cross_repo_contract.air_gap_safe
             if crc:
                 entry["cross_repo_contract"] = crc
+        if self.threshold_refs:
+            entry["threshold_refs"] = {
+                k: self.threshold_refs[k].to_dict() for k in sorted(self.threshold_refs)
+            }
+        if self.ordered_boundaries:
+            entry["ordered_boundaries"] = [list(chain) for chain in self.ordered_boundaries]
+        tr_thresholds = collect_transition_threshold_summary(self.transitions)
+        if tr_thresholds:
+            entry["transition_threshold_refs"] = tr_thresholds
         return entry
 
     def to_lock_entry(self, rel_path: str) -> Dict[str, str]:
@@ -720,7 +844,7 @@ def _is_scalar(val: Any) -> bool:
 
 
 def _is_finite_number(val: Any) -> bool:
-    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+    return is_finite_real_number(val)
 
 
 def _strict_scalar_equal(a: Any, b: Any) -> bool:
@@ -848,6 +972,17 @@ def _validate_before_checks(raw: Any, *, ctx: str) -> BeforeChecksSpec:
                 exclusive_max=hi_exc,
             )
 
+    threshold_refs = (
+        _req_nonempty_str_list(raw["threshold_refs"], ctx=f"{ctx}.before_checks.threshold_refs")
+        if "threshold_refs" in raw
+        else ()
+    )
+    threshold_guards = (
+        validate_before_threshold_guards(raw["threshold_guards"], ctx=f"{ctx}.before_checks")
+        if "threshold_guards" in raw
+        else {}
+    )
+
     return BeforeChecksSpec(
         actor_role_in=actor_role_in,
         fields_non_empty=fields_non_empty,
@@ -855,6 +990,8 @@ def _validate_before_checks(raw: Any, *, ctx: str) -> BeforeChecksSpec:
         fields_in=fields_in,
         numeric_bounds=numeric_bounds,
         named_guards=named_guards,
+        threshold_refs=threshold_refs,
+        threshold_guards=threshold_guards,
     )
 
 
@@ -1193,6 +1330,17 @@ def validate_fsm_spec(
             air_gap_safe=air_gap_safe,
         )
 
+    threshold_refs = (
+        validate_threshold_refs(data["threshold_refs"], ctx=source) if "threshold_refs" in data else {}
+    )
+    ordered_boundaries = (
+        validate_ordered_boundaries(data["ordered_boundaries"], threshold_refs, ctx=source)
+        if "ordered_boundaries" in data
+        else ()
+    )
+
+    validate_all_transition_threshold_references(transitions, threshold_refs, source=source)
+
     if raw_sha256 is not None:
         spec_sha = raw_sha256
     else:
@@ -1212,6 +1360,8 @@ def validate_fsm_spec(
         transition_table=best_by_edge,
         spec_sha256=spec_sha,
         source=source,
+        threshold_refs=threshold_refs,
+        ordered_boundaries=ordered_boundaries,
     )
 
 
@@ -1292,6 +1442,7 @@ class DeclarativeStateMachine:
         initial_context: Optional[Mapping[str, Any]] = None,
         guards: Optional[Mapping[str, Callable[..., Any]]] = None,
         invariants: Optional[Mapping[str, Callable[..., Any]]] = None,
+        thresholds: Optional[Mapping[str, Any]] = None,
         max_history: int = 256,
     ) -> None:
         if isinstance(spec, FsmSpec):
@@ -1315,6 +1466,11 @@ class DeclarativeStateMachine:
         self._context: Dict[str, Any] = copy.deepcopy(dict(initial_context)) if initial_context else {}
         self._guards: Dict[str, Callable[..., Any]] = dict(guards) if guards else {}
         self._invariants: Dict[str, Callable[..., Any]] = dict(invariants) if invariants else {}
+        self._thresholds: Dict[str, Any] = copy.deepcopy(dict(thresholds)) if thresholds else {}
+        if self._thresholds:
+            t_errs = validate_runtime_thresholds(self._thresholds, fsm.ordered_boundaries)
+            if t_errs:
+                raise ValueError(f"FSM {fsm.id!r} invalid thresholds: " + "; ".join(t_errs))
         self._max_history: int = max_history
         self._transition_seq: int = 0
         self._history: List[TransitionRecord] = []
@@ -1426,6 +1582,22 @@ class DeclarativeStateMachine:
                 failures.append(
                     f"numeric_bounds failed: {field_name!r}={fval} >= exclusive_max {bspec.exclusive_max}"
                 )
+
+        if checks.threshold_guards or (
+            isinstance(candidate_ctx.get("thresholds"), Mapping) and self._spec.ordered_boundaries
+        ):
+            eff_thresholds: Dict[str, Any] = dict(self._thresholds)
+            ctx_thresholds = candidate_ctx.get("thresholds")
+            if isinstance(ctx_thresholds, Mapping):
+                eff_thresholds.update(ctx_thresholds)
+            failures.extend(
+                evaluate_threshold_guards(
+                    checks.threshold_guards,
+                    candidate_ctx=candidate_ctx,
+                    thresholds=eff_thresholds,
+                    ordered_boundaries=self._spec.ordered_boundaries,
+                )
+            )
 
         for gname in checks.named_guards:
             fn = self._guards.get(gname)
@@ -1921,46 +2093,10 @@ def audit_machines_and_locks(
     return machines, errors
 
 
-def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="sdid machines",
-        description="Validate declarative YAML state machine specs (`spec/machines/*.fsm.yaml`) and SHA-256 locks.",
-    )
-    parser.add_argument("--repo-root", type=str, default=".", help="Repository root directory")
-    parser.add_argument("--spec-dir", type=str, default=None, help="Spec directory relative to --repo-root")
-    parser.add_argument("--config", type=str, default=None, help="Explicit SDID/rule0 config JSON path")
-    parser.add_argument("--check", action="store_true", help="Validate all spec/machines/*.fsm.yaml specs and locks")
-    parser.add_argument("--json", action="store_true", help="Emit deterministic JSON output")
-    return parser
-
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = _build_cli_parser()
-    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
-    if not args.check:
-        parser.error("Specify --check to validate spec/machines/*.fsm.yaml")
+    from sdid._spec_machines_product import run_machines_cli
 
-    root = Path(args.repo_root).resolve()
-    cfg: ProjectConfig = load_config(root, config_path=Path(args.config) if args.config else None)
-    eff_spec_dir = args.spec_dir if args.spec_dir is not None else cfg.spec.spec_dir
-    machines, errors = audit_machines_and_locks(root, cfg, spec_dir=eff_spec_dir)
-
-    ok = not errors
-    payload = {
-        "ok": ok,
-        "count": len(machines),
-        "machines": {k: machines[k] for k in sorted(machines)},
-        "errors": errors,
-    }
-    if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False))
-    else:
-        if ok:
-            print(f"OK: {len(machines)} declarative state machine(s) validated in {eff_spec_dir}/machines")
-        else:
-            for err in errors:
-                print(f"SPEC VIOLATION: {err}")
-    return 0 if ok else 1
+    return run_machines_cli(argv)
 
 
 if __name__ == "__main__":
