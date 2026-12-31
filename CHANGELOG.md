@@ -2,6 +2,22 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.17.0 (2026-12-31)
+
+Minor feature release extending declarative YAML state machines with SI-typed symbolic thresholds (`#112`) and cross-FSM product verification (`#111`), and adding pure-stdlib Rust (`*.rs`) polyglot behavior-token coverage and `use` import boundary guards (`#114`, PR #115).
+
+### Added
+- **SI `threshold_refs`, `--check-si-units`, and `--check-product` Verification (`sdid/machines.py`, `sdid/cli.py`, `tests/test_machines_thresholds_and_product.py` — `#111`, `#112`):**
+  - Added SI-typed symbolic `threshold_refs:` / `ordered_boundaries:` validation (`--check-si-units`, `[SpecMachineSIUnit]`) and declarative cross-FSM product verification (`--check-product`, `[SpecMachineProductViolation]`, `[SpecMachineProductDeadlock]`).
+- **Rust (`*.rs`) Polyglot Behavior-Token Coverage & Module Import Guards (`sdid/_spec_rust.py`, `sdid/_spec_contracts.py`, `sdid/_spec_analysis.py`, `spec/capabilities/CAP-002.md`, `tests/test_rust_polyglot_parity.py` — `#114`, PR #115):**
+  - Added pure-stdlib `strip_rust_comments_and_literals()` (preserving lifetimes `'a`/`'static` while masking line/nested block comments, strings, raw strings `r#"..."#`, and char literals) and `strip_rust_cfg_test_blocks()`.
+  - Added `extract_rust_public_symbols()` for top-level `pub const`, `pub static`, `pub enum` (type + variants), and `pub fn` tokens wired into `[BehaviorCoverageUndocumented]` auditing.
+  - Added `audit_rust_graph_imports()` enforcing `system_graph.json` `forbidden_deps` and `depends_on` across Rust `use` trees (`crate::`, `self::`, `super::`, and workspace `Cargo.toml` crates) with `// rule0-ok:` support.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.16.0` → `0.17.0`):** Zero breaking CLI, schema, or config changes for non-Rust repositories. Repositories with `*.rs` files mapped in `system_graph.json` `module_globs` now receive automatic behavior-token and `use` import boundary verification.
+- **Recommended companion trio:** `pip install -U "rule0==2.7.0" "rule0-sdid==0.17.0" "rule0-poweruser==0.3.0"`.
+
 ## 0.16.0 (2026-12-30)
 
 Minor feature & fail-closed default release driven by empirical findings from the 3-arm Rule 0 enforcement ablation study: enforcing compiled index freshness by default on `sdid spec --check` (`#107`), surfacing declared contract symbols, error-code constants, schema enums, and polyglot parity mirrors in `sdid spec --context-for` (`#108`), aligning `Rule0Plugin` pre-edit context enforcement with `rule0 v2.5.0`, and pre-release cold-audit hardening (PR #109, PR #110).
