@@ -1352,7 +1352,7 @@ def audit_contract_behavior_coverage(
                     contract_nodes.setdefault(c_key, set()).add(owner)
 
         skip_dirs = set(cfg.rule0.skip_dirs)
-        py_files: List[Tuple[str, Path]] = []
+        src_files: List[Tuple[str, Path]] = []
         for raw_dir in cfg.rule0.strict_src_dirs:
             base = (root / raw_dir).resolve()
             if not base.is_dir():
@@ -1361,24 +1361,33 @@ def audit_contract_behavior_coverage(
                 cur = Path(dp)
                 dnames[:] = sorted(d for d in dnames if d not in skip_dirs and not _is_symlink_or_junction_contract(cur / d))
                 for fn in sorted(fnames):
-                    if not fn.endswith(".py") or fn == "__init__.py":
+                    is_py = fn.endswith(".py") and fn != "__init__.py"
+                    is_rs = fn.endswith(".rs")
+                    if not (is_py or is_rs):
                         continue
                     fp = cur / fn
                     if _is_symlink_or_junction_contract(fp) or not fp.is_file():
                         continue
                     try:
-                        py_files.append((fp.resolve().relative_to(root).as_posix(), fp.resolve()))
+                        src_files.append((fp.resolve().relative_to(root).as_posix(), fp.resolve()))
                     except ValueError:
                         continue
+
+        from sdid._spec_rust import extract_rust_public_symbols
 
         for c_rel, nids in sorted(contract_nodes.items()):
             syms: List[str] = []
             seen_s: Set[str] = set()
             for nid in sorted(nids):
                 globs = tuple(nodes_by_id[nid].get("module_globs") or ())
-                for rel_py, abs_py in py_files:
-                    if any(match_module_glob(rel_py, g) for g in globs):
-                        for sym in _extract_python_public_symbols(abs_py):
+                for rel_src, abs_src in src_files:
+                    if any(match_module_glob(rel_src, g) for g in globs):
+                        extracted = (
+                            extract_rust_public_symbols(abs_src)
+                            if rel_src.endswith(".rs")
+                            else _extract_python_public_symbols(abs_src)
+                        )
+                        for sym in extracted:
                             if sym not in seen_s:
                                 seen_s.add(sym)
                                 syms.append(sym)
