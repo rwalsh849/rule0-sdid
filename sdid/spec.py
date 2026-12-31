@@ -1682,7 +1682,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from sdid._spec_context_surfaces import should_auto_check_index_fresh
     auto_check_index_fresh = should_auto_check_index_fresh(
         root, eff_spec_dir=eff_spec_dir, default_spec_dir=cfg.spec.spec_dir,
-        check_flag=bool(args.check), explicit_check_index_fresh=bool(args.check_index_fresh),
+        check_flag=bool(args.check), spec_check_ok=(exit_code == 0),
+        explicit_check_index_fresh=bool(args.check_index_fresh),
         no_check_index_fresh=bool(args.no_check_index_fresh), compile_index_flag=bool(args.compile_index),
         resolve_inside_root_fn=resolve_inside_root,
     )

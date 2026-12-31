@@ -181,6 +181,15 @@ class TestDefaultIndexFreshAndContextSurfaces(unittest.TestCase):
                     spec_main(["--repo-root", str(root), "--check-index-fresh", "--no-check-index-fresh"])
             self.assertEqual(cm.exception.code, 2)
 
+            # Escaping --spec-dir must fail cleanly with JSON/exit 1 (no unhandled SpecGuardError traceback, P1 cold audit)
+            out_esc = io.StringIO()
+            with contextlib.redirect_stdout(out_esc):
+                rc_esc = spec_main(["--repo-root", str(root), "--spec-dir", "../outside", "--check", "--json", "--no-cache"])
+            self.assertEqual(rc_esc, 1)
+            esc_payload = json.loads(out_esc.getvalue())
+            self.assertFalse(esc_payload["check"]["ok"])
+            self.assertNotIn("check_index_fresh", esc_payload)
+
     def test_context_for_surfaces_contract_symbols_error_codes_enums_and_polyglot_mirrors(self) -> None:
         """#108: `--context-for` surfaces pinned symbols, error codes, schema enums, and polyglot parity mirrors."""
         with tempfile.TemporaryDirectory() as td:
@@ -217,6 +226,11 @@ class TestDefaultIndexFreshAndContextSurfaces(unittest.TestCase):
             # Matching #375: plugin pre-edit enforcement auto-activates when system_graph.json exists
             cfg = ProjectConfig()
             self.assertTrue(_is_pre_edit_context_enforced(cfg, repo_root=root))
+
+            # Escaping spec_dir must fail closed to False (P1 cold audit)
+            from dataclasses import replace
+            cfg_esc = replace(cfg, spec=replace(cfg.spec, spec_dir="../outside"))
+            self.assertFalse(_is_pre_edit_context_enforced(cfg_esc, repo_root=root))
 
 
 if __name__ == "__main__":
