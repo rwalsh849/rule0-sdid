@@ -667,8 +667,19 @@ def _is_pre_edit_context_enforced(config: ProjectConfig, *, repo_root: Optional[
         return True
     if repo_root is not None:
         spec_rel = str(getattr(config.spec, "spec_dir", "spec") or "spec").strip() or "spec"
-        graph_path = Path(repo_root).resolve() / spec_rel / "architecture" / "system_graph.json"
-        if graph_path.is_file():
+        spec_rel_path = Path(spec_rel)
+        if spec_rel_path.is_absolute() or ".." in spec_rel_path.parts:
+            return False
+        root_res = Path(repo_root).resolve()
+        spec_cand = root_res / spec_rel_path
+        graph_cand = spec_cand / "architecture" / "system_graph.json"
+        if _is_symlink_or_junction_path(spec_cand) or _is_symlink_or_junction_path(spec_cand / "architecture") or _is_symlink_or_junction_path(graph_cand):
+            return False
+        try:
+            graph_res = graph_cand.resolve()
+        except OSError:
+            return False
+        if graph_res.is_relative_to(root_res) and graph_res.is_file():
             return True
     return False
 

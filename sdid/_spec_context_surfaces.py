@@ -40,20 +40,24 @@ def should_auto_check_index_fresh(
     eff_spec_dir: Optional[str],
     default_spec_dir: str,
     check_flag: bool,
+    spec_check_ok: bool = True,
     explicit_check_index_fresh: bool,
     no_check_index_fresh: bool,
     compile_index_flag: bool,
     resolve_inside_root_fn: Callable[..., Path],
 ) -> bool:
     """Return True when `sdid spec --check` should verify compiled index freshness automatically (#107)."""
-    if not check_flag or explicit_check_index_fresh or no_check_index_fresh or compile_index_flag:
+    if not check_flag or not spec_check_ok or explicit_check_index_fresh or no_check_index_fresh or compile_index_flag:
         return False
-    spec_path = resolve_inside_root_fn(
-        eff_spec_dir if eff_spec_dir is not None else default_spec_dir,
-        root,
-        field="spec_dir",
-        source="cli",
-    )
+    try:
+        spec_path = resolve_inside_root_fn(
+            eff_spec_dir if eff_spec_dir is not None else default_spec_dir,
+            root,
+            field="spec_dir",
+            source="cli",
+        )
+    except SpecGuardError:
+        return False
     return (spec_path / "spec_graph.json").is_file() or (spec_path / "SPEC_INDEX.md").is_file()
 
 
