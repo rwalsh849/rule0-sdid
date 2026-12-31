@@ -956,6 +956,13 @@ def _resolve_context_target_path(raw_target: str, root: Path) -> str:
 
 
 
+from sdid._spec_context_surfaces import (
+    extract_contract_surfaces as _extract_contract_surfaces_impl,
+    extract_polyglot_parity_mirrors as _extract_polyglot_parity_mirrors,
+    render_context_surfaces_and_mirrors_markdown as _render_context_surfaces_and_mirrors_markdown,
+)
+
+
 def build_spec_context_from_validated(
     root: Path,
     targets: Sequence[str],
@@ -1216,9 +1223,18 @@ def build_spec_context_from_validated(
             for cas in br.get("anti_specs") or ():
                 anti_specs.append({"decision_id": br.get("id", c_rel), "anti_spec": str(cas)})
 
+    matched_node_objs = [dict(nodes[nid]) for nid in sorted(matched_node_ids)]
+    contract_surfaces = _extract_contract_surfaces_impl(
+        root,
+        sorted(matched_contract_paths),
+        sorted(matched_schema_paths),
+        resolve_inside_root_fn=resolve_inside_root,
+    )
+    parity_mirrors = _extract_polyglot_parity_mirrors(matched_node_objs)
+
     ctx_payload: Dict[str, Any] = {
         "ok": True, "errors": [], "spec_dir": validated["spec_dir"], "targets": resolved_targets,
-        "nodes": [dict(nodes[nid]) for nid in sorted(matched_node_ids)],
+        "nodes": matched_node_objs,
         "neighbors": {
             "depends_on": [_compact_node_summary(nodes[nid]) for nid in sorted(depends_on_ids)],
             "dependent_nodes": [_compact_node_summary(nodes[nid]) for nid in sorted(dependent_ids)],
@@ -1233,6 +1249,10 @@ def build_spec_context_from_validated(
         ctx_payload["evals"] = eval_list
     if contract_details:
         ctx_payload["contract_blast_radius"] = contract_details
+    if contract_surfaces:
+        ctx_payload["contract_surfaces"] = contract_surfaces
+    if parity_mirrors:
+        ctx_payload["parity_mirrors"] = parity_mirrors
     inherited_bases = build_inherited_context_entries(validated)
     if inherited_bases:
         ctx_payload["inherited_bases"] = inherited_bases
@@ -1407,6 +1427,7 @@ def _render_context_markdown_pass(
             else:
                 lines.append(f"- Contract `{ctr}`")
 
+    lines.extend(_render_context_surfaces_and_mirrors_markdown(ctx, trim_non_invariants=trim_non_invariants))
     lines.extend(render_inherited_context_markdown(ctx.get("inherited_bases") or ()))
 
     if compact_decisions or trim_non_invariants:
