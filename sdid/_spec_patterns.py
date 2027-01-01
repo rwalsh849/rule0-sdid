@@ -13,6 +13,18 @@ import re
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from sdid._spec_pattern_catalog_extended import (
+    ALL_BUILTIN_PATTERN_LANGUAGES,
+    EXTENDED_BUILTIN_PATTERN_CATALOG,
+    VALID_NORVIG_DISSOLUTION_TAGS as VALID_NORVIG_DISSOLUTION_TAGS,
+    make_clean_room_provenance,
+)
+from sdid._spec_pattern_provenance import (
+    PROVENANCE_ALLOWED_KEYS as PROVENANCE_ALLOWED_KEYS,
+    scan_text_for_encumbrance_markers,
+    validate_pattern_provenance as validate_pattern_provenance,
+    verify_pattern_catalog_provenance as verify_pattern_catalog_provenance,
+)
 from sdid._spec_pending import GIT_EMPTY_TREE_SHAS
 from sdid._spec_rust import strip_rust_comments_and_literals
 from sdid._spec_yaml import (
@@ -37,7 +49,6 @@ VALID_REALIZATION_STATUSES: frozenset[str] = frozenset(
 REALIZATION_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"status", "guidance", "idiom", "stdlib_primitives", "linter_rules"}
 )
-PROVENANCE_ALLOWED_KEYS: frozenset[str] = frozenset({"license", "sources"})
 
 PATTERN_CARD_STRUCTURED_MAPPING_KEYS: Tuple[str, ...] = ("provenance",)
 PATTERN_CARD_NESTED_MAPPING_KEYS: Tuple[str, ...] = ("realizations",)
@@ -68,11 +79,7 @@ _LANGUAGE_DISPLAY_NAMES: Mapping[str, str] = {
     "gdscript": "GDScript",
 }
 
-_ALL_BUILTIN_LANGUAGES: List[str] = ["python", "rust", "typescript", "cpp", "gdscript"]
-_BUILTIN_PROVENANCE: Dict[str, Any] = {
-    "license": "Apache-2.0",
-    "sources": ["Clean-room SDID catalog (rwalsh849/rule0-sdid)"],
-}
+_ALL_BUILTIN_LANGUAGES: List[str] = list(ALL_BUILTIN_PATTERN_LANGUAGES)
 
 PATTERN_CARD_REQUIRED_KEYS: Tuple[str, ...] = (
     "id",
@@ -89,13 +96,14 @@ PATTERN_CARD_ALLOWED_KEYS: frozenset[str] = frozenset(
         "python_idiom",
         "rust_idiom",
         "choke_point_guidance",
-        # Tier A: Language-Independent Intent Card (#125)
+        # Tier A: Language-Independent Intent Card (#125, #126)
         "category",
         "intent",
         "problem_force",
         "invariant_contract",
         "structural_smells",
         "when_not_to_use",
+        "norvig_dissolution",
         "provenance",
         # Tier B: Per-Language Realization Map (#125)
         "realizations",
@@ -133,7 +141,12 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "Every privileged or fragile call routes through one audited gateway module/helper; direct raw calls outside the gateway fail fast in static lint or AST checks.",
         "structural_smells": ["scattered-raw-io", "bespoke-cfg-verifier", "choke-point-bypass"],
         "when_not_to_use": "Small single-file scripts or isolated utilities with fewer than 3 callsites and no security or safety boundary to enforce.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://docs.python.org/3/library/ast.html",
+                "https://rust-lang.github.io/rust-clippy/master/",
+            ]
+        ),
         "python_idiom": "Expose one audited helper (e.g., `safe_read_proc()`) and ban raw `open()`/`subprocess` calls outside it via a shallow `ast.Call` check instead of a bespoke CFG/dataflow verifier.",
         "rust_idiom": "Confine raw `std::fs`/`std::process` access to one `pub(crate)` gateway module and ban raw methods elsewhere via `clippy.toml` (`disallowed-methods` / `disallowed-types`) + narrow token check.",
         "realizations": {
@@ -195,7 +208,13 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "Domain snapshots are constructed exclusively through a validated factory/constructor rejecting non-finite numbers, invalid types, and out-of-range fields upfront, and expose immutable fields afterward.",
         "structural_smells": ["primitive-obsession", "repeated-isfinite-checks", "raw-dict-passing"],
         "when_not_to_use": "Ephemeral local tuples inside a single private helper that never cross a module, thread, or serialization boundary.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://peps.python.org/pep-0557/",
+                "https://docs.python.org/3/library/dataclasses.html",
+                "https://rust-lang.github.io/api-guidelines/type-safety.html",
+            ]
+        ),
         "python_idiom": "Use `@dataclass(frozen=True)` (or inherit a canonical `BaseSnapshotDto`) with `__post_init__` enforcing `not isinstance(v, bool)` and `math.isfinite(v)`.",
         "rust_idiom": "Use validated newtypes (`FiniteF64`) and `TryFrom<RawSnapshot>` with `#[serde(try_from = \"RawSnapshot\")]` enforcing `.is_finite()` and range bounds.",
         "realizations": {
@@ -256,7 +275,12 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "Preconditions are validated before mutation; state and outbound intent commit atomically with a deterministic idempotency key; post-commit cleanup failures never roll back committed watermarks.",
         "structural_smells": ["non-atomic-file-write", "dual-write-without-outbox", "missing-idempotency-key"],
         "when_not_to_use": "Purely in-memory computations or ephemeral scratch outputs that can be regenerated cheaply without external delivery guarantees.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://docs.python.org/3/library/sqlite3.html",
+                "https://docs.python.org/3/library/os.html",
+            ]
+        ),
         "python_idiom": "Validate inputs before writes, commit via single SQLite transaction or atomic sibling temp-file + `os.replace()`, and key retries by deterministic `idempotency_key`.",
         "rust_idiom": "Use typed `IdempotencyKey` newtype, SQLite/WAL transaction or temp-file + `fs::rename` atomic commit, and explicit retry state enum.",
         "realizations": {
@@ -319,7 +343,12 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "Domain logic depends only on a minimal port interface; concrete adapters are selected via explicit configuration and unknown backend identifiers fail closed.",
         "structural_smells": ["silent-auto-fallback", "sdk-leak-in-domain", "sprawling-backend-if-chain"],
         "when_not_to_use": "Single-implementation codepaths with no second backend, test double, or hardware abstraction requirement.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://peps.python.org/pep-0544/",
+                "https://rust-lang.github.io/api-guidelines/flexibility.html",
+            ]
+        ),
         "python_idiom": "Define a `typing.Protocol` or `abc.ABC` port and register concrete adapters in a typed map; fail closed on unknown backend names.",
         "rust_idiom": "Define a small `pub trait` port (or closed `enum Backend` for static dispatch) and fail closed with `Result<_, BackendError>` on unknown variants.",
         "realizations": {
@@ -380,7 +409,12 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "Max byte length, nesting depth, and token counts are enforced before or during single-pass parsing; malformed, ambiguous, or trailing-byte inputs fail closed with typed errors.",
         "structural_smells": ["unbounded-recursion", "dollar-anchor-newline-bug", "best-effort-regex-scrub"],
         "when_not_to_use": "Standard interchange formats (JSON, CSV, URLs) where a hardened standard-library parser already exists with strict validation hooks.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://swehb.nasa.gov/",
+                "https://csrc.nist.gov/pubs/sp/800/160/v2/r1/final",
+            ]
+        ),
         "python_idiom": "Use an explicit single-pass tokenizer/scanner with `max_bytes`/`max_depth` caps and anchor full-string patterns with `\\Z` (never `$` allowing trailing `\\n`).",
         "rust_idiom": "Parse over bounded `&[u8]`/`&str` slices using `checked_add`/`checked_sub`, explicit `MAX_DEPTH`/`MAX_FRAME_BYTES` constants, and typed `ParseError`.",
         "realizations": {
@@ -442,7 +476,12 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "Every queue or buffer enforces a finite capacity cap with an explicit, observable overflow policy (reject, finite timeout, or drop with monotonic telemetry counter).",
         "structural_smells": ["unbounded-queue", "silent-item-drop", "blocking-without-timeout"],
         "when_not_to_use": "Finite batch collections whose upper bound is already statically guaranteed by input size limits at ingress.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://docs.python.org/3/library/collections.html",
+                "https://docs.python.org/3/library/queue.html",
+            ]
+        ),
         "python_idiom": "Use `collections.deque(maxlen=cap)` or `queue.Queue(maxsize=cap)` with explicit finite `timeout=` and observable drop/full counters.",
         "rust_idiom": "Use bounded `std::sync::mpsc::sync_channel(cap)` / `VecDeque::with_capacity(cap)` with explicit `try_push` returning `Err(Full)` rather than unbounded `Vec::push`.",
         "realizations": {
@@ -503,7 +542,12 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "Legal states, events, and transitions are enumerated in one exhaustive table or enum match (or `spec/machines/*.fsm.yaml`); every undeclared `(state, event)` pair fails closed.",
         "structural_smells": ["boolean-flag-soup", "wildcard-state-transition", "implicit-lifecycle-state"],
         "when_not_to_use": "Simple two-state boolean toggles (e.g., enabled/disabled) with no event-driven transition guards or lifecycle invariants.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://docs.python.org/3/library/enum.html",
+                "https://rust-lang.github.io/api-guidelines/type-safety.html",
+            ]
+        ),
         "python_idiom": "Encode transitions as an immutable `(State, Event) -> State` table (or `spec/machines/*.fsm.yaml`) instead of nested `if/elif` flag webs.",
         "rust_idiom": "Use an exhaustive `match (state, event)` over explicit enums (no `_ =>` wildcard swallowing new states) or typestate wrappers.",
         "realizations": {
@@ -565,7 +609,12 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "invariant_contract": "External inputs are validated, normalized, and range-checked once at ingress into typed structures; downstream modules consume typed config and forbid raw env/wire reads.",
         "structural_smells": ["scattered-getenv", "bool-as-int-coercion", "duplicated-boundary-validation"],
         "when_not_to_use": "Internal pure functions whose callers already pass validated domain types from the same trusted boundary.",
-        "provenance": copy.deepcopy(_BUILTIN_PROVENANCE),
+        "provenance": make_clean_room_provenance(
+            [
+                "https://docs.python.org/3/library/dataclasses.html",
+                "https://rust-lang.github.io/api-guidelines/type-safety.html",
+            ]
+        ),
         "python_idiom": "Convert untrusted JSON/env inputs into frozen dataclasses with explicit `require_*` helpers rejecting `bool`-as-`int`, `NaN`/`Inf`, and unknown keys.",
         "rust_idiom": "Deserialize into `RawConfig`, convert once via `TryFrom<RawConfig> for Config`, and forbid raw stringly-typed config access downstream.",
         "realizations": {
@@ -605,6 +654,7 @@ BUILTIN_PATTERN_CATALOG: Dict[str, Dict[str, Any]] = {
         "source": "builtin",
     },
 }
+BUILTIN_PATTERN_CATALOG.update(copy.deepcopy(EXTENDED_BUILTIN_PATTERN_CATALOG))
 
 _RUST_SERDE_DERIVE_RE = re.compile(r"#\s*\[\s*derive\s*\([^)]*(?:Serialize|Deserialize)[^)]*\)\s*\]")
 _RUST_FLOAT_FIELD_RE = re.compile(r":\s*(?:Option\s*<\s*)?f(?:32|64)\b")
@@ -658,12 +708,20 @@ def _validate_provenance(raw: Any, *, source: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     if "license" in raw:
         out["license"] = require_nonempty_str(raw["license"], field="provenance.license", source=source)
+    if "authorship" in raw:
+        out["authorship"] = require_nonempty_str(raw["authorship"], field="provenance.authorship", source=source)
     if "sources" in raw:
         out["sources"] = require_str_list(
             raw["sources"], field="provenance.sources", source=source, allow_empty=False
         )
-    if not out:
-        raise SpecGuardError(f"{source}: Field 'provenance' must declare 'license' and/or 'sources'")
+    if "references" in raw:
+        out["references"] = require_str_list(
+            raw["references"], field="provenance.references", source=source, allow_empty=True
+        )
+    if not any(out.get(k) for k in ("license", "sources", "authorship", "references")):
+        raise SpecGuardError(
+            f"{source}: Field 'provenance' must declare at least one of 'license', 'authorship', 'sources', or non-empty 'references'"
+        )
     return out
 
 
@@ -813,6 +871,24 @@ def validate_pattern_card(
         normalized["structural_smells"] = require_str_list(
             raw_card["structural_smells"], field="structural_smells", source=source, allow_empty=True
         )
+    if "norvig_dissolution" in raw_card:
+        tags = list(
+            dict.fromkeys(
+                require_str_list(
+                    raw_card["norvig_dissolution"],
+                    field="norvig_dissolution",
+                    source=source,
+                    allow_empty=False,
+                )
+            )
+        )
+        bad_tags = [t for t in tags if t not in VALID_NORVIG_DISSOLUTION_TAGS]
+        if bad_tags:
+            raise SpecGuardError(
+                f"{source}: invalid norvig_dissolution tag(s) {bad_tags}; "
+                f"allowed={sorted(VALID_NORVIG_DISSOLUTION_TAGS)}"
+            )
+        normalized["norvig_dissolution"] = tags
     if "path_globs" in raw_card:
         normalized["path_globs"] = require_str_list(
             raw_card["path_globs"], field="path_globs", source=source, allow_empty=True
@@ -849,6 +925,15 @@ def validate_pattern_card(
     if allow_source_meta and "source" in raw_card:
         normalized["source"] = require_nonempty_str(raw_card["source"], field="source", source=source)
 
+    is_builtin = allow_source_meta and normalized.get("source") == "builtin"
+    prov_errors = validate_pattern_provenance(
+        normalized,
+        source=source,
+        require_clean_room=is_builtin,
+    )
+    if prov_errors:
+        raise SpecGuardError("; ".join(prov_errors))
+
     return normalized
 
 
@@ -872,6 +957,7 @@ def load_pattern_catalog(
         errors.append(f"[Patterns] {exc}")
         return catalog
     if not resolved_dir.is_dir():
+        errors.append(f"[Patterns] {spec_rel}/patterns must be a directory")
         return catalog
 
     seen_repo_ids: Set[str] = set()
@@ -888,6 +974,12 @@ def load_pattern_catalog(
                 nested_structured_mapping_keys=PATTERN_CARD_NESTED_MAPPING_KEYS,
             )
             validated_card = validate_pattern_card(parsed.frontmatter, source=rel_pf)
+            body_hits = scan_text_for_encumbrance_markers(parsed.body)
+            if body_hits:
+                raise SpecGuardError(
+                    f"[PatternProvenance] {rel_pf}: Forbidden encumbrance/copied-source marker(s) "
+                    f"{body_hits} in Markdown body"
+                )
         except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
             errors.append(f"[Patterns] {exc}")
             continue
@@ -909,6 +1001,8 @@ def load_pattern_catalog(
                 if key in ("path_globs", "realizations", "languages"):
                     continue
                 merged[key] = copy.deepcopy(val)
+            if "provenance" not in fm:
+                merged.pop("provenance", None)
 
             if validated_card.get("path_globs"):
                 merged["path_globs"] = list(validated_card["path_globs"])
@@ -1192,6 +1286,8 @@ def match_patterns_for_context(
                 item[tier_a_key] = card[tier_a_key]
         if card.get("structural_smells"):
             item["structural_smells"] = list(card["structural_smells"])
+        if card.get("norvig_dissolution"):
+            item["norvig_dissolution"] = list(card["norvig_dissolution"])
         if isinstance(card.get("provenance"), Mapping):
             item["provenance"] = copy.deepcopy(dict(card["provenance"]))
         if "python" in eff_langs and card.get("python_idiom"):
@@ -1422,6 +1518,10 @@ def render_patterns_and_bases_context_markdown(
                 if smells:
                     smell_txt = ", ".join(f"`{s}`" for s in smells)
                     lines.append(f"  - **Structural Smells:** {smell_txt}")
+                norvig = pat.get("norvig_dissolution") or ()
+                if norvig:
+                    norvig_txt = ", ".join(f"`{t}`" for t in norvig)
+                    lines.append(f"  - **Norvig Dissolution:** {norvig_txt}")
                 rendered_langs: Set[str] = set()
                 reals = pat.get("realizations")
                 if isinstance(reals, Mapping) and reals:

@@ -133,6 +133,8 @@
       "negative_verification_tests": [
         "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_requires_fp_error_audit_fail_closed_and_holdout_leak_guard",
         "tests/test_bare_issue_refs_and_amendment_rationale.py::TestBareIssueRefsAndAmendmentRationale::test_amendment_rationale_diff_guard_with_check_accepted_amendments",
+        "tests/test_cleanroom_pattern_catalog_126.py::TestCleanRoomPatternCatalogAndProvenance::test_negative_cold_audit_url_unicode_body_and_cli_hardening_fail_closed",
+        "tests/test_cleanroom_pattern_catalog_126.py::TestCleanRoomPatternCatalogAndProvenance::test_negative_provenance_encumbrance_and_url_evasion_fail_closed",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_auto_by_metric_weak_grounding_and_below_goal_acceptance_fail_closed",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_design_maturity_flags_estimate_and_datasheet_without_empirical_refs",
         "tests/test_design_first_qa_spec_gaps.py::TestDesignFirstQaAndSpecGaps::test_negative_config_cli_symlink_and_privacy_scrubbing_fail_closed",
@@ -180,6 +182,7 @@
         "rwalsh849/rule0-sdid#120",
         "rwalsh849/rule0-sdid#121",
         "rwalsh849/rule0-sdid#125",
+        "rwalsh849/rule0-sdid#126",
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
@@ -213,6 +216,8 @@
         "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_numeric_ratchet_burndown_and_empty_suppression",
         "tests/test_advise_burndown_and_ml_gates.py::TestSdidAdviseBurndownAndMlGates::test_unmapped_sibling_modules_and_wildcard_suppression",
         "tests/test_bare_issue_refs_and_amendment_rationale.py::TestBareIssueRefsAndAmendmentRationale::test_bare_issue_ref_default_off_warn_error_and_exclusions",
+        "tests/test_cleanroom_pattern_catalog_126.py::TestCleanRoomPatternCatalogAndProvenance::test_builtin_cleanroom_catalog_coverage_categories_norvig_and_provenance",
+        "tests/test_cleanroom_pattern_catalog_126.py::TestCleanRoomPatternCatalogAndProvenance::test_context_for_and_cli_check_pattern_provenance_end_to_end",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_eval_contract_goal_gap_staleness_and_design_maturity_end_to_end",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_import_only_probe_refactor_avoids_false_positive_distillation_goal_gap",
         "tests/test_design_development.py::TestTwinLoopDesignDevelopment::test_probe_dir_import_leak_guard_dual_profile",
@@ -402,7 +407,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 41,
+    "issue_count": 42,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -479,6 +484,12 @@
         "decisions": []
       },
       "rwalsh849/rule0-sdid#125": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#126": {
         "capabilities": [
           "CAP-002"
         ],
@@ -676,6 +687,7 @@
       "rwalsh849/rule0-sdid#120",
       "rwalsh849/rule0-sdid#121",
       "rwalsh849/rule0-sdid#125",
+      "rwalsh849/rule0-sdid#126",
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",

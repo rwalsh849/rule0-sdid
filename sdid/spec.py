@@ -83,7 +83,12 @@ from sdid._spec_numeric import (
     audit_schema_numeric_bounds_and_units,
     audit_spec_markdown_numeric_units,
 )
-from sdid._spec_pattern_ratchet import add_pattern_cli_args, apply_validate_spec_patterns, run_pattern_duplication_cli
+from sdid._spec_pattern_ratchet import (
+    add_pattern_cli_args,
+    apply_validate_spec_patterns,
+    has_pattern_cli_action,
+    run_pattern_duplication_cli,
+)
 from sdid._spec_scorecard import (
     build_sdid_scorecard,
     render_sdid_scorecard_markdown,
@@ -1352,7 +1357,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.diff_external_lock is not None, args.scorecard, args.audit_gaps, args.record_gap, args.ack_gaps,
         args.check_prose_code_ref_hygiene, args.check_leaf_doc_size, args.check_spec_links, args.check_bare_issue_refs,
         args.check_amendment_rationale, args.check_machines, _spec_spec.has_specialization_action(args),
-        args.audit_pattern_duplication, args.write_pattern_ratchet, args.check_pattern_ratchet,
+        has_pattern_cli_action(args),
     ]):
         parser.error(
             "Specify at least one action: --check, --hazards, --compile-index, --check-index-fresh, "

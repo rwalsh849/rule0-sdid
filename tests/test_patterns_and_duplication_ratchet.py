@@ -862,7 +862,7 @@ class TestPatternsBasesAndDuplicationRatchet(unittest.TestCase):
         ):
             self.assertIn(key, PATTERN_CARD_ALLOWED_KEYS)
 
-        self.assertEqual(len(BUILTIN_PATTERN_CATALOG), 8)
+        self.assertGreaterEqual(len(BUILTIN_PATTERN_CATALOG), 27)
         for pid, card in BUILTIN_PATTERN_CATALOG.items():
             validated = validate_pattern_card(card, source=f"builtin:{pid}", allow_source_meta=True)
             self.assertEqual(validated["id"], pid)

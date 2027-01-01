@@ -798,7 +798,7 @@ def check_pattern_ratchet(
 
 
 def add_pattern_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Register CLI flags for pattern duplication auditing and one-way ratchet enforcement (#120, #121)."""
+    """Register CLI flags for pattern duplication auditing, ratchet enforcement, and provenance checks (#120, #121, #126)."""
     parser.add_argument(
         "--audit-pattern-duplication",
         action="store_true",
@@ -821,6 +821,21 @@ def add_pattern_cli_args(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         help="Override path to the pattern ratchet JSON manifest (default: spec.pattern_ratchet_path or .agents/sdid_pattern_ratchet.json)",
     )
+    parser.add_argument(
+        "--check-pattern-provenance",
+        action="store_true",
+        help="Verify clean-room license provenance and zero-encumbrance compliance across built-in and repo pattern cards (#126)",
+    )
+
+
+def has_pattern_cli_action(args: argparse.Namespace) -> bool:
+    """Return True when any pattern-catalog/duplication CLI action flag is set."""
+    return bool(
+        getattr(args, "audit_pattern_duplication", False)
+        or getattr(args, "write_pattern_ratchet", False)
+        or getattr(args, "check_pattern_ratchet", False)
+        or getattr(args, "check_pattern_provenance", False)
+    )
 
 
 def resolve_pattern_ratchet_path(root: Path, cfg: ProjectConfig, override: Optional[str] = None) -> Path:
@@ -837,16 +852,80 @@ def run_pattern_duplication_cli(
     eff_spec_dir: Optional[str],
     json_payload: Dict[str, Any],
 ) -> Tuple[int, List[str]]:
-    """Execute `--audit-pattern-duplication` / `--write-pattern-ratchet` / `--check-pattern-ratchet`."""
-    if not (args.audit_pattern_duplication or args.write_pattern_ratchet or args.check_pattern_ratchet):
+    """Execute `--audit-pattern-duplication`, `--write-pattern-ratchet`, `--check-pattern-ratchet`, and `--check-pattern-provenance`."""
+    do_duplication = bool(
+        args.audit_pattern_duplication or args.write_pattern_ratchet or args.check_pattern_ratchet
+    )
+    do_provenance = bool(getattr(args, "check_pattern_provenance", False))
+    if not (do_duplication or do_provenance):
         return 0, []
+
+    overall_rc = 0
+    overall_errors: List[str] = []
+
+    if do_provenance:
+        from sdid._spec_pattern_provenance import (
+            collect_provenance_summary,
+            format_provenance_audit_lines,
+            verify_pattern_catalog_provenance,
+        )
+        from sdid._spec_patterns import BUILTIN_PATTERN_CATALOG, load_pattern_catalog
+
+        root_resolved = Path(root).resolve()
+        spec_rel = eff_spec_dir if eff_spec_dir is not None else cfg.spec.spec_dir
+        prov_load_errors: List[str] = []
+        try:
+            spec_path = resolve_inside_root(spec_rel, root_resolved, field="spec_dir", source="CLI")
+            if not spec_path.is_dir():
+                raise SpecGuardError(f"Spec directory does not exist or is not a directory: {spec_rel!r}")
+        except SpecGuardError as exc:
+            err_msg = f"[PatternProvenance] {exc}"
+            prov_report: Dict[str, Any] = {
+                "ok": False,
+                "builtin_cards_checked": 0,
+                "repo_cards_checked": 0,
+                "total_cards_checked": 0,
+                "errors": [err_msg],
+            }
+            prov_summary: Dict[str, Any] = {}
+        else:
+            catalog = load_pattern_catalog(
+                spec_path,
+                root_resolved,
+                spec_path.relative_to(root_resolved).as_posix(),
+                prov_load_errors,
+            )
+            prov_report = verify_pattern_catalog_provenance(
+                catalog,
+                builtin_catalog=BUILTIN_PATTERN_CATALOG,
+            )
+            if prov_load_errors:
+                merged_errs = [*prov_load_errors, *prov_report["errors"]]
+                prov_report = {**prov_report, "ok": False, "errors": merged_errs}
+            prov_summary = collect_provenance_summary(catalog)
+
+        if not prov_report["ok"]:
+            overall_rc = 1
+            overall_errors.extend(prov_report["errors"])
+        if args.json:
+            json_payload["pattern_provenance"] = {
+                **prov_report,
+                "summary": prov_summary,
+            }
+        else:
+            for line in format_provenance_audit_lines(prov_report, summary=prov_summary):
+                print(line)
+
+    if not do_duplication:
+        return overall_rc, overall_errors
+
     if args.write_pattern_ratchet and args.check_pattern_ratchet:
         err_msg = "[PatternRatchetInvalid] --write-pattern-ratchet and --check-pattern-ratchet are mutually exclusive"
         if args.json:
             json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
         else:
             print(f"SPEC VIOLATION: {err_msg}")
-        return 1, [err_msg]
+        return 1, [*overall_errors, err_msg]
 
     root = Path(root).resolve()
     spec_rel = eff_spec_dir if eff_spec_dir is not None else cfg.spec.spec_dir
@@ -859,7 +938,7 @@ def run_pattern_duplication_cli(
             json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
         else:
             print(f"SPEC VIOLATION: {err_msg}")
-        return 1, [err_msg]
+        return 1, [*overall_errors, err_msg]
 
     base_errors: List[str] = []
     canonical_bases = validate_canonical_bases(
@@ -871,7 +950,7 @@ def run_pattern_duplication_cli(
         else:
             for err in base_errors:
                 print(f"SPEC VIOLATION: {err}")
-        return 1, base_errors
+        return 1, [*overall_errors, *base_errors]
 
     report = build_pattern_duplication_report(root, canonical_bases, cfg)
     errors: List[str] = []
@@ -895,10 +974,10 @@ def run_pattern_duplication_cli(
             if hit.get("enforcement") == "enforce":
                 errors.append(str(hit["message"]))
 
-    exit_code = 1 if errors else 0
+    exit_code = 1 if (errors or overall_rc) else 0
     if args.json:
         json_payload["pattern_duplication"] = {
-            "ok": exit_code == 0,
+            "ok": not errors,
             **report,
             "ratchet_path": ratchet_path.relative_to(root).as_posix(),
             "errors": errors,
@@ -918,7 +997,7 @@ def run_pattern_duplication_cli(
             print(f"  NOTE: {note}")
         for err in errors:
             print(f"SPEC VIOLATION: {err}")
-    return exit_code, errors
+    return exit_code, [*overall_errors, *errors]
 
 
 def apply_validate_spec_patterns(
