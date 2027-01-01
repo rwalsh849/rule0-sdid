@@ -1391,6 +1391,10 @@ class SdidPlugin(_Rule0PluginBase):
         if config.spec.enforce_polyglot_roots:
             violations.extend(audit_unmapped_source_roots(root, config=config))
 
+        from sdid._spec_pattern_ratchet import run_plugin_pattern_checks
+
+        violations.extend(run_plugin_pattern_checks(root, config))
+
         ledger_files = discover_ledger_files(root, config)
         if ledger_files:
             from sdid.ledger import (

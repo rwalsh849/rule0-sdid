@@ -65,6 +65,9 @@ CONTRACT_ALLOWED_FRONTMATTER_KEYS: frozenset[str] = frozenset(
         "consumer_acks",
         "forbidden_consumers",
         "anti_specs",
+        "pattern_archetypes",
+        "design_pattern",
+        "rejected_antipattern",
         "source_issues",
         "source_prs",
     }
@@ -440,6 +443,24 @@ def validate_governed_contracts(
             "anti_specs": anti_specs,
             "contract_sha256": _sha256_text(raw_text),
         }
+        if "pattern_archetypes" in fm and fm["pattern_archetypes"] is not None:
+            try:
+                pa_list = require_str_list(fm["pattern_archetypes"], field="pattern_archetypes", source=rel)
+                if pa_list:
+                    governed[cid]["pattern_archetypes"] = pa_list
+            except SpecGuardError as exc:
+                errors.append(f"[Contracts] {exc}")
+        for pat_key in ("design_pattern", "rejected_antipattern"):
+            if pat_key in fm and fm[pat_key] is not None:
+                raw_pv = fm[pat_key]
+                if isinstance(raw_pv, str) and raw_pv.strip():
+                    governed[cid][pat_key] = raw_pv.strip()
+                elif isinstance(raw_pv, list) and all(isinstance(x, str) and x.strip() for x in raw_pv) and raw_pv:
+                    governed[cid][pat_key] = [x.strip() for x in raw_pv]
+                else:
+                    errors.append(
+                        f"[Contracts] {rel}: '{pat_key}' must be a non-empty string or list of non-empty strings"
+                    )
 
     governed_by_path = {c["path"]: c for c in governed.values()}
     blast_radius: Dict[str, Dict[str, Any]] = {}

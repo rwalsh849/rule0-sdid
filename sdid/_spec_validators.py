@@ -292,6 +292,18 @@ def validate_system_graph(
             )
             if ok_ps:
                 node_entry["public_summary"] = ps_val
+        if "pattern_archetypes" in raw_node and raw_node["pattern_archetypes"] is not None:
+            ok_pa, pa_val = _collect_field(
+                _require_str_list,
+                raw_node["pattern_archetypes"],
+                field="pattern_archetypes",
+                source=node_src,
+                errors=errors,
+                prefix="[Architecture]",
+                default=[],
+            )
+            if ok_pa and pa_val:
+                node_entry["pattern_archetypes"] = pa_val
         nodes_by_id[nid] = node_entry
 
     for nid, node in sorted(nodes_by_id.items()):
@@ -864,6 +876,17 @@ def validate_decisions(
                 dec_entry["advisory_only"] = fm["advisory_only"]
             else:
                 errors.append(f"[Decisions] {rel}: 'advisory_only' must be a boolean when provided")
+        for pat_key in ("design_pattern", "rejected_antipattern"):
+            if pat_key in fm and fm[pat_key] is not None:
+                raw_pv = fm[pat_key]
+                if isinstance(raw_pv, str) and raw_pv.strip():
+                    dec_entry[pat_key] = raw_pv.strip()
+                elif isinstance(raw_pv, list) and all(isinstance(x, str) and x.strip() for x in raw_pv) and raw_pv:
+                    dec_entry[pat_key] = [x.strip() for x in raw_pv]
+                else:
+                    errors.append(
+                        f"[Decisions] {rel}: '{pat_key}' must be a non-empty string or list of non-empty strings"
+                    )
         if vtests is not None:
             dec_entry["verification_tests"] = vtests
         if neg_vtests is not None:
