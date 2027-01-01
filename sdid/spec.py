@@ -83,6 +83,7 @@ from sdid._spec_numeric import (
     audit_schema_numeric_bounds_and_units,
     audit_spec_markdown_numeric_units,
 )
+from sdid._spec_antipatterns import add_antipattern_cli_args, has_antipattern_cli_action, run_antipattern_cli, validate_antipattern_cli_args
 from sdid._spec_pattern_ratchet import (
     add_pattern_cli_args,
     apply_validate_spec_patterns,
@@ -1177,6 +1178,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_snapshot_args(parser)
     add_pattern_cli_args(parser)
+    add_antipattern_cli_args(parser)
     parser.add_argument(
         "--scorecard",
         action="store_true",
@@ -1342,6 +1344,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.budget_bytes is not None and args.budget_bytes < 1024:
         parser.error("--budget-bytes must be >= 1024")
     validate_snapshot_args(parser, args)
+    validate_antipattern_cli_args(parser, args)
     _spec_spec.validate_specialization_cli_args(parser, args)
 
     if not any([
@@ -1357,7 +1360,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.diff_external_lock is not None, args.scorecard, args.audit_gaps, args.record_gap, args.ack_gaps,
         args.check_prose_code_ref_hygiene, args.check_leaf_doc_size, args.check_spec_links, args.check_bare_issue_refs,
         args.check_amendment_rationale, args.check_machines, _spec_spec.has_specialization_action(args),
-        has_pattern_cli_action(args),
+        has_pattern_cli_action(args), has_antipattern_cli_action(args),
     ]):
         parser.error(
             "Specify at least one action: --check, --hazards, --compile-index, --check-index-fresh, "
@@ -2168,6 +2171,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if pat_rc:
         exit_code = 1
         spec_friction_msgs.extend(pat_errs)
+    ap_rc, ap_errs = run_antipattern_cli(args, root, cfg, eff_spec_dir=eff_spec_dir, json_payload=json_payload)
+    if ap_rc:
+        exit_code = 1
+        spec_friction_msgs.extend(ap_errs)
     if args.json:
         json_payload["ok"] = exit_code == 0
         print(json.dumps(json_payload, indent=2, ensure_ascii=False, allow_nan=False))
