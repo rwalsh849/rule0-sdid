@@ -113,7 +113,8 @@
       ],
       "source_issues": [
         "rwalsh849/rule0-sdid#119",
-        "rwalsh849/rule0-sdid#121"
+        "rwalsh849/rule0-sdid#121",
+        "rwalsh849/rule0-sdid#127"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -160,6 +161,7 @@
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_forbid_uncalibrated_sim_for_accepted_and_ledger_calibration_status",
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_negative_invalid_missing_sim_coverage_and_required_config_gates_fail_closed",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_negative_search_and_budget_validation_fail_closed",
+        "tests/test_stdlib_reinvention_gates_127.py::TestStdlibReinventionGates127::test_negative_stdlib_ratchet_frontmatter_and_config_fail_closed",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_tier_inversion_decision_scope_and_raw_ingest_imports_fail_closed",
         "tests/test_unborn_head_spec_first.py::TestUnbornHeadSpecFirstDiff::test_negative_invalid_ref_nongit_and_corrupt_head_fail_closed"
       ],
@@ -183,6 +185,7 @@
         "rwalsh849/rule0-sdid#121",
         "rwalsh849/rule0-sdid#125",
         "rwalsh849/rule0-sdid#126",
+        "rwalsh849/rule0-sdid#127",
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
@@ -266,6 +269,11 @@
         "tests/test_sim_coverage.py::TestSimCoverageAndUncalibratedGate::test_sim_coverage_frontmatter_supported_across_all_six_spec_surfaces",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_compact_spec_index_auto_diet_and_hub_node_budget_pins_invariants",
         "tests/test_spec_search_and_compact.py::TestSpecSearchAndCompactIndex::test_lexical_search_ranking_section_ranges_kind_filter_and_self_chaining",
+        "tests/test_stdlib_reinvention_gates_127.py::TestStdlibReinventionGates127::test_dec_and_contract_stdlib_first_frontmatter_policies_and_grandfathering",
+        "tests/test_stdlib_reinvention_gates_127.py::TestStdlibReinventionGates127::test_monotonic_stdlib_ratchet_cli_backwards_compat_and_plugin",
+        "tests/test_stdlib_reinvention_gates_127.py::TestStdlibReinventionGates127::test_python_stdlib_detectors_negative_false_positive_guardrails",
+        "tests/test_stdlib_reinvention_gates_127.py::TestStdlibReinventionGates127::test_python_stdlib_detectors_positive_hits_and_catalog_links",
+        "tests/test_stdlib_reinvention_gates_127.py::TestStdlibReinventionGates127::test_rust_stdlib_detectors_positive_and_negative_guardrails",
         "tests/test_tier_inversion.py::TestLogicFirstTierInversionGuards::test_properly_layered_service_to_interface_and_advisory_only_pass",
         "tests/test_unborn_head_spec_first.py::TestUnbornHeadSpecFirstDiff::test_unborn_head_sha256_repo_uses_sha256_empty_tree",
         "tests/test_unborn_head_spec_first.py::TestUnbornHeadSpecFirstDiff::test_unborn_head_spec_first_stage1_passes_and_bundled_code_fails_closed_dual_profile"
@@ -407,7 +415,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 42,
+    "issue_count": 43,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -491,6 +499,13 @@
       },
       "rwalsh849/rule0-sdid#126": {
         "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#127": {
+        "capabilities": [
+          "CAP-001",
           "CAP-002"
         ],
         "decisions": []
@@ -688,6 +703,7 @@
       "rwalsh849/rule0-sdid#121",
       "rwalsh849/rule0-sdid#125",
       "rwalsh849/rule0-sdid#126",
+      "rwalsh849/rule0-sdid#127",
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",

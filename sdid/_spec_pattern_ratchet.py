@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sdid._spec_patterns import match_pattern_glob as _matches_glob
@@ -679,18 +680,34 @@ def build_pattern_duplication_report(
 
 def write_pattern_ratchet_manifest(path: Path, snapshot: Mapping[str, Any]) -> None:
     """Atomically write `.agents/sdid_pattern_ratchet.json` (`tmp` + `os.replace`, `allow_nan=False`)."""
+    payload: Dict[str, Any] = dict(snapshot)
+    if "stdlib_reinventions" not in payload and path.is_file():
+        try:
+            existing = load_json_object(path, source=str(path))
+            if isinstance(existing.get("stdlib_reinventions"), Mapping):
+                payload["stdlib_reinventions"] = existing["stdlib_reinventions"]
+        except SpecGuardError:
+            pass  # rule0-ok: overwrite corrupt/incompatible legacy manifest cleanly
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(
-        json.dumps(snapshot, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # rule0-ok: best-effort temp cleanup while re-raising write failure
+        raise
 
 
 def check_pattern_ratchet(
     ratchet_path: Path,
     report: Mapping[str, Any],
+    *,
+    live_stdlib_snapshot: Optional[Mapping[str, Mapping[str, int]]] = None,
 ) -> Tuple[List[str], List[str]]:
     """Verify one-way burn-down against `.agents/sdid_pattern_ratchet.json` (#121).
 
@@ -794,11 +811,30 @@ def check_pattern_ratchet(
         if fp_key not in live_l2:
             notices.append(f"Burn-down complete: clone {fp_key} eliminated (remove from ratchet manifest)")
 
+    if "stdlib_reinventions" in manifest:
+        from sdid._spec_stdlib_idioms import check_stdlib_ratchet_section
+
+        if live_stdlib_snapshot is None and "stdlib_reinventions" not in live_snap:
+            errors.append(
+                "[PatternRatchetInvalid] Ratchet manifest defines 'stdlib_reinventions' but caller did not supply live_stdlib_snapshot"
+            )
+            return errors, notices
+        eff_live_stdlib = (
+            live_stdlib_snapshot
+            if live_stdlib_snapshot is not None
+            else (live_snap.get("stdlib_reinventions") or {})
+        )
+        s_errs, s_notices = check_stdlib_ratchet_section(manifest["stdlib_reinventions"], eff_live_stdlib)
+        errors.extend(s_errs)
+        notices.extend(s_notices)
+
     return errors, notices
 
 
 def add_pattern_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Register CLI flags for pattern duplication auditing, ratchet enforcement, and provenance checks (#120, #121, #126)."""
+    """Register CLI flags for pattern duplication, provenance, and stdlib-reinvention checks (#120, #121, #126, #127)."""
+    from sdid._spec_stdlib_idioms import add_stdlib_cli_args
+
     parser.add_argument(
         "--audit-pattern-duplication",
         action="store_true",
@@ -826,15 +862,19 @@ def add_pattern_cli_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Verify clean-room license provenance and zero-encumbrance compliance across built-in and repo pattern cards (#126)",
     )
+    add_stdlib_cli_args(parser)
 
 
 def has_pattern_cli_action(args: argparse.Namespace) -> bool:
-    """Return True when any pattern-catalog/duplication CLI action flag is set."""
+    """Return True when any pattern-catalog, provenance, duplication, or stdlib-idiom CLI action flag is set."""
     return bool(
         getattr(args, "audit_pattern_duplication", False)
         or getattr(args, "write_pattern_ratchet", False)
         or getattr(args, "check_pattern_ratchet", False)
         or getattr(args, "check_pattern_provenance", False)
+        or getattr(args, "audit_stdlib_idioms", False)
+        or getattr(args, "write_stdlib_ratchet", False)
+        or getattr(args, "check_stdlib_ratchet", False)
     )
 
 
@@ -852,17 +892,21 @@ def run_pattern_duplication_cli(
     eff_spec_dir: Optional[str],
     json_payload: Dict[str, Any],
 ) -> Tuple[int, List[str]]:
-    """Execute `--audit-pattern-duplication`, `--write-pattern-ratchet`, `--check-pattern-ratchet`, and `--check-pattern-provenance`."""
-    do_duplication = bool(
-        args.audit_pattern_duplication or args.write_pattern_ratchet or args.check_pattern_ratchet
-    )
+    """Execute pattern-duplication, provenance, and stdlib-reinvention audit/ratchet CLI flags (#121, #126, #127)."""
+    from sdid._spec_stdlib_idioms import build_stdlib_idioms_report, run_stdlib_idioms_cli
+
     do_provenance = bool(getattr(args, "check_pattern_provenance", False))
-    if not (do_duplication or do_provenance):
+    do_dup = bool(args.audit_pattern_duplication or args.write_pattern_ratchet or args.check_pattern_ratchet)
+    do_stdlib = bool(
+        getattr(args, "audit_stdlib_idioms", False)
+        or getattr(args, "write_stdlib_ratchet", False)
+        or getattr(args, "check_stdlib_ratchet", False)
+    )
+    if not (do_provenance or do_dup or do_stdlib):
         return 0, []
 
-    overall_rc = 0
-    overall_errors: List[str] = []
-
+    prov_rc = 0
+    prov_errs: List[str] = []
     if do_provenance:
         from sdid._spec_pattern_provenance import (
             collect_provenance_summary,
@@ -905,8 +949,8 @@ def run_pattern_duplication_cli(
             prov_summary = collect_provenance_summary(catalog)
 
         if not prov_report["ok"]:
-            overall_rc = 1
-            overall_errors.extend(prov_report["errors"])
+            prov_rc = 1
+            prov_errs.extend(prov_report["errors"])
         if args.json:
             json_payload["pattern_provenance"] = {
                 **prov_report,
@@ -916,88 +960,125 @@ def run_pattern_duplication_cli(
             for line in format_provenance_audit_lines(prov_report, summary=prov_summary):
                 print(line)
 
-    if not do_duplication:
-        return overall_rc, overall_errors
+    if not (do_dup or do_stdlib):
+        return prov_rc, prov_errs
 
-    if args.write_pattern_ratchet and args.check_pattern_ratchet:
-        err_msg = "[PatternRatchetInvalid] --write-pattern-ratchet and --check-pattern-ratchet are mutually exclusive"
+    any_write = bool(args.write_pattern_ratchet or getattr(args, "write_stdlib_ratchet", False))
+    any_check = bool(args.check_pattern_ratchet or getattr(args, "check_stdlib_ratchet", False))
+    if any_write and any_check:
+        err_msg = "[PatternRatchetInvalid] --write-*-ratchet and --check-*-ratchet flags are mutually exclusive"
         if args.json:
-            json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
+            if do_dup:
+                json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
+            if do_stdlib:
+                json_payload["stdlib_idioms"] = {"ok": False, "errors": [err_msg]}
         else:
             print(f"SPEC VIOLATION: {err_msg}")
-        return 1, [*overall_errors, err_msg]
+        return 1, [*prov_errs, err_msg]
 
-    root = Path(root).resolve()
-    spec_rel = eff_spec_dir if eff_spec_dir is not None else cfg.spec.spec_dir
-    try:
-        spec_path = resolve_inside_root(spec_rel, root, field="spec_dir", source="CLI")
-        ratchet_path = resolve_pattern_ratchet_path(root, cfg, override=args.pattern_ratchet_path)
-    except SpecGuardError as exc:
-        err_msg = f"[PatternRatchetInvalid] {exc}"
-        if args.json:
-            json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
+    dup_rc = 0
+    dup_errs: List[str] = []
+
+    if do_dup:
+        if args.write_pattern_ratchet and args.check_pattern_ratchet:
+            err_msg = "[PatternRatchetInvalid] --write-pattern-ratchet and --check-pattern-ratchet are mutually exclusive"
+            if args.json:
+                json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
+            else:
+                print(f"SPEC VIOLATION: {err_msg}")
+            dup_rc, dup_errs = 1, [err_msg]
         else:
-            print(f"SPEC VIOLATION: {err_msg}")
-        return 1, [*overall_errors, err_msg]
+            root_res = Path(root).resolve()
+            spec_rel = eff_spec_dir if eff_spec_dir is not None else cfg.spec.spec_dir
+            try:
+                spec_path = resolve_inside_root(spec_rel, root_res, field="spec_dir", source="CLI")
+                ratchet_path = resolve_pattern_ratchet_path(root_res, cfg, override=args.pattern_ratchet_path)
+            except SpecGuardError as exc:
+                err_msg = f"[PatternRatchetInvalid] {exc}"
+                if args.json:
+                    json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
+                else:
+                    print(f"SPEC VIOLATION: {err_msg}")
+                dup_rc, dup_errs = 1, [err_msg]
+            else:
+                base_errors: List[str] = []
+                canonical_bases = validate_canonical_bases(
+                    spec_path, root_res, spec_path.relative_to(root_res).as_posix(), base_errors, record_graph_errors=True
+                )
+                if base_errors:
+                    if args.json:
+                        json_payload["pattern_duplication"] = {"ok": False, "errors": base_errors}
+                    else:
+                        for err in base_errors:
+                            print(f"SPEC VIOLATION: {err}")
+                    dup_rc, dup_errs = 1, base_errors
+                else:
+                    report = build_pattern_duplication_report(root_res, canonical_bases, cfg)
+                    errors: List[str] = []
+                    notices: List[str] = []
 
-    base_errors: List[str] = []
-    canonical_bases = validate_canonical_bases(
-        spec_path, root, spec_path.relative_to(root).as_posix(), base_errors, record_graph_errors=True
+                    if args.write_pattern_ratchet:
+                        write_pattern_ratchet_manifest(ratchet_path, report["ratchet_snapshot"])
+                        notices.append(f"Wrote pattern ratchet manifest: {ratchet_path.relative_to(root_res).as_posix()}")
+
+                    if args.check_pattern_ratchet:
+                        live_stdlib = None
+                        if ratchet_path.is_file():
+                            try:
+                                raw_m = load_json_object(ratchet_path, source=str(ratchet_path))
+                                if "stdlib_reinventions" in raw_m:
+                                    live_stdlib = build_stdlib_idioms_report(root_res, cfg)["stdlib_reinventions"]
+                            except SpecGuardError:
+                                live_stdlib = None
+                        r_errs, r_notices = check_pattern_ratchet(
+                            ratchet_path, report, live_stdlib_snapshot=live_stdlib
+                        )
+                        errors.extend(r_errs)
+                        notices.extend(r_notices)
+                        for hit in report["layer1_bypasses"]:
+                            if hit.get("enforcement") == "enforce":
+                                msg = str(hit["message"])
+                                if msg not in errors:
+                                    errors.append(msg)
+                    elif not args.write_pattern_ratchet:
+                        for hit in report["layer1_bypasses"]:
+                            if hit.get("enforcement") == "enforce":
+                                errors.append(str(hit["message"]))
+
+                    dup_rc = 1 if errors else 0
+                    dup_errs = errors
+                    if args.json:
+                        json_payload["pattern_duplication"] = {
+                            "ok": dup_rc == 0,
+                            **report,
+                            "ratchet_path": ratchet_path.relative_to(root_res).as_posix(),
+                            "errors": errors,
+                            "notices": notices,
+                        }
+                    else:
+                        l1 = report["layer1_bypasses"]
+                        l2 = report["layer2_clones"]
+                        print(
+                            f"Pattern Duplication Audit: layer1_bypasses={len(l1)}, layer2_clone_clusters={len(l2)}"
+                        )
+                        for hit in l1:
+                            print(f"  - {hit['message']}")
+                        for cl in l2:
+                            print(f"  - {cl['message']}")
+                        for note in notices:
+                            print(f"  NOTE: {note}")
+                        for err in errors:
+                            print(f"SPEC VIOLATION: {err}")
+
+    std_rc, std_errs = run_stdlib_idioms_cli(
+        args,
+        root,
+        cfg,
+        eff_spec_dir=eff_spec_dir,
+        ratchet_path_override=args.pattern_ratchet_path,
+        json_payload=json_payload,
     )
-    if base_errors:
-        if args.json:
-            json_payload["pattern_duplication"] = {"ok": False, "errors": base_errors}
-        else:
-            for err in base_errors:
-                print(f"SPEC VIOLATION: {err}")
-        return 1, [*overall_errors, *base_errors]
-
-    report = build_pattern_duplication_report(root, canonical_bases, cfg)
-    errors: List[str] = []
-    notices: List[str] = []
-
-    if args.write_pattern_ratchet:
-        write_pattern_ratchet_manifest(ratchet_path, report["ratchet_snapshot"])
-        notices.append(f"Wrote pattern ratchet manifest: {ratchet_path.relative_to(root).as_posix()}")
-
-    if args.check_pattern_ratchet:
-        r_errs, r_notices = check_pattern_ratchet(ratchet_path, report)
-        errors.extend(r_errs)
-        notices.extend(r_notices)
-        for hit in report["layer1_bypasses"]:
-            if hit.get("enforcement") == "enforce":
-                msg = str(hit["message"])
-                if msg not in errors:
-                    errors.append(msg)
-    elif not args.write_pattern_ratchet:
-        for hit in report["layer1_bypasses"]:
-            if hit.get("enforcement") == "enforce":
-                errors.append(str(hit["message"]))
-
-    exit_code = 1 if (errors or overall_rc) else 0
-    if args.json:
-        json_payload["pattern_duplication"] = {
-            "ok": not errors,
-            **report,
-            "ratchet_path": ratchet_path.relative_to(root).as_posix(),
-            "errors": errors,
-            "notices": notices,
-        }
-    else:
-        l1 = report["layer1_bypasses"]
-        l2 = report["layer2_clones"]
-        print(
-            f"Pattern Duplication Audit: layer1_bypasses={len(l1)}, layer2_clone_clusters={len(l2)}"
-        )
-        for hit in l1:
-            print(f"  - {hit['message']}")
-        for cl in l2:
-            print(f"  - {cl['message']}")
-        for note in notices:
-            print(f"  NOTE: {note}")
-        for err in errors:
-            print(f"SPEC VIOLATION: {err}")
-    return exit_code, [*overall_errors, *errors]
+    return (1 if (prov_rc or dup_rc or std_rc) else 0), [*prov_errs, *dup_errs, *std_errs]
 
 
 def apply_validate_spec_patterns(
@@ -1058,6 +1139,20 @@ def apply_validate_spec_patterns(
     errors.extend(pat_errs)
     warnings.extend(pat_warns)
 
+    from sdid._spec_stdlib_idioms import audit_stdlib_first_frontmatter
+
+    std_errs, std_warns = audit_stdlib_first_frontmatter(
+        root,
+        nodes=nodes_by_id,
+        caps=caps,
+        decs=decs,
+        governed_contracts=governed_contracts,
+        cfg=cfg,
+        base_ref=base_ref,
+    )
+    errors.extend(std_errs)
+    warnings.extend(std_warns)
+
 
 def run_plugin_pattern_checks(root: Path, cfg: ProjectConfig) -> List[str]:
     """Run opt-in enforced `canonical_bases` bypass checks and `pattern_ratchet_path` checks inside `rule0` plugin."""
@@ -1090,7 +1185,17 @@ def run_plugin_pattern_checks(root: Path, cfg: ProjectConfig) -> List[str]:
             violations.append(f"[PatternRatchetInvalid] {exc}")
             return violations
         report = build_pattern_duplication_report(root, canonical_bases, cfg)
-        r_errs, _ = check_pattern_ratchet(ratchet_path, report)
+        live_stdlib = None
+        if ratchet_path.is_file():
+            try:
+                raw_m = load_json_object(ratchet_path, source=str(ratchet_path))
+                if "stdlib_reinventions" in raw_m:
+                    from sdid._spec_stdlib_idioms import build_stdlib_idioms_report
+
+                    live_stdlib = build_stdlib_idioms_report(root, cfg)["stdlib_reinventions"]
+            except SpecGuardError:
+                live_stdlib = None
+        r_errs, _ = check_pattern_ratchet(ratchet_path, report, live_stdlib_snapshot=live_stdlib)
         for err in r_errs:
             if err not in violations:
                 violations.append(err)
