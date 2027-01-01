@@ -243,6 +243,8 @@ class SpecConfig:
     require_sim_coverage_on_hazards: bool = False
     require_sim_coverage_on_decisions: bool = False
     forbid_uncalibrated_sim_for_accepted: bool = False
+    pattern_commitment_policy: str = "advise"
+    pattern_ratchet_path: Optional[str] = None
 
 
 def resolve_prose_code_ref_hygiene_policy(spec_cfg: Any) -> str:
@@ -345,6 +347,8 @@ _KNOWN_SPEC_KEYS = frozenset(
         "require_sim_coverage_on_hazards",
         "require_sim_coverage_on_decisions",
         "forbid_uncalibrated_sim_for_accepted",
+        "pattern_commitment_policy",
+        "pattern_ratchet_path",
     }
 )
 
@@ -702,6 +706,19 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
             f"Config field 'spec.amendment_rationale_policy' must be one of {VALID_SPEC_LINT_POLICIES}, "
             f"got {amendment_rationale_policy!r}"
         )
+    pattern_commitment_policy = (
+        _require_str(raw["pattern_commitment_policy"], "spec.pattern_commitment_policy")
+        if "pattern_commitment_policy" in raw
+        else defaults.pattern_commitment_policy
+    )
+    if pattern_commitment_policy not in VALID_HYGIENE_POLICIES:
+        raise ConfigError(
+            f"Config field 'spec.pattern_commitment_policy' must be one of {VALID_HYGIENE_POLICIES}, "
+            f"got {pattern_commitment_policy!r}"
+        )
+    pattern_ratchet_path: Optional[str] = defaults.pattern_ratchet_path
+    if raw.get("pattern_ratchet_path") is not None:
+        pattern_ratchet_path = _require_str(raw["pattern_ratchet_path"], "spec.pattern_ratchet_path")
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -832,6 +849,8 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         )
         if "forbid_uncalibrated_sim_for_accepted" in raw
         else defaults.forbid_uncalibrated_sim_for_accepted,
+        pattern_commitment_policy=pattern_commitment_policy,
+        pattern_ratchet_path=pattern_ratchet_path,
     )
 
 

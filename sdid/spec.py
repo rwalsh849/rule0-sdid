@@ -83,6 +83,7 @@ from sdid._spec_numeric import (
     audit_schema_numeric_bounds_and_units,
     audit_spec_markdown_numeric_units,
 )
+from sdid._spec_pattern_ratchet import add_pattern_cli_args, apply_validate_spec_patterns, run_pattern_duplication_cli
 from sdid._spec_scorecard import (
     build_sdid_scorecard,
     render_sdid_scorecard_markdown,
@@ -380,6 +381,8 @@ def validate_spec(
         result["abstract_declarations"] = abs_decl
     if specializations:
         result["specializations"] = specializations
+    apply_validate_spec_patterns(root, spec_path, spec_rel, nodes_by_id=nodes_by_id, caps=caps, decs=decs, governed_contracts=governed_contracts, cfg=cfg, errors=errors, warnings=warnings, result=result)
+    result["ok"] = not errors
     if warnings:
         result["warnings"] = warnings
     return result
@@ -1167,6 +1170,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --diff-external-lock, explicit extractor name (normalized_json, json_schema, xml_dialect, tabular, or custom registered name)",
     )
     add_snapshot_args(parser)
+    add_pattern_cli_args(parser)
     parser.add_argument(
         "--scorecard",
         action="store_true",
@@ -1334,58 +1338,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     validate_snapshot_args(parser, args)
     _spec_spec.validate_specialization_cli_args(parser, args)
 
-    if not any(
-        [
-            args.check,
-            args.hazards,
-            args.compile_index,
-            args.check_index_fresh,
-            args.scaffold_missing_caps,
-            args.coverage_report,
-            args.check_graph_imports,
-            args.check_tier_inversion,
-            args.check_module_coverage,
-            args.check_api_drift,
-            args.check_spec_first,
-            args.check_accepted_amendments,
-            args.check_polyglot_roots,
-            args.check_pending_fragments,
-            args.fail_on_pending_fragments,
-            args.defrag,
-            args.pending_decisions,
-            args.fail_on_blocking_decisions is not None,
-            args.elicit_decision is not None,
-            args.verify_spec_version,
-            args.export_snapshot,
-            args.verify_snapshot_ledger is not None,
-            args.search is not None,
-            bool(args.context_for),
-            args.reopen_triggers,
-            args.stale_decisions,
-            args.design_maturity,
-            args.hill_climb,
-            args.check_numeric_bounds,
-            args.check_si_units,
-            args.check_boundary_schemas,
-            args.export_assurance_brief,
-            args.check_contracts,
-            args.export_contract_lock,
-            args.verify_contract_lock is not None,
-            args.check_external_locks,
-            args.diff_external_lock is not None,
-            args.scorecard,
-            args.audit_gaps,
-            args.record_gap,
-            args.ack_gaps,
-            args.check_prose_code_ref_hygiene,
-            args.check_leaf_doc_size,
-            args.check_spec_links,
-            args.check_bare_issue_refs,
-            args.check_amendment_rationale,
-            args.check_machines,
-            _spec_spec.has_specialization_action(args),
-        ]
-    ):
+    if not any([
+        args.check, args.hazards, args.compile_index, args.check_index_fresh, args.scaffold_missing_caps,
+        args.coverage_report, args.check_graph_imports, args.check_tier_inversion, args.check_module_coverage,
+        args.check_api_drift, args.check_spec_first, args.check_accepted_amendments, args.check_polyglot_roots,
+        args.check_pending_fragments, args.fail_on_pending_fragments, args.defrag, args.pending_decisions,
+        args.fail_on_blocking_decisions is not None, args.elicit_decision is not None, args.verify_spec_version,
+        args.export_snapshot, args.verify_snapshot_ledger is not None, args.search is not None, bool(args.context_for),
+        args.reopen_triggers, args.stale_decisions, args.design_maturity, args.hill_climb, args.check_numeric_bounds,
+        args.check_si_units, args.check_boundary_schemas, args.export_assurance_brief, args.check_contracts,
+        args.export_contract_lock, args.verify_contract_lock is not None, args.check_external_locks,
+        args.diff_external_lock is not None, args.scorecard, args.audit_gaps, args.record_gap, args.ack_gaps,
+        args.check_prose_code_ref_hygiene, args.check_leaf_doc_size, args.check_spec_links, args.check_bare_issue_refs,
+        args.check_amendment_rationale, args.check_machines, _spec_spec.has_specialization_action(args),
+        args.audit_pattern_duplication, args.write_pattern_ratchet, args.check_pattern_ratchet,
+    ]):
         parser.error(
             "Specify at least one action: --check, --hazards, --compile-index, --check-index-fresh, "
             "--scaffold-missing-caps, --coverage-report, --check-graph-imports, --check-module-coverage, "
@@ -2186,6 +2153,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         f"min_self_sufficiency_pct={budget_info.get('min_self_sufficiency_pct')}%"
                     )
 
+    pat_rc, pat_errs = run_pattern_duplication_cli(args, root, cfg, eff_spec_dir=eff_spec_dir, json_payload=json_payload)
+    if pat_rc:
+        exit_code = 1
+        spec_friction_msgs.extend(pat_errs)
     if args.json:
         json_payload["ok"] = exit_code == 0
         print(json.dumps(json_payload, indent=2, ensure_ascii=False, allow_nan=False))

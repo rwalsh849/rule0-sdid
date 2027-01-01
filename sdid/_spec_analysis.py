@@ -20,6 +20,11 @@ from sdid._spec_decision_meta import (
     render_decision_metadata_context_lines,
 )
 from sdid._spec_parity import strip_java_comments_and_literals
+from sdid._spec_patterns import (
+    load_pattern_catalog,
+    match_patterns_for_context,
+    render_patterns_and_bases_context_markdown,
+)
 from sdid._spec_rust import audit_rust_graph_imports
 from sdid._spec_specialization import (
     build_inherited_context_entries,
@@ -1278,6 +1283,32 @@ def build_spec_context_from_validated(
     inherited_bases = build_inherited_context_entries(validated)
     if inherited_bases:
         ctx_payload["inherited_bases"] = inherited_bases
+    spec_root = root / str(validated.get("spec_dir") or "spec")
+    pat_errs: List[str] = []
+    pat_catalog = load_pattern_catalog(spec_root, root, str(validated.get("spec_dir") or "spec"), pat_errs)
+    gov_by_path = {
+        str(gc.get("path") or ""): gc
+        for gc in (validated.get("governed_contracts") or {}).values()
+        if isinstance(gc, Mapping) and gc.get("path")
+    }
+    matched_patterns, matched_bases = match_patterns_for_context(
+        root,
+        resolved_targets=resolved_targets,
+        matched_nodes=matched_node_objs,
+        governed_contracts=gov_by_path,
+        matched_contract_paths=sorted(matched_contract_paths),
+        catalog=pat_catalog,
+        canonical_bases=validated.get("canonical_bases") or (),
+    )
+    if matched_bases:
+        ctx_payload["canonical_bases"] = matched_bases
+    if matched_patterns:
+        ctx_payload["design_patterns"] = matched_patterns
+    if any(n.get("pattern_archetypes") for n in matched_node_objs):
+        ctx_payload["pattern_commitment_hint"] = (
+            "New DEC-* / CONTRACT-* docs targeting archetype-tagged nodes should declare "
+            "`design_pattern` and `rejected_antipattern` in YAML frontmatter."
+        )
     return ctx_payload
 
 
@@ -1451,6 +1482,7 @@ def _render_context_markdown_pass(
 
     lines.extend(_render_context_surfaces_and_mirrors_markdown(ctx, trim_non_invariants=trim_non_invariants))
     lines.extend(render_inherited_context_markdown(ctx.get("inherited_bases") or ()))
+    lines.extend(render_patterns_and_bases_context_markdown(ctx, trim_non_invariants=trim_non_invariants))
 
     if compact_decisions or trim_non_invariants:
         lines.extend(
