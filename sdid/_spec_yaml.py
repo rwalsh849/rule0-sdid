@@ -392,6 +392,7 @@ def _parse_structured_mapping(
     *,
     key: str,
     source: str,
+    min_indent: int = 1,
 ) -> Tuple[Dict[str, Any], int]:
     """Parse an opt-in 1-level mapping whose values may be scalars, inline lists, or flat block lists."""
     mapping: Dict[str, Any] = {}
@@ -407,7 +408,7 @@ def _parse_structured_mapping(
             idx += 1
             continue
         sub_indent = len(sub_line) - len(sub_line.lstrip(" "))
-        if sub_indent == 0:
+        if sub_indent < min_indent:
             break
         if mapping_indent is None:
             mapping_indent = sub_indent
@@ -445,16 +446,74 @@ def _parse_structured_mapping(
     return mapping, idx
 
 
+def _parse_nested_structured_mapping(
+    fm_lines: Sequence[str],
+    start_idx: int,
+    *,
+    key: str,
+    source: str,
+) -> Tuple[Dict[str, Dict[str, Any]], int]:
+    """Parse an opt-in 2-level mapping whose outer values are structured mappings (scalars or flat lists)."""
+    outer: Dict[str, Dict[str, Any]] = {}
+    outer_indent: Optional[int] = None
+    idx = start_idx
+    while idx < len(fm_lines):
+        sub_line = fm_lines[idx]
+        sub_no = idx + 2
+        if "\t" in sub_line[: len(sub_line) - len(sub_line.lstrip(" \t"))]:
+            raise SpecGuardError(f"{source}:{sub_no}: Tab indentation is forbidden in YAML frontmatter")
+        sub_stripped = sub_line.strip()
+        if not sub_stripped or sub_stripped.startswith("#"):
+            idx += 1
+            continue
+        sub_indent = len(sub_line) - len(sub_line.lstrip(" "))
+        if sub_indent == 0:
+            break
+        if outer_indent is None:
+            outer_indent = sub_indent
+        elif sub_indent != outer_indent:
+            raise SpecGuardError(
+                f"{source}:{sub_no}: Unexpected indentation in nested mapping for {key!r}: {sub_line!r}"
+            )
+        entry_match = _YAML_MAP_ENTRY_RE.match(sub_stripped)
+        if not entry_match:
+            raise SpecGuardError(
+                f"{source}:{sub_no}: Expected 'key:' inside nested mapping for {key!r}: {sub_line!r}"
+            )
+        sub_key = entry_match.group(1)
+        sub_val_raw = entry_match.group(2) or ""
+        if sub_key in outer:
+            raise SpecGuardError(f"{source}:{sub_no}: Duplicate key {sub_key!r} inside {key!r}")
+        sub_val_nc = _strip_inline_comment(sub_val_raw).strip()
+        if sub_val_nc != "":
+            raise SpecGuardError(
+                f"{source}:{sub_no}: Expected nested mapping under {key}.{sub_key}, got inline value {sub_val_raw!r}"
+            )
+        inner, idx = _parse_structured_mapping(
+            fm_lines,
+            idx + 1,
+            key=f"{key}.{sub_key}",
+            source=source,
+            min_indent=outer_indent + 1,
+        )
+        outer[sub_key] = inner
+    if not outer:
+        raise SpecGuardError(f"{source}:{start_idx + 1}: Key {key!r} has empty value and no mapping entries")
+    return outer, idx
+
+
 def parse_yaml_subset_frontmatter(
     text: str,
     *,
     source: str = "<markdown>",
     flat_mapping_keys: Collection[str] = (),
     structured_mapping_keys: Collection[str] = (),
+    nested_structured_mapping_keys: Collection[str] = (),
 ) -> ParsedMarkdownSpec:
     """Parse strict YAML-subset frontmatter (flat scalars, lists, lists of flat mappings, and opt-in mappings)."""
     flat_map_set = set(flat_mapping_keys)
     structured_map_set = set(structured_mapping_keys)
+    nested_structured_map_set = set(nested_structured_mapping_keys)
     cleaned = text[1:] if text.startswith("\ufeff") else text
     lines = cleaned.splitlines()
     if not lines or lines[0].rstrip() != "---":
@@ -505,6 +564,14 @@ def parse_yaml_subset_frontmatter(
                 continue
             if key in structured_map_set:
                 data[key], idx = _parse_structured_mapping(
+                    fm_lines,
+                    idx + 1,
+                    key=key,
+                    source=source,
+                )
+                continue
+            if key in nested_structured_map_set:
+                data[key], idx = _parse_nested_structured_mapping(
                     fm_lines,
                     idx + 1,
                     key=key,

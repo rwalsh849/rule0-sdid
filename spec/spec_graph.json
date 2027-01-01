@@ -148,6 +148,7 @@
         "tests/test_machines_thresholds_and_product.py::TestMachineThresholdRefsAndSIUnits::test_negative_imperial_units_unknown_units_dangling_refs_and_cycles_fail_closed",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_markdown_literal_unit_audit_and_invalid_bounds_fail_closed",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_negative_invalid_patterns_bases_and_config_fail_closed",
+        "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_negative_two_tier_pattern_card_validation_fails_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_multi_owner_unmapped_partial_cli_and_symlink_fail_closed",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_per_node_digest_edge_cases_sim_coverage_contracts_symlinks_v1_upgrade_and_gap_extractor",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_negative_read_prewarm_fail_open_unmapped_and_parallel_read_dedup",
@@ -178,6 +179,7 @@
         "rwalsh849/rule0-sdid#119",
         "rwalsh849/rule0-sdid#120",
         "rwalsh849/rule0-sdid#121",
+        "rwalsh849/rule0-sdid#125",
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
@@ -235,12 +237,14 @@
         "tests/test_machines_thresholds_and_product.py::TestMachineThresholdRefsAndSIUnits::test_valid_si_threshold_refs_ordered_boundaries_runtime_and_json_export",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_api_drift_requires_negative_boundary_tests_and_strips_ratchet_on_modified_bounds",
         "tests/test_numeric_bounds_si_units.py::TestNumericBoundsAndSIUnits::test_schema_numeric_bounds_si_units_and_ratchet_dual_profile",
+        "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_builtin_catalog_two_tier_schema_and_all_five_languages",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_canonical_bases_python_and_rust_injection_and_choke_point_enforcement",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_hardened_rust_cfg_test_arrays_global_paths_rule0_ok_contracts_and_symlinks",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_hybrid_python_and_rust_pattern_triggers_and_repo_overrides",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_prerelease_hardening_rust_use_import_unknown_archetypes_cli_warnings_and_mutex_flags",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_scoped_pattern_commitment_advise_vs_enforce_and_grandfathering",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_two_layer_python_and_rust_clone_detection_and_one_way_ratchet_cli",
+        "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_two_tier_custom_cards_five_languages_all_statuses_and_context_rendering",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_node_level_session_receipt_covers_siblings_and_cli_prewarm_dual_profile",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_parallel_pre_edit_receipts_preserve_all_concurrent_entries",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_parallel_same_node_edits_deduplicate_and_prevent_blind_mutation",
@@ -398,7 +402,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 40,
+    "issue_count": 41,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -470,6 +474,12 @@
       "rwalsh849/rule0-sdid#121": {
         "capabilities": [
           "CAP-001",
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#125": {
+        "capabilities": [
           "CAP-002"
         ],
         "decisions": []
@@ -665,6 +675,7 @@
       "rwalsh849/rule0-sdid#119",
       "rwalsh849/rule0-sdid#120",
       "rwalsh849/rule0-sdid#121",
+      "rwalsh849/rule0-sdid#125",
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",

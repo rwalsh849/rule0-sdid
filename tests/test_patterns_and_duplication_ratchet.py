@@ -15,9 +15,20 @@ from sdid._spec_pattern_ratchet import (
     audit_structural_clones,
     build_pattern_duplication_report,
     check_pattern_ratchet,
-    write_pattern_ratchet_manifest,
 )
-from sdid._spec_patterns import audit_pattern_commitments
+from sdid._spec_patterns import (
+    BUILTIN_PATTERN_CATALOG,
+    PATTERN_CARD_ALLOWED_KEYS,
+    VALID_PATTERN_CATEGORIES,
+    VALID_PATTERN_LANGUAGES,
+    VALID_REALIZATION_STATUSES,
+    audit_pattern_commitments,
+    infer_pattern_language,
+    load_pattern_catalog,
+    render_patterns_and_bases_context_markdown,
+    validate_pattern_card,
+)
+from sdid._spec_yaml import SpecGuardError
 from sdid.config import ConfigError, load_config
 from sdid.rule0_plugin import SdidPlugin
 from sdid.spec import (
@@ -825,6 +836,562 @@ class TestPatternsBasesAndDuplicationRatchet(unittest.TestCase):
             self.assertNotIn("canonical_bases", graph_doc)
             core_node = next(n for n in graph_doc["nodes"] if n["id"] == "core")
             self.assertNotIn("pattern_archetypes", core_node)
+
+    def test_builtin_catalog_two_tier_schema_and_all_five_languages(self) -> None:
+        self.assertEqual(
+            VALID_PATTERN_LANGUAGES,
+            frozenset({"python", "rust", "typescript", "cpp", "gdscript"}),
+        )
+        self.assertEqual(
+            VALID_PATTERN_CATEGORIES,
+            frozenset({"creational", "structural", "behavioral", "concurrency", "resilience", "safety-systems"}),
+        )
+        self.assertEqual(
+            VALID_REALIZATION_STATUSES,
+            frozenset({"native_feature", "stdlib", "idiom", "pattern_needed", "anti_pattern"}),
+        )
+        for key in (
+            "category",
+            "intent",
+            "problem_force",
+            "invariant_contract",
+            "structural_smells",
+            "when_not_to_use",
+            "provenance",
+            "realizations",
+        ):
+            self.assertIn(key, PATTERN_CARD_ALLOWED_KEYS)
+
+        self.assertEqual(len(BUILTIN_PATTERN_CATALOG), 8)
+        for pid, card in BUILTIN_PATTERN_CATALOG.items():
+            validated = validate_pattern_card(card, source=f"builtin:{pid}", allow_source_meta=True)
+            self.assertEqual(validated["id"], pid)
+            self.assertIn(validated["category"], VALID_PATTERN_CATEGORIES)
+            self.assertTrue(validated["problem_force"])
+            self.assertTrue(validated["invariant_contract"])
+            self.assertTrue(validated["structural_smells"])
+            self.assertTrue(validated["when_not_to_use"])
+            self.assertEqual(validated["provenance"]["license"], "Apache-2.0")
+            # Legacy v0.18.0 idioms preserved on all 8 built-in cards
+            self.assertTrue(validated["python_idiom"])
+            self.assertTrue(validated["rust_idiom"])
+            # Tier B realizations cover all 5 canonical languages
+            reals = validated["realizations"]
+            self.assertEqual(set(reals.keys()), VALID_PATTERN_LANGUAGES)
+            for lang, entry in reals.items():
+                self.assertIn(entry["status"], VALID_REALIZATION_STATUSES, (pid, lang))
+                self.assertTrue(entry["guidance"], (pid, lang))
+                self.assertIsInstance(entry.get("stdlib_primitives"), list)
+                self.assertTrue(entry["stdlib_primitives"], (pid, lang))
+
+        # Language extension inference covers all 5 languages and returns None for unknown extensions
+        self.assertEqual(infer_pattern_language("src/a.py"), "python")
+        self.assertEqual(infer_pattern_language("src/a.pyi"), "python")
+        self.assertEqual(infer_pattern_language("core/src/a.rs"), "rust")
+        self.assertEqual(infer_pattern_language("web/src/a.ts"), "typescript")
+        self.assertEqual(infer_pattern_language("web/src/a.tsx"), "typescript")
+        self.assertEqual(infer_pattern_language("engine/a.cpp"), "cpp")
+        self.assertEqual(infer_pattern_language("engine/a.hpp"), "cpp")
+        self.assertEqual(infer_pattern_language("engine/a.h"), "cpp")
+        self.assertEqual(infer_pattern_language("scenes/a.gd"), "gdscript")
+        self.assertIsNone(infer_pattern_language("README.md"))
+
+        # Deep-copy isolation: mutating loaded catalog does not pollute BUILTIN_PATTERN_CATALOG
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            errs: list[str] = []
+            loaded = load_pattern_catalog(root / "spec", root, "spec", errs)
+            self.assertEqual(errs, [])
+            loaded["ast-guard"]["realizations"]["python"]["status"] = "anti_pattern"
+            self.assertEqual(BUILTIN_PATTERN_CATALOG["ast-guard"]["realizations"]["python"]["status"], "idiom")
+
+    def test_two_tier_custom_cards_five_languages_all_statuses_and_context_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nodes = [
+                {
+                    "id": "polyglot_svc",
+                    "name": "Polyglot Service",
+                    "tier": "service",
+                    "purpose": "Exercises all 5 pattern languages.",
+                    "depends_on": [],
+                    "forbidden_deps": [],
+                    "capabilities": ["CAP-001"],
+                    "module_globs": [
+                        "src/**/*.py",
+                        "rust_core/**/*.rs",
+                        "web/**/*.ts",
+                        "cpp_core/**/*.cpp",
+                        "scripts_gd/**/*.gd",
+                    ],
+                    "pattern_archetypes": ["global-singleton", "legacy-card", "snapshot-dto"],
+                }
+            ]
+            _scaffold_min_spec_repo(root, nodes=nodes)
+            (root / "spec/capabilities/CAP-002.md").unlink()
+            cap1 = (root / "spec/capabilities/CAP-001.md").read_text(encoding="utf-8")
+            _write(root / "spec/capabilities/CAP-001.md", cap1.replace("owner_node: py_guard", "owner_node: polyglot_svc"))
+
+            # Two-tier custom card exercising `intent` alias, provenance, all 5 languages, and all 5 statuses
+            _write(
+                root / "spec/patterns/global-singleton.md",
+                "---\n"
+                "id: global-singleton\n"
+                "title: Explicit Dependency Injection Over Global Singleton\n"
+                "category: creational\n"
+                "intent: Pass shared dependencies explicitly at construction time instead of mutable process-global state.\n"
+                "problem_force: Mutable global singletons hide coupling and leak state across concurrent tests.\n"
+                "invariant_contract: Shared collaborators are injected via explicit constructor/context arguments.\n"
+                "structural_smells:\n"
+                "  - mutable-global-singleton\n"
+                "  - hidden-service-locator\n"
+                "when_not_to_use: Read-only immutable compile-time constants or process-wide logging sinks.\n"
+                "provenance:\n"
+                "  license: Apache-2.0\n"
+                "  sources:\n"
+                "    - Clean-room engineering taxonomy\n"
+                "anti_pattern: Hidden mutable class-level `_instance` singletons mutated lazily across modules.\n"
+                "realizations:\n"
+                "  python:\n"
+                "    status: anti_pattern\n"
+                "    guidance: Prefer module-level immutable constants or explicit constructor injection over metaclass singletons.\n"
+                "    stdlib_primitives: []\n"
+                "    linter_rules: [PLW0603]\n"
+                "  rust:\n"
+                "    status: stdlib\n"
+                "    guidance: Prefer explicit `&Context` borrowing; if truly immutable process-wide init is needed, use `std::sync::OnceLock`.\n"
+                "    stdlib_primitives:\n"
+                "      - std::sync::OnceLock\n"
+                "      - std::sync::LazyLock\n"
+                "    linter_rules: [clippy::mut_mut]\n"
+                "  typescript:\n"
+                "    status: native_feature\n"
+                "    idiom: Use ES module factory functions passing dependencies explicitly instead of global `window` state.\n"
+                "    stdlib_primitives: [ES modules]\n"
+                "  cpp:\n"
+                "    status: idiom\n"
+                "    guidance: Pass references/pointers via constructor injection; avoid Meyer's mutable global singletons across translation units.\n"
+                "    stdlib_primitives: [std::reference_wrapper]\n"
+                "    linter_rules: [cppcoreguidelines-avoid-non-const-global-variables]\n"
+                "  gdscript:\n"
+                "    status: pattern_needed\n"
+                "    guidance: Inject scene dependencies via exported properties or init methods rather than mutable global autoload bags.\n"
+                "    stdlib_primitives: [Node]\n"
+                "---\n",
+            )
+            # Legacy v0.18.0 custom card without any Tier A/B keys remains 100% valid
+            _write(
+                root / "spec/patterns/legacy-card.md",
+                "---\n"
+                "id: legacy-card\n"
+                "title: Legacy v0.18 Pattern Card\n"
+                "pattern: Keep legacy card behavior intact.\n"
+                "python_idiom: Use plain Python functions.\n"
+                "rust_idiom: Use plain Rust functions.\n"
+                "anti_pattern: Unnecessary abstraction layers.\n"
+                "---\n",
+            )
+            # Partial built-in override updating only Python realization keeps other 4 languages
+            _write(
+                root / "spec/patterns/snapshot-dto.md",
+                "---\n"
+                "id: snapshot-dto\n"
+                "title: Project Snapshot DTO\n"
+                "pattern: Immutable validated snapshot.\n"
+                "anti_pattern: Mutable dict snapshots.\n"
+                "realizations:\n"
+                "  python:\n"
+                "    status: stdlib\n"
+                "    guidance: Use frozen dataclass with finite float checks.\n"
+                "    stdlib_primitives: [dataclasses.dataclass, math.isfinite]\n"
+                "---\n",
+            )
+
+            _write(root / "src/app.py", "x = 1\n")
+            _write(root / "rust_core/app.rs", "pub fn f() {}\n")
+            _write(root / "web/app.ts", "export const x = 1;\n")
+            _write(root / "cpp_core/app.cpp", "int f() { return 1; }\n")
+            _write(root / "scripts_gd/app.gd", "extends Node\n")
+
+            val = validate_spec(root)
+            self.assertTrue(val["ok"], val["errors"])
+
+            # Verify each of the 5 languages gets filtered to ONLY its own realization in --context-for
+            lang_targets = [
+                ("src/app.py", "python", "anti_pattern", "Python"),
+                ("rust_core/app.rs", "rust", "stdlib", "Rust"),
+                ("web/app.ts", "typescript", "native_feature", "TypeScript"),
+                ("cpp_core/app.cpp", "cpp", "idiom", "C++"),
+                ("scripts_gd/app.gd", "gdscript", "pattern_needed", "GDScript"),
+            ]
+            for rel_path, expected_lang, expected_status, display_name in lang_targets:
+                ctx = query_spec_context(root, [rel_path])
+                self.assertTrue(ctx["ok"], (rel_path, ctx))
+                pats = {p["id"]: p for p in ctx.get("design_patterns") or ()}
+                self.assertIn("global-singleton", pats, rel_path)
+                gs = pats["global-singleton"]
+                self.assertEqual(gs["category"], "creational")
+                self.assertIn("mutable-global-singleton", gs["structural_smells"])
+                self.assertEqual(list(gs["realizations"].keys()), [expected_lang])
+                self.assertEqual(gs["realizations"][expected_lang]["status"], expected_status)
+                self.assertTrue(gs["realizations"][expected_lang]["guidance"])
+
+                # Built-in partial override retained all 5 languages while updating python guidance
+                self.assertIn("snapshot-dto", pats, rel_path)
+                self.assertEqual(list(pats["snapshot-dto"]["realizations"].keys()), [expected_lang])
+                if expected_lang == "python":
+                    self.assertEqual(
+                        pats["snapshot-dto"]["realizations"]["python"]["guidance"],
+                        "Use frozen dataclass with finite float checks.",
+                    )
+                    self.assertEqual(
+                        pats["snapshot-dto"]["python_idiom"],
+                        "Use frozen dataclass with finite float checks.",
+                    )
+                    # Legacy card only matches python/rust default languages
+                    self.assertIn("legacy-card", pats)
+                    self.assertNotIn("realizations", pats["legacy-card"])
+                elif expected_lang == "rust":
+                    self.assertIn("legacy-card", pats)
+                else:
+                    self.assertNotIn("legacy-card", pats)
+
+                md = render_context_markdown(ctx)
+                self.assertIn("[creational]", md)
+                self.assertIn("**Invariant:**", md)
+                self.assertIn("**Problem Force:**", md)
+                self.assertIn("**When Not To Use:**", md)
+                self.assertIn(f"**{display_name}** (`{expected_status}`):", md)
+                if expected_lang == "rust":
+                    self.assertIn("`std::sync::OnceLock`", md)
+                if expected_lang == "python":
+                    self.assertIn("**Python:** Use plain Python functions.", md)
+
+            # Compact trimming pins Invariant and Anti-Pattern while omitting verbose realization prose
+            ctx_ts = query_spec_context(root, ["web/app.ts"])
+            trimmed = "\n".join(render_patterns_and_bases_context_markdown(ctx_ts, trim_non_invariants=True))
+            self.assertIn("**Invariant:**", trimmed)
+            self.assertIn("**Anti-Pattern:**", trimmed)
+            self.assertNotIn("**Problem Force:**", trimmed)
+            self.assertNotIn("**TypeScript**", trimmed)
+
+            # Mixed card (realizations for python + legacy rust_idiom) renders both in Markdown
+            mixed_md = "\n".join(
+                render_patterns_and_bases_context_markdown(
+                    {
+                        "design_patterns": [
+                            {
+                                "id": "mixed-card",
+                                "title": "Mixed Realization + Legacy Idiom",
+                                "pattern": "Combine both cleanly.",
+                                "anti_pattern": "Drop legacy idiom.",
+                                "triggered_by": ["node_tag:polyglot_svc"],
+                                "realizations": {
+                                    "python": {"status": "stdlib", "guidance": "Use stdlib."},
+                                },
+                                "rust_idiom": "Use TryFrom in Rust.",
+                            }
+                        ]
+                    }
+                )
+            )
+            self.assertIn("**Python** (`stdlib`): Use stdlib.", mixed_md)
+            self.assertIn("**Rust:** Use TryFrom in Rust.", mixed_md)
+
+            # End-to-end CLI check on TypeScript target (JSON + Markdown)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = spec_main(["--repo-root", str(root), "--context-for", "web/app.ts", "--json"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            cli_doc = json.loads(buf.getvalue())
+            cli_gs = next(p for p in cli_doc["context_for"]["design_patterns"] if p["id"] == "global-singleton")
+            self.assertEqual(list(cli_gs["realizations"].keys()), ["typescript"])
+
+            buf_md = io.StringIO()
+            with contextlib.redirect_stdout(buf_md):
+                rc_md = spec_main(["--repo-root", str(root), "--context-for", "web/app.ts"])
+            self.assertEqual(rc_md, 0, buf_md.getvalue())
+            self.assertIn("**TypeScript** (`native_feature`):", buf_md.getvalue())
+            self.assertIn("`ES modules`", buf_md.getvalue())
+
+    def test_negative_two_tier_pattern_card_validation_fails_closed(self) -> None:
+        base_card = {
+            "id": "sample-pat",
+            "title": "Sample Pattern",
+            "pattern": "Do the right thing.",
+            "anti_pattern": "Do the wrong thing.",
+        }
+
+        # Direct validate_pattern_card fail-closed matrix
+        bad_cards = [
+            ({**base_card, "category": "unknown-cat"}, "invalid category"),
+            ({**base_card, "category": True}, "category"),
+            ({**base_card, "problem_force": ""}, "problem_force"),
+            ({**base_card, "invariant_contract": 123}, "invariant_contract"),
+            ({**base_card, "when_not_to_use": False}, "when_not_to_use"),
+            ({**base_card, "structural_smells": "not-a-list"}, "structural_smells"),
+            ({**base_card, "structural_smells": [True]}, "structural_smells"),
+            ({**base_card, "structural_smells": [""]}, "structural_smells"),
+            ({**base_card, "provenance": {}}, "provenance"),
+            ({**base_card, "provenance": {"unknown": "x"}}, "unknown keys"),
+            ({**base_card, "provenance": {"sources": []}}, "provenance.sources"),
+            ({**base_card, "provenance": {"license": True}}, "provenance.license"),
+            ({**base_card, "realizations": {}}, "non-empty language mapping"),
+            ({**base_card, "realizations": ["python"]}, "non-empty language mapping"),
+            (
+                {**base_card, "realizations": {"go": {"status": "idiom", "guidance": "Use channels."}}},
+                "invalid realization language",
+            ),
+            (
+                {**base_card, "realizations": {"python": {"status": "magic", "guidance": "Nope."}}},
+                "invalid realization status",
+            ),
+            (
+                {**base_card, "realizations": {"python": {"status": True, "guidance": "Nope."}}},
+                "realizations.python.status",
+            ),
+            (
+                {**base_card, "realizations": {"python": {"guidance": "Missing status."}}},
+                "missing required key 'status'",
+            ),
+            (
+                {**base_card, "realizations": {"python": {"status": "idiom"}}},
+                "guidance",
+            ),
+            (
+                {**base_card, "realizations": {"python": {"status": "idiom", "guidance": "   "}}},
+                "realizations.python.guidance",
+            ),
+            (
+                {
+                    **base_card,
+                    "realizations": {
+                        "python": {"status": "stdlib", "guidance": "Ok.", "stdlib_primitives": "math.isfinite"}
+                    },
+                },
+                "stdlib_primitives",
+            ),
+            (
+                {
+                    **base_card,
+                    "realizations": {
+                        "python": {"status": "stdlib", "guidance": "Ok.", "stdlib_primitives": [123]}
+                    },
+                },
+                "stdlib_primitives",
+            ),
+            (
+                {
+                    **base_card,
+                    "realizations": {
+                        "python": {"status": "stdlib", "guidance": "Ok.", "stdlib_primitives": [True]}
+                    },
+                },
+                "stdlib_primitives",
+            ),
+            (
+                {
+                    **base_card,
+                    "realizations": {
+                        "python": {"status": "stdlib", "guidance": "Ok.", "stdlib_primitives": [""]}
+                    },
+                },
+                "stdlib_primitives",
+            ),
+            (
+                {
+                    **base_card,
+                    "realizations": {
+                        "python": {"status": "stdlib", "guidance": "Ok.", "linter_rules": [False]}
+                    },
+                },
+                "linter_rules",
+            ),
+            (
+                {
+                    **base_card,
+                    "realizations": {
+                        "python": {"status": "stdlib", "guidance": "Ok.", "extra_key": "nope"}
+                    },
+                },
+                "unknown keys",
+            ),
+            (
+                {
+                    **base_card,
+                    "languages": ["python"],
+                    "realizations": {"rust": {"status": "idiom", "guidance": "Use TryFrom."}},
+                },
+                "not listed in 'languages'",
+            ),
+            ({**base_card, 42: "non-str-key"}, "non-string keys"),
+            ({**base_card, "unknown_top": "bad"}, "unknown frontmatter keys"),
+            ({"id": "x", "title": "X", "anti_pattern": "Bad"}, "missing required"),
+        ]
+        for bad_card, expected_substr in bad_cards:
+            with self.assertRaises(SpecGuardError, msg=f"Should fail: {bad_card!r}") as cm:
+                validate_pattern_card(bad_card, source="test_card.md")
+            self.assertIn(expected_substr, str(cm.exception), (bad_card, str(cm.exception)))
+
+        # YAML frontmatter fail-closed cases through validate_spec / load_pattern_catalog
+        yaml_bad_cases = [
+            (
+                "bad_status.md",
+                "---\n"
+                "id: bad-status\n"
+                "title: Bad Status\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  python:\n"
+                "    status: unsupported_enum\n"
+                "    guidance: Bad status.\n"
+                "---\n",
+                "invalid realization status",
+            ),
+            (
+                "bad_lang.md",
+                "---\n"
+                "id: bad-lang\n"
+                "title: Bad Lang\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  java:\n"
+                "    status: idiom\n"
+                "    guidance: Unsupported language.\n"
+                "---\n",
+                "invalid realization language",
+            ),
+            (
+                "bad_bool_prim.md",
+                "---\n"
+                "id: bad-bool\n"
+                "title: Bad Bool Primitive\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  python:\n"
+                "    status: stdlib\n"
+                "    guidance: Has bool primitive.\n"
+                "    stdlib_primitives: [true, math.isfinite]\n"
+                "---\n",
+                "stdlib_primitives",
+            ),
+            (
+                "bad_inline_real.md",
+                "---\n"
+                "id: bad-inline\n"
+                "title: Bad Inline Realization\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  python: stdlib\n"
+                "---\n",
+                "Expected nested mapping",
+            ),
+            (
+                "bad_three_level.md",
+                "---\n"
+                "id: bad-depth\n"
+                "title: Bad 3-Level Nesting\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  python:\n"
+                "    status: stdlib\n"
+                "    guidance: Ok.\n"
+                "    stdlib_primitives:\n"
+                "      nested: bad\n"
+                "---\n",
+                "Nested mappings/blocks are unsupported",
+            ),
+            (
+                "bad_dup_lang.md",
+                "---\n"
+                "id: bad-dup-lang\n"
+                "title: Duplicate Realization Language\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  python:\n"
+                "    status: stdlib\n"
+                "    guidance: First.\n"
+                "  python:\n"
+                "    status: idiom\n"
+                "    guidance: Duplicate.\n"
+                "---\n",
+                "Duplicate key 'python'",
+            ),
+            (
+                "bad_empty_reals.md",
+                "---\n"
+                "id: bad-empty-reals\n"
+                "title: Empty Realizations Block\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "---\n",
+                "has empty value and no mapping entries",
+            ),
+            (
+                "bad_empty_lang_block.md",
+                "---\n"
+                "id: bad-empty-lang\n"
+                "title: Empty Inner Language Block\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  python:\n"
+                "  rust:\n"
+                "    status: idiom\n"
+                "    guidance: Ok.\n"
+                "---\n",
+                "has empty value and no mapping entries",
+            ),
+            (
+                "bad_tab_indent.md",
+                "---\n"
+                "id: bad-tab\n"
+                "title: Tab Indent Inside Realizations\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "\tpython:\n"
+                "\t  status: idiom\n"
+                "\t  guidance: Tab.\n"
+                "---\n",
+                "Tab indentation is forbidden",
+            ),
+            (
+                "bad_misaligned_indent.md",
+                "---\n"
+                "id: bad-indent\n"
+                "title: Misaligned Indent Inside Realizations\n"
+                "pattern: Do X.\n"
+                "anti_pattern: Do Y.\n"
+                "realizations:\n"
+                "  python:\n"
+                "    status: idiom\n"
+                "    guidance: Ok.\n"
+                "   rust:\n"
+                "     status: idiom\n"
+                "     guidance: Misaligned.\n"
+                "---\n",
+                "Unexpected indentation",
+            ),
+        ]
+        for fname, content, expected_substr in yaml_bad_cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _scaffold_min_spec_repo(root)
+                _write(root / f"spec/patterns/{fname}", content)
+                val = validate_spec(root)
+                self.assertFalse(val["ok"], (fname, val))
+                self.assertTrue(
+                    any(expected_substr in e for e in val["errors"]),
+                    (fname, expected_substr, val["errors"]),
+                )
 
 
 if __name__ == "__main__":
