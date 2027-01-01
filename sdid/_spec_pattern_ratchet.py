@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from sdid._spec_patterns import match_pattern_glob as _matches_glob
 from sdid._spec_rust import strip_rust_cfg_test_blocks, strip_rust_comments_and_literals
 from sdid._spec_yaml import (
     SpecGuardError,
@@ -59,34 +60,6 @@ _RUST_KEYWORDS: frozenset[str] = frozenset(
         "Result", "Option", "Ok", "Err", "Some", "None", "Vec", "String", "Box",
     }
 )
-
-
-def _matches_glob(rel_posix: str, pattern: str) -> bool:
-    norm = strip_leading_dot_slash(rel_posix)
-    pat = strip_leading_dot_slash(pattern)
-    if not pat:
-        return False
-    parts: List[str] = ["^"]
-    i = 0
-    n = len(pat)
-    while i < n:
-        if pat[i : i + 3] == "**/":
-            parts.append("(?:.*/)?")
-            i += 3
-        elif pat[i : i + 2] == "**":
-            parts.append(".*")
-            i += 2
-        elif pat[i] == "*":
-            parts.append("[^/]*")
-            i += 1
-        elif pat[i] == "?":
-            parts.append("[^/]")
-            i += 1
-        else:
-            parts.append(re.escape(pat[i]))
-            i += 1
-    parts.append(r"\Z")
-    return bool(re.match("".join(parts), norm))
 
 
 def _is_test_path(rel_posix: str) -> bool:
@@ -409,10 +382,24 @@ def audit_canonical_base_bypasses(
                         )
 
                 if forb_calls and (not req_globs or any(_matches_glob(rel, g) for g in req_globs)):
-                    compiled_forb = [
-                        (fc, re.compile(rf"(?<![A-Za-z0-9_:])(?:::)?{re.escape(fc)}\s*\("))
-                        for fc in forb_calls
-                    ]
+                    compiled_forb: List[Tuple[str, re.Pattern[str]]] = []
+                    for fc in forb_calls:
+                        # Matches both `File::open(...)` and `std::fs::File::open(...)` / `::std::fs::File::open(...)`
+                        compiled_forb.append((fc, re.compile(rf"(?:(?<![A-Za-z0-9_:])|(?<=::)){re.escape(fc)}\s*\(")))
+                        # If fully-qualified (e.g. `std::fs::File::open`), also match imported tail `File::open(...)`
+                        # when the file imports `std::fs::File` (or `use std::fs::{..., File, ...}` / `use std::fs::*`).
+                        segs = [s for s in fc.split("::") if s]
+                        if len(segs) >= 3:
+                            parent_mod = "::".join(segs[:-2])
+                            type_sym = segs[-2]
+                            tail_call = f"{type_sym}::{segs[-1]}"
+                            use_re = re.compile(
+                                rf"\buse\s+(?:::)?{re.escape(parent_mod)}::(?:{re.escape(type_sym)}\b|\{{[^;}}]*\b{re.escape(type_sym)}\b|\*)"
+                            )
+                            if use_re.search(stripped):
+                                compiled_forb.append(
+                                    (fc, re.compile(rf"(?<![A-Za-z0-9_:])(?:::)?{re.escape(tail_call)}\s*\("))
+                                )
                     for idx, s_line in enumerate(stripped_lines, start=1):
                         if _rust_has_rule0_ok(raw_lines, idx):
                             continue
@@ -853,6 +840,13 @@ def run_pattern_duplication_cli(
     """Execute `--audit-pattern-duplication` / `--write-pattern-ratchet` / `--check-pattern-ratchet`."""
     if not (args.audit_pattern_duplication or args.write_pattern_ratchet or args.check_pattern_ratchet):
         return 0, []
+    if args.write_pattern_ratchet and args.check_pattern_ratchet:
+        err_msg = "[PatternRatchetInvalid] --write-pattern-ratchet and --check-pattern-ratchet are mutually exclusive"
+        if args.json:
+            json_payload["pattern_duplication"] = {"ok": False, "errors": [err_msg]}
+        else:
+            print(f"SPEC VIOLATION: {err_msg}")
+        return 1, [err_msg]
 
     root = Path(root).resolve()
     spec_rel = eff_spec_dir if eff_spec_dir is not None else cfg.spec.spec_dir
@@ -891,6 +885,11 @@ def run_pattern_duplication_cli(
         r_errs, r_notices = check_pattern_ratchet(ratchet_path, report)
         errors.extend(r_errs)
         notices.extend(r_notices)
+        for hit in report["layer1_bypasses"]:
+            if hit.get("enforcement") == "enforce":
+                msg = str(hit["message"])
+                if msg not in errors:
+                    errors.append(msg)
     elif not args.write_pattern_ratchet:
         for hit in report["layer1_bypasses"]:
             if hit.get("enforcement") == "enforce":
@@ -935,14 +934,36 @@ def apply_validate_spec_patterns(
     errors: List[str],
     warnings: List[str],
     result: Dict[str, Any],
+    base_ref: Optional[str] = None,
 ) -> None:
     """Validate optional `spec/patterns/`, `canonical_bases`, and scoped pattern commitments during `validate_spec`."""
     from sdid._spec_patterns import audit_pattern_commitments, load_pattern_catalog
 
-    load_pattern_catalog(spec_path, root, spec_rel, errors)
+    catalog = load_pattern_catalog(spec_path, root, spec_rel, errors)
     canonical_bases = validate_canonical_bases(
         spec_path, root, spec_rel, errors, record_graph_errors=False
     )
+    for nid, node in sorted(nodes_by_id.items()):
+        for arch in node.get("pattern_archetypes") or ():
+            if arch not in catalog:
+                errors.append(
+                    f"[Patterns] Node {nid!r} declares unknown pattern_archetype {arch!r}; "
+                    f"known={sorted(catalog)}"
+                )
+    for cid, gc in sorted(governed_contracts.items()):
+        for arch in gc.get("pattern_archetypes") or ():
+            if arch not in catalog:
+                errors.append(
+                    f"[Patterns] Contract {cid!r} declares unknown pattern_archetype {arch!r}; "
+                    f"known={sorted(catalog)}"
+                )
+    for base in canonical_bases:
+        arch = str(base.get("archetype") or "")
+        if arch and arch not in catalog:
+            errors.append(
+                f"[CanonicalBases] Base {base.get('id')!r} declares unknown archetype {arch!r}; "
+                f"known={sorted(catalog)}"
+            )
     if canonical_bases:
         result["canonical_bases"] = canonical_bases
 
@@ -953,6 +974,7 @@ def apply_validate_spec_patterns(
         decs=decs,
         governed_contracts=governed_contracts,
         cfg=cfg,
+        base_ref=base_ref,
     )
     errors.extend(pat_errs)
     warnings.extend(pat_warns)
@@ -979,6 +1001,9 @@ def run_plugin_pattern_checks(root: Path, cfg: ProjectConfig) -> List[str]:
         return []
 
     violations: List[str] = list(base_errors)
+    if enforced_bases:
+        for hit in audit_canonical_base_bypasses(root, enforced_bases, cfg):
+            violations.append(str(hit["message"]))
     if ratchet_cfg:
         try:
             ratchet_path = resolve_pattern_ratchet_path(root, cfg)
@@ -987,8 +1012,7 @@ def run_plugin_pattern_checks(root: Path, cfg: ProjectConfig) -> List[str]:
             return violations
         report = build_pattern_duplication_report(root, canonical_bases, cfg)
         r_errs, _ = check_pattern_ratchet(ratchet_path, report)
-        violations.extend(r_errs)
-    elif enforced_bases:
-        for hit in audit_canonical_base_bypasses(root, enforced_bases, cfg):
-            violations.append(str(hit["message"]))
+        for err in r_errs:
+            if err not in violations:
+                violations.append(err)
     return violations
