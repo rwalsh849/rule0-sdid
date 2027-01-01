@@ -153,7 +153,7 @@ _RUST_RAW_IO_RE = re.compile(r"\b(?:std::fs::File::open|std::process::Command::n
 _RUST_MATCH_STATE_RE = re.compile(r"\bmatch\s*\(\s*[^,\n]+,\s*[^)\n]+\)")
 
 
-def _matches_pattern_glob(rel_posix: str, pattern: str) -> bool:
+def match_pattern_glob(rel_posix: str, pattern: str) -> bool:
     norm = strip_leading_dot_slash(rel_posix)
     pat = strip_leading_dot_slash(pattern)
     if not pat:
@@ -442,7 +442,7 @@ def match_patterns_for_context(
     for norm in target_paths:
         for pid, card in catalog.items():
             for glob_pat in card.get("path_globs") or ():
-                if _matches_pattern_glob(norm, str(glob_pat)):
+                if match_pattern_glob(norm, str(glob_pat)):
                     _record(pid, f"path_glob:{norm}")
                     break
         try:
@@ -468,7 +468,7 @@ def match_patterns_for_context(
 
         hit = False
         for norm in target_paths:
-            if norm == b_mod or any(_matches_pattern_glob(norm, g) for g in b_globs):
+            if norm == b_mod or any(match_pattern_glob(norm, g) for g in b_globs):
                 hit = True
                 break
         if not hit and b_arch and b_arch in trigger_reasons:

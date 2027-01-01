@@ -199,6 +199,7 @@ def validate_spec(
     config: Optional[ProjectConfig] = None,
     use_cache: bool = True,
     verify_installed_base: bool = False,
+    base_ref: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate all 5 core layers (plus optional Layer 6 `hazards/`) of `spec/` fail-closed."""
     root = Path(repo_root).resolve()
@@ -381,7 +382,7 @@ def validate_spec(
         result["abstract_declarations"] = abs_decl
     if specializations:
         result["specializations"] = specializations
-    apply_validate_spec_patterns(root, spec_path, spec_rel, nodes_by_id=nodes_by_id, caps=caps, decs=decs, governed_contracts=governed_contracts, cfg=cfg, errors=errors, warnings=warnings, result=result)
+    apply_validate_spec_patterns(root, spec_path, spec_rel, nodes_by_id=nodes_by_id, caps=caps, decs=decs, governed_contracts=governed_contracts, cfg=cfg, errors=errors, warnings=warnings, result=result, base_ref=base_ref)
     result["ok"] = not errors
     if warnings:
         result["warnings"] = warnings
@@ -861,6 +862,7 @@ def query_reopen_triggers(
     config: Optional[ProjectConfig] = None,
     use_cache: bool = True,
     verify_installed_base: bool = False,
+    base_ref: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return active `DEC-*` and Layer-6 `HAZ-*` `reopen_triggers` (optionally scoped to `--context-for` targets)."""
     root = Path(repo_root).resolve()
@@ -1417,6 +1419,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config=cfg,
             use_cache=not args.no_cache,
             verify_installed_base=bool(getattr(args, "verify_installed_base", False)),
+            base_ref=args.base_ref,
         )
         if args.check and args.base_ref and res["ok"]:
             trans = audit_accepted_spec_amendments(
@@ -1456,6 +1459,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "pending_decisions": len(res.get("pending_decisions", [])),
                     },
                 }
+                if res.get("warnings"):
+                    json_payload["check"]["warnings"] = list(res["warnings"])
             else:
                 if res["ok"]:
                     haz_n = len(res.get("hazards", {}))
@@ -1464,6 +1469,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         f"OK: {len(res['nodes'])} nodes, {len(res['schemas'])} schemas, "
                         f"{len(res['capabilities'])} capabilities, {len(res['decisions'])} decisions{haz_suffix} validated in {res['spec_dir']}"
                     )
+                    for warn in res.get("warnings") or ():
+                        print(f"SPEC WARNING: {warn}")
                 else:
                     for err in res["errors"]:
                         print(f"SPEC VIOLATION: {err}")
@@ -1824,6 +1831,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config=cfg,
             use_cache=not args.no_cache,
             verify_installed_base=bool(getattr(args, "verify_installed_base", False)),
+            base_ref=args.base_ref,
         )
         if not rt_res["ok"]:
             exit_code = 1

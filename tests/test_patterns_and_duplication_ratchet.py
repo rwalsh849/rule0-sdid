@@ -736,6 +736,67 @@ class TestPatternsBasesAndDuplicationRatchet(unittest.TestCase):
             )
             self.assertTrue(any("CONTRACT-002-new" in e and "PatternCommitmentMissing" in e for e in c_errs), c_errs)
 
+    def test_prerelease_hardening_rust_use_import_unknown_archetypes_cli_warnings_and_mutex_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bases = [
+                {
+                    "id": "rs_io",
+                    "language": "rust",
+                    "archetype": "ast-guard",
+                    "symbol": "safe_open",
+                    "module": "rust_core/src/gw.rs",
+                    "required_for_globs": ["rust_core/src/app/*.rs"],
+                    "forbidden_raw_calls": ["std::fs::File::open"],
+                    "enforcement": "enforce",
+                }
+            ]
+            _scaffold_min_spec_repo(root, canonical_bases=bases)
+            # Idiomatic Rust `use std::fs::File; File::open(...)` MUST be caught by `std::fs::File::open`
+            _write(
+                root / "rust_core/src/app/use_import.rs",
+                "use std::fs::File;\nuse crate::gw::safe_open;\npub fn f() { let _ = File::open(\"/proc/a\"); safe_open(); }\n",
+            )
+            cfg = load_config(root)
+            hits = audit_canonical_base_bypasses(root, bases, cfg)
+            self.assertEqual(len(hits), 1, hits)
+            self.assertEqual(hits[0]["kind"], "ChokePointBypass")
+
+            # `canonical_bases` compiles into `spec_graph.json` when present
+            comp = compile_index(root)
+            self.assertTrue(comp["ok"], comp["errors"])
+            gdoc = json.loads((root / "spec/spec_graph.json").read_text(encoding="utf-8"))
+            self.assertEqual([b["id"] for b in gdoc.get("canonical_bases") or ()], ["rs_io"])
+
+            # `--write-pattern-ratchet` + `--check-pattern-ratchet` together fails closed
+            buf_mx = io.StringIO()
+            with contextlib.redirect_stdout(buf_mx):
+                rc_mx = spec_main(["--repo-root", str(root), "--write-pattern-ratchet", "--check-pattern-ratchet", "--json"])
+            self.assertEqual(rc_mx, 1)
+            self.assertIn("mutually exclusive", buf_mx.getvalue())
+
+            # Unknown `pattern_archetypes` typo fails closed in `validate_spec`
+            _scaffold_min_spec_repo(
+                root,
+                nodes=[
+                    {
+                        "id": "py_guard",
+                        "name": "G",
+                        "tier": "service",
+                        "purpose": "G",
+                        "depends_on": [],
+                        "forbidden_deps": [],
+                        "capabilities": ["CAP-001"],
+                        "module_globs": ["src/*.py"],
+                        "pattern_archetypes": ["ast_guard_typo"],
+                    }
+                ],
+            )
+            (root / "spec/capabilities/CAP-002.md").unlink()
+            val_typo = validate_spec(root)
+            self.assertFalse(val_typo["ok"])
+            self.assertTrue(any("ast_guard_typo" in e for e in val_typo["errors"]), val_typo["errors"])
+
     def test_classic_repo_compiled_index_omits_optional_pattern_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

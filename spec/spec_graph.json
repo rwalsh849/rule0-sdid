@@ -238,6 +238,7 @@
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_canonical_bases_python_and_rust_injection_and_choke_point_enforcement",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_hardened_rust_cfg_test_arrays_global_paths_rule0_ok_contracts_and_symlinks",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_hybrid_python_and_rust_pattern_triggers_and_repo_overrides",
+        "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_prerelease_hardening_rust_use_import_unknown_archetypes_cli_warnings_and_mutex_flags",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_scoped_pattern_commitment_advise_vs_enforce_and_grandfathering",
         "tests/test_patterns_and_duplication_ratchet.py::TestPatternsBasesAndDuplicationRatchet::test_two_layer_python_and_rust_clone_detection_and_one_way_ratchet_cli",
         "tests/test_pre_edit_context_receipts.py::TestPreEditContextReceipts::test_node_level_session_receipt_covers_siblings_and_cli_prewarm_dual_profile",

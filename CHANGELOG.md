@@ -2,6 +2,29 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.18.0 (2026-12-31)
+
+Minor feature release adding hybrid Python+Rust design pattern injection, scoped pre-edit pattern commitment validation, a `system_graph.json` `canonical_bases` registry with Python/Rust choke-point checks, and a two-layer brownfield duplication audit & one-way ratchet (`#117`–`#121`, PR #122), hardened via Pre-Release Tier-2 Zero-Context Cold Audit.
+
+### Added & Hardened
+- **Hybrid Python + Rust Design Pattern Catalog & `--context-for` Triggers (`sdid/_spec_patterns.py`, `sdid/_spec_analysis.py` — `#118`, PR #122):**
+  - Bundled 8 dual-language pattern cards (`ast-guard`, `snapshot-dto`, `offline-sync`, `multi-backend`, `protocol-parser`, `bounded-queue`, `state-machine`, `boundary-validator`) with repo-local overrides in `spec/patterns/*.md`.
+  - Deterministic triggering via `pattern_archetypes` tags on `system_graph.json` nodes / `CONTRACT-*` frontmatter, POSIX globs, Python `ast`, and Rust `sdid/_spec_rust.py` scanning, injecting language-filtered guidance inside `sdid spec --context-for`.
+  - Fails closed on unknown `pattern_archetypes` or `canonical_bases.archetype` typos during `validate_spec`.
+- **Scoped Pre-Edit Pattern Commitment (`sdid/_spec_patterns.py`, `sdid/config.py`, `sdid/spec.py`, `sdid/rule0_plugin.py` — `#119`, PR #122):**
+  - Supports optional `design_pattern` and `rejected_antipattern` frontmatter on `DEC-*` and governed `CONTRACT-*` docs.
+  - Added typed `spec.pattern_commitment_policy` (`"off"` | `"advise"` default | `"enforce"`) wired through `sdid spec --check [--base-ref <ref>]` (printing `SPEC WARNING:` / JSON `warnings` in `advise` mode) and `SdidPlugin.on_check_diff()`.
+- **`canonical_bases` Registry & Python/Rust Choke-Point Checks (`sdid/_spec_pattern_ratchet.py`, `sdid/_spec_analysis.py` — `#120`, PR #122):**
+  - Supports optional top-level `canonical_bases` in `system_graph.json` (compiled into `spec_graph.json` only when present, preserving 100% byte-identity for classic SDID repos) and surfaces matching bases in `--context-for`.
+  - Detects Python (`ast`) and Rust (`strip_rust_comments_and_literals` + `strip_rust_cfg_test_blocks`, catching both `use std::fs::File; File::open(...)` and `::std::fs::File::open(...)`) bypasses (`[CanonicalBaseBypass]`, `[ChokePointBypass]`) while honoring `# rule0-ok:` / `// rule0-ok:`.
+- **Two-Layer Brownfield Duplication Audit & One-Way Ratchet (`sdid/_spec_pattern_ratchet.py`, `sdid/spec.py`, `sdid/rule0_plugin.py` — `#121`, PR #122):**
+  - Added `sdid spec --audit-pattern-duplication [--write-pattern-ratchet] [--check-pattern-ratchet] [--pattern-ratchet-path PATH]` covering Layer 1 bypasses and Layer 2 normalized Python AST + Rust stripped-token structural clones, backed by atomic `.agents/sdid_pattern_ratchet.json` one-way burn-down manifests and `SdidPlugin.on_check()`.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.17.0` → `0.18.0`):** Zero breaking CLI, schema, or compiled-index changes for classic SDID repositories not declaring `pattern_archetypes`, `canonical_bases`, or `spec/patterns/`.
+- **Opt-in defaults:** `spec.pattern_commitment_policy` defaults to `"advise"` (existing `accepted`/`active` docs grandfathered); `canonical_bases` default to `enforcement: "advise"`; `spec.pattern_ratchet_path` defaults to `null` (disabled).
+- **Recommended companion trio:** `pip install -U "rule0==2.8.0" "rule0-sdid==0.18.0" "rule0-poweruser==0.3.0"`.
+
 ## 0.17.0 (2026-12-31)
 
 Minor feature release extending declarative YAML state machines with SI-typed symbolic thresholds (`#112`) and cross-FSM product verification (`#111`), and adding pure-stdlib Rust (`*.rs`) polyglot behavior-token coverage and `use` import boundary guards (`#114`, PR #115).

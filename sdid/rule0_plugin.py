@@ -1506,10 +1506,15 @@ class SdidPlugin(_Rule0PluginBase):
                     violations.append(str(exc))
                     spec_path = None
                 if spec_path is not None and spec_path.is_dir():
-                    val_c = validate_spec_fn(root, spec_dir=config.spec.spec_dir, config=config)
+                    eff_base = str(resolved_base or base_ref) if (resolved_base or base_ref) else None
+                    val_c = validate_spec_fn(root, spec_dir=config.spec.spec_dir, config=config, base_ref=eff_base)
                     seen_c = set(violations)
                     for err in val_c.get("errors") or ():
-                        if ("[Contracts]" in err or "[SpecContract" in err) and err not in seen_c:
+                        if (
+                            "[Contracts]" in err
+                            or "[SpecContract" in err
+                            or "[PatternCommitment" in err
+                        ) and err not in seen_c:
                             seen_c.add(err)
                             violations.append(err)
                     cc_res = audit_contracts_diff(

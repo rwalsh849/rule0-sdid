@@ -1913,6 +1913,8 @@ def render_compiled_index(
         graph_payload["repo_inheritance"] = validated["repo_inheritance"]
     if validated.get("abstract_declarations"):
         graph_payload["abstract_declarations"] = validated["abstract_declarations"]
+    if validated.get("canonical_bases"):
+        graph_payload["canonical_bases"] = validated["canonical_bases"]
     inherited_index = build_inherited_context_entries(validated)
     if inherited_index:
         graph_payload["specializations"] = inherited_index
