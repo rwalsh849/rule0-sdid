@@ -862,7 +862,6 @@ def query_reopen_triggers(
     config: Optional[ProjectConfig] = None,
     use_cache: bool = True,
     verify_installed_base: bool = False,
-    base_ref: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return active `DEC-*` and Layer-6 `HAZ-*` `reopen_triggers` (optionally scoped to `--context-for` targets)."""
     root = Path(repo_root).resolve()
