@@ -1830,7 +1830,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config=cfg,
             use_cache=not args.no_cache,
             verify_installed_base=bool(getattr(args, "verify_installed_base", False)),
-            base_ref=args.base_ref,
         )
         if not rt_res["ok"]:
             exit_code = 1
