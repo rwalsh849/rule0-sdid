@@ -43,6 +43,7 @@ VALID_SPEC_WORKFLOW_MODES: Tuple[str, ...] = ("iterative", "spec_first")
 VALID_SPEC_INDEX_MODES: Tuple[str, ...] = ("auto", "full", "compact")
 DEFAULT_SPEC_INDEX_MAX_BYTES: int = 24_000
 VALID_HYGIENE_POLICIES: Tuple[str, ...] = ("off", "advise", "enforce")
+VALID_STDLIB_FIRST_POLICIES: Tuple[str, ...] = ("off", "advise", "warn", "enforce")
 VALID_STALE_DECISION_LINK_POLICIES: Tuple[str, ...] = ("off", "warn", "enforce")
 VALID_SPEC_LINT_POLICIES: Tuple[str, ...] = ("off", "warn", "error")
 DEFAULT_MAX_PROSE_CODE_REFS_PER_DOC: int = 2
@@ -245,6 +246,7 @@ class SpecConfig:
     forbid_uncalibrated_sim_for_accepted: bool = False
     pattern_commitment_policy: str = "advise"
     pattern_ratchet_path: Optional[str] = None
+    stdlib_first_policy: Optional[str] = None
 
 
 def resolve_prose_code_ref_hygiene_policy(spec_cfg: Any) -> str:
@@ -349,6 +351,7 @@ _KNOWN_SPEC_KEYS = frozenset(
         "forbid_uncalibrated_sim_for_accepted",
         "pattern_commitment_policy",
         "pattern_ratchet_path",
+        "stdlib_first_policy",
     }
 )
 
@@ -719,6 +722,14 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
     pattern_ratchet_path: Optional[str] = defaults.pattern_ratchet_path
     if raw.get("pattern_ratchet_path") is not None:
         pattern_ratchet_path = _require_str(raw["pattern_ratchet_path"], "spec.pattern_ratchet_path")
+    stdlib_first_policy: Optional[str] = defaults.stdlib_first_policy
+    if "stdlib_first_policy" in raw and raw["stdlib_first_policy"] is not None:
+        stdlib_first_policy = _require_str(raw["stdlib_first_policy"], "spec.stdlib_first_policy")
+        if stdlib_first_policy not in VALID_STDLIB_FIRST_POLICIES:
+            raise ConfigError(
+                f"Config field 'spec.stdlib_first_policy' must be one of {VALID_STDLIB_FIRST_POLICIES}, "
+                f"got {stdlib_first_policy!r}"
+            )
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -851,6 +862,7 @@ def _parse_spec_section(raw: Mapping[str, Any], *, strict_src_dirs: Sequence[str
         else defaults.forbid_uncalibrated_sim_for_accepted,
         pattern_commitment_policy=pattern_commitment_policy,
         pattern_ratchet_path=pattern_ratchet_path,
+        stdlib_first_policy=stdlib_first_policy,
     )
 
 

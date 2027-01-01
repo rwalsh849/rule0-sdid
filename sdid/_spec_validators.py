@@ -876,7 +876,7 @@ def validate_decisions(
                 dec_entry["advisory_only"] = fm["advisory_only"]
             else:
                 errors.append(f"[Decisions] {rel}: 'advisory_only' must be a boolean when provided")
-        for pat_key in ("design_pattern", "rejected_antipattern"):
+        for pat_key in ("design_pattern", "rejected_antipattern", "language_feature_or_stdlib"):
             if pat_key in fm and fm[pat_key] is not None:
                 raw_pv = fm[pat_key]
                 if isinstance(raw_pv, str) and raw_pv.strip():

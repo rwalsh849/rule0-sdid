@@ -1514,6 +1514,7 @@ class SdidPlugin(_Rule0PluginBase):
                             "[Contracts]" in err
                             or "[SpecContract" in err
                             or "[PatternCommitment" in err
+                            or "[StdlibFirst" in err
                         ) and err not in seen_c:
                             seen_c.add(err)
                             violations.append(err)

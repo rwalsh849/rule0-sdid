@@ -43,7 +43,8 @@
         "require_sim_coverage_on_decisions": { "type": "boolean", "default": false },
         "forbid_uncalibrated_sim_for_accepted": { "type": "boolean", "default": false },
         "pattern_commitment_policy": { "type": "string", "enum": ["off", "advise", "enforce"], "default": "advise" },
-        "pattern_ratchet_path": { "type": ["string", "null"], "default": null }
+        "pattern_ratchet_path": { "type": ["string", "null"], "default": null },
+        "stdlib_first_policy": { "type": ["string", "null"], "enum": ["off", "advise", "warn", "enforce", null], "default": null }
       }
     },
     "ledger": {

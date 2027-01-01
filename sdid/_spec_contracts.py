@@ -68,6 +68,7 @@ CONTRACT_ALLOWED_FRONTMATTER_KEYS: frozenset[str] = frozenset(
         "pattern_archetypes",
         "design_pattern",
         "rejected_antipattern",
+        "language_feature_or_stdlib",
         "source_issues",
         "source_prs",
     }
@@ -450,7 +451,7 @@ def validate_governed_contracts(
                     governed[cid]["pattern_archetypes"] = pa_list
             except SpecGuardError as exc:
                 errors.append(f"[Contracts] {exc}")
-        for pat_key in ("design_pattern", "rejected_antipattern"):
+        for pat_key in ("design_pattern", "rejected_antipattern", "language_feature_or_stdlib"):
             if pat_key in fm and fm[pat_key] is not None:
                 raw_pv = fm[pat_key]
                 if isinstance(raw_pv, str) and raw_pv.strip():
