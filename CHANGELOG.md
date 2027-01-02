@@ -2,6 +2,19 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.20.0 (2027-01-02)
+
+Minor feature release adding the `persistent-ingest-circuit-breaker` clean-room resilience pattern card and aligning `circuit-breaker` with `enum.StrEnum` (`#136`, PR #137), verified via Pre-Release Tier-2 Zero-Context Cold Audit (`P0=0, P1=0`).
+
+### Added & Refined
+- **`persistent-ingest-circuit-breaker` Resilience Pattern Card & `StrEnum` Alignment (`sdid/_spec_pattern_catalog_extended.py`, `sdid/_spec_patterns.py`, `spec/capabilities/CAP-002.md`, `tests/test_cleanroom_pattern_catalog_126.py` — `#136`, PR #137):**
+  - Expanded `BUILTIN_PATTERN_CATALOG` from 27 to 28 clean-room Intent Cards with `persistent-ingest-circuit-breaker` (cross-run SQLite/durable failure streak & cooldown tracking for scheduled ingestion/replay pipelines) across all 5 languages (`python`, `rust`, `typescript`, `cpp`, `gdscript`), deterministic AST/token triggers, and clean-room provenance verification.
+  - Aligned `circuit-breaker` Python realization metadata with native `enum.StrEnum`.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.19.0` → `0.20.0`):** Zero breaking CLI, schema, or compiled-index changes for existing SDID repositories.
+- **Recommended companion trio:** `pip install -U "rule0==2.10.0" "rule0-sdid==0.20.0" "rule0-poweruser==0.5.0"`.
+
 ## 0.19.0 (2027-01-01)
 
 Minor feature release completing the polyglot pattern catalog, clean-room provenance verification, stdlib-first idiom gates, and Layer-3 structural anti-pattern detectors + `looking-for-trouble` hotspot triage epic (`#124`–`#129`, PR #130–PR #134).
