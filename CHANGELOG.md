@@ -2,6 +2,30 @@
 
 All notable changes to `sdid` are documented in this file.
 
+## 0.19.0 (2027-01-01)
+
+Minor feature release completing the polyglot pattern catalog, clean-room provenance verification, stdlib-first idiom gates, and Layer-3 structural anti-pattern detectors + `looking-for-trouble` hotspot triage epic (`#124`–`#129`, PR #130–PR #134).
+
+### Added
+- **Two-Tier Polyglot Pattern Catalog Schema (`sdid/_spec_patterns.py`, `sdid/_spec_yaml.py`, `tests/test_patterns_and_duplication_ratchet.py` — `#125`, PR #130):**
+  - Upgraded `BUILTIN_PATTERN_CATALOG` to a two-tier schema combining Tier A language-independent Intent Cards (`category`, `problem_force`, `invariant_contract`, `structural_smells`, `when_not_to_use`, `norvig_dissolution`, `provenance`) with Tier B 5-language Realization Maps (`python`, `rust`, `typescript`, `cpp`, `gdscript`) using the validated status enum (`native_feature | stdlib | idiom | pattern_needed | anti_pattern`) and `stdlib_primitives`.
+  - Preserved 100% backwards compatibility with v0.18.0 pattern cards and updated `sdid spec --context-for` to surface concise Tier A intent metadata and language-filtered Tier B realizations.
+- **27 Clean-Room Pattern Cards & Zero-Encumbrance Provenance Verifier (`sdid/_spec_pattern_catalog_extended.py`, `sdid/_spec_patterns.py`, `sdid/spec.py`, `tests/test_cleanroom_pattern_catalog_126.py` — `#126`, PR #131):**
+  - Expanded `BUILTIN_PATTERN_CATALOG` from 8 to 27 100%-original clean-room Intent Cards across 6 categories (`creational`, `structural`, `behavioral`, `concurrency`, `resilience`, `safety-systems`).
+  - Added deterministic `validate_pattern_provenance()` and `sdid spec --check-pattern-provenance` failing closed on third-party copyright/license/copied-source encumbrance markers.
+- **Python & Rust Stdlib-Reinvention AST Checks & Stdlib-First Frontmatter Gate (`sdid/_spec_stdlib_idioms.py`, `sdid/_spec_pattern_ratchet.py`, `sdid/config.py`, `tests/test_stdlib_reinvention_gates_127.py` — `#127`, PR #132):**
+  - Added 12 deterministic pure-stdlib detectors (8 Python AST idioms + 4 Rust stripped-token idioms) linked to Tier B `stdlib_primitives`, backed by a monotonic `stdlib_reinventions` ratchet (`--audit-stdlib-idioms`, `--write-stdlib-ratchet`, `--check-stdlib-ratchet`).
+  - Added `DEC-*`/`CONTRACT-*` `language_feature_or_stdlib` frontmatter validation controlled by typed `spec.stdlib_first_policy` (`"off"` | `"advise"` default | `"warn"` | `"enforce"`).
+- **Layer-3 Structural Anti-Pattern Detectors & Monotonic Ratchet (`sdid/_spec_antipatterns.py`, `sdid/spec.py`, `tests/test_layer3_antipatterns_128.py` — `#128`, PR #133):**
+  - Added 5 deterministic pure-stdlib Python AST structural anti-pattern detectors (`flag-web`, `raw-dict-soup`, `discriminant-switch`, `mixed-io-domain`, `temporal-coupling`) linked to canonical Tier A Intent Cards, honoring `# rule0-ok:` exemptions and atomic one-way brownfield ratchets (`--audit-antipatterns`, `--write-antipattern-ratchet`, `--check-antipattern-ratchet`, `--antipattern-ratchet`).
+- **Layer-3 Anti-Pattern Hotspots for `looking-for-trouble` Triage (`sdid/_spec_antipattern_hotspots.py`, `sdid/_spec_antipatterns.py`, `sdid/spec.py`, `tests/test_lft_antipattern_hotspots_129.py` — `#129`, PR #134):**
+  - Added `sdid spec --antipattern-hotspots [--hotspot-top N] [--hotspot-format markdown|json]` exporting deterministically ranked structural hotspots with bounded evidence snippets, linked Intent Card guidance, and `stdlib_primitives` for cold-context architectural triage.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.18.0` → `0.19.0`):** Zero breaking CLI, schema, or compiled-index changes for existing SDID repositories. All v0.18.0 custom `spec/patterns/*.md` cards remain 100% valid.
+- **Opt-in defaults:** `spec.stdlib_first_policy` defaults to `"advise"` (existing `accepted`/`active` docs grandfathered); Layer-3 anti-pattern and stdlib-reinvention ratchets are strictly opt-in until initialized via `--write-antipattern-ratchet` / `--write-stdlib-ratchet`.
+- **Recommended companion trio:** `pip install -U "rule0==2.9.0" "rule0-sdid==0.19.0" "rule0-poweruser==0.4.0"`.
+
 ## 0.18.0 (2026-12-31)
 
 Minor feature release adding hybrid Python+Rust design pattern injection, scoped pre-edit pattern commitment validation, a `system_graph.json` `canonical_bases` registry with Python/Rust choke-point checks, and a two-layer brownfield duplication audit & one-way ratchet (`#117`–`#121`, PR #122), hardened via Pre-Release Tier-2 Zero-Context Cold Audit.
