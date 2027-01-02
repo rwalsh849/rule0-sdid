@@ -462,3 +462,15 @@ Fixing a production escape or deployment rollback with only a code patch + unit 
 1. Encode the operational boundary or failure class in **`spec/hazards/HAZ-*.md`** (or `anti_specs` / `reopen_triggers` on the owning **`DEC-*.md`**) linking the incident's `issue` / `pr` / `ref`.
 2. Upgrade `sim_coverage` (e.g., `sim_modeled_uncalibrated` → `sim_executable` with empirical calibration or `hw_gate_refs`) so future designs cannot silently assume unverified runtime behavior.
 3. Track closure read-only via `s5_to_s0_graduation` in `sdid spec --scorecard` (`observability: "unmeasured"` when no incident log exists, never a false `100%`).
+
+---
+
+## 20. Clean-Room Polyglot Design Patterns Collection (`--context-for` & `--check-pattern-provenance`)
+
+`sdid spec` ships a built-in **28-card Two-Tier Clean-Room Design Patterns Collection** (`sdid/_spec_patterns.py` + `sdid/_spec_pattern_catalog_extended.py`, extensible via repo-local `spec/patterns/*.md`) verified zero-encumbrance under `Apache-2.0` (`authorship: "original-clean-room"`) via `sdid spec --check-pattern-provenance`:
+
+- **Tier A (Language-Independent Intent Card):** `category` (`creational`, `structural`, `behavioral`, `concurrency`, `resilience`, `safety-systems`), `pattern`/`intent`, `problem_force`, `invariant_contract`, `structural_smells`, `when_not_to_use`, `anti_pattern`, optional `norvig_dissolution` tags, and clean-room `provenance`.
+- **Tier B (5-Language Realization Map):** Per-language `realizations` for `python`, `rust`, `typescript`, `cpp`, and `gdscript` (`status`: `native_feature | stdlib | idiom | pattern_needed | anti_pattern`, `guidance`, `stdlib_primitives`, and `linter_rules`), filtered automatically to the target file's language inside `sdid spec --context-for`.
+- **Companion Resilience Breakers (`circuit-breaker` vs. `persistent-ingest-circuit-breaker`):**
+  - `circuit-breaker`: In-process monotonic-clock RPC circuit breaker (`enum.StrEnum` + `time.monotonic()` + `threading.Lock` in Python; `std::time::Instant` + `Mutex` in Rust) for long-lived service clients.
+  - `persistent-ingest-circuit-breaker`: Companion archetype for ephemeral scheduled multi-source ingestion, connector, harvester, watermark-store, and incremental sync modules—persisting per-`source_id` `CLOSED | OPEN | HALF_OPEN` state atomically alongside sync watermarks, gating `record_success()` strictly after full body read + WAF/challenge screening + payload parsing, enforcing single-probe `HALF_OPEN` recovery without cursor advancement on failure, and separating local auth/credential expiry from breaker cooldowns. Triggered automatically via targeted ingest/connector/harvester/watermark/sync path globs and deterministic Python AST / Rust token signals without noisy false positives on unrelated utility or in-process RPC breaker modules.

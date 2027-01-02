@@ -664,6 +664,12 @@ _RUST_BOUNDED_QUEUE_RE = re.compile(r"\b(?:VecDeque|sync_channel|Bounded|RingBuf
 _RUST_AST_GUARD_RE = re.compile(r"\b(?:proc_macro|proc_macro2|syn::|clippy::disallowed)")
 _RUST_RAW_IO_RE = re.compile(r"\b(?:std::fs::File::open|std::process::Command::new|std::fs::read_to_string)\b")
 _RUST_MATCH_STATE_RE = re.compile(r"\bmatch\s*\(\s*[^,\n]+,\s*[^)\n]+\)")
+_RUST_BREAKER_SIGNAL_RE = re.compile(
+    r"\b(?:HalfOpen|record_success|record_failure|consecutive_failures)\b"
+)
+_RUST_PERSIST_INGEST_RE = re.compile(
+    r"\b(?:fs::rename|std::fs::rename|sync_all|rusqlite|sqlx|watermark|opened_at_utc|checkpoint_cursor)\b"
+)
 
 
 def match_pattern_glob(rel_posix: str, pattern: str) -> bool:
@@ -1092,6 +1098,29 @@ def detect_python_file_pattern_triggers(file_path: Path, rel_posix: str) -> List
     has_protocol_or_abc = False
     has_queue_or_deque = False
     has_sqlite_or_replace = False
+    has_half_open = False
+    has_record_success = False
+    has_record_failure = False
+    has_consecutive_failures = False
+    has_cooldown_or_opened = False
+    has_persist_ingest_ident = False
+
+    def _inspect_breaker_ident(ident: str) -> None:
+        nonlocal has_half_open, has_record_success, has_record_failure
+        nonlocal has_consecutive_failures, has_cooldown_or_opened, has_persist_ingest_ident
+        low = ident.lower()
+        if ident == "HALF_OPEN" or low == "half_open":
+            has_half_open = True
+        elif low == "record_success":
+            has_record_success = True
+        elif low == "record_failure":
+            has_record_failure = True
+        elif low == "consecutive_failures":
+            has_consecutive_failures = True
+        elif low in ("cooldown_sec", "cooldown_s", "cooldown_seconds", "cooldown", "opened_at", "opened_at_utc"):
+            has_cooldown_or_opened = True
+        if "watermark" in low or low in ("opened_at_utc", "checkpoint_cursor"):
+            has_persist_ingest_ident = True
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1107,6 +1136,7 @@ def detect_python_file_pattern_triggers(file_path: Path, rel_posix: str) -> List
                 elif alias.name == "dataclass":
                     has_dataclass = True
         elif isinstance(node, ast.ClassDef):
+            _inspect_breaker_ident(node.name)
             for dec in node.decorator_list:
                 dec_name = dec.id if isinstance(dec, ast.Name) else (
                     dec.func.id if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name) else ""
@@ -1117,14 +1147,24 @@ def detect_python_file_pattern_triggers(file_path: Path, rel_posix: str) -> List
                 bname = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else "")
                 if bname in ("Protocol", "ABC"):
                     has_protocol_or_abc = True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _inspect_breaker_ident(node.name)
+        elif isinstance(node, ast.arg):
+            _inspect_breaker_ident(node.arg)
+        elif isinstance(node, ast.Name):
+            _inspect_breaker_ident(node.id)
         elif isinstance(node, ast.AnnAssign):
             if isinstance(node.annotation, ast.Name) and node.annotation.id == "float":
                 has_float_ann = True
         elif isinstance(node, ast.Attribute):
+            _inspect_breaker_ident(node.attr)
             if node.attr == "replace" and isinstance(node.value, ast.Name) and node.value.id == "os":
                 has_sqlite_or_replace = True
             elif node.attr in ("deque", "Queue"):
                 has_queue_or_deque = True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in ("HALF_OPEN", "half_open"):
+                has_half_open = True
 
     if "ast" in imports and any(tok in rel_posix.lower() for tok in ("guard", "check", "lint", "audit")):
         _add("ast-guard", f"python_ast_import:{rel_posix}")
@@ -1138,6 +1178,19 @@ def detect_python_file_pattern_triggers(file_path: Path, rel_posix: str) -> List
         tok in rel_posix.lower() for tok in ("outbox", "spool", "sync", "ledger", "state")
     ):
         _add("offline-sync", f"python_outbox_sync:{rel_posix}")
+    has_breaker_signal = (
+        has_half_open
+        or (has_record_success and has_record_failure)
+        or (has_consecutive_failures and has_cooldown_or_opened)
+    )
+    has_persist_ingest_signal = (
+        "sqlite3" in imports
+        or has_sqlite_or_replace
+        or has_persist_ingest_ident
+        or any(tok in rel_posix.lower() for tok in ("ingest", "connector", "harvester", "watermark"))
+    )
+    if has_breaker_signal and has_persist_ingest_signal:
+        _add("persistent-ingest-circuit-breaker", f"python_persistent_ingest_breaker:{rel_posix}")
     return hits
 
 
@@ -1173,6 +1226,11 @@ def detect_rust_file_pattern_triggers(file_path: Path, rel_posix: str) -> List[T
         _add("boundary-validator", f"rust_try_from:{rel_posix}")
     if _RUST_MATCH_STATE_RE.search(stripped) and any(tok in rel_posix.lower() for tok in ("fsm", "state")):
         _add("state-machine", f"rust_state_match:{rel_posix}")
+    if _RUST_BREAKER_SIGNAL_RE.search(stripped) and (
+        _RUST_PERSIST_INGEST_RE.search(stripped)
+        or any(tok in rel_posix.lower() for tok in ("ingest", "connector", "harvester", "watermark"))
+    ):
+        _add("persistent-ingest-circuit-breaker", f"rust_persistent_ingest_breaker:{rel_posix}")
     return hits
 
 
