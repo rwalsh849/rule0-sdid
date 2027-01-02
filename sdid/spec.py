@@ -1105,9 +1105,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--format",
         dest="assurance_format",
-        choices=VALID_ASSURANCE_FORMATS,
-        default="md",
-        help="With --export-assurance-brief, output format: md (default) or json",
+        choices=(*VALID_ASSURANCE_FORMATS, "markdown"),
+        default=None,
+        help="Output format for --export-assurance-brief (md|json) or --antipattern-hotspots/--audit-antipatterns (markdown|md|json)",
     )
     parser.add_argument(
         "--output",
@@ -1344,10 +1344,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.budget_bytes is not None and args.budget_bytes < 1024:
         parser.error("--budget-bytes must be >= 1024")
     validate_snapshot_args(parser, args)
-    validate_antipattern_cli_args(parser, args)
     _spec_spec.validate_specialization_cli_args(parser, args)
 
-    if not any([
+    has_non_antipattern_action = any([
         args.check, args.hazards, args.compile_index, args.check_index_fresh, args.scaffold_missing_caps,
         args.coverage_report, args.check_graph_imports, args.check_tier_inversion, args.check_module_coverage,
         args.check_api_drift, args.check_spec_first, args.check_accepted_amendments, args.check_polyglot_roots,
@@ -1360,8 +1359,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.diff_external_lock is not None, args.scorecard, args.audit_gaps, args.record_gap, args.ack_gaps,
         args.check_prose_code_ref_hygiene, args.check_leaf_doc_size, args.check_spec_links, args.check_bare_issue_refs,
         args.check_amendment_rationale, args.check_machines, _spec_spec.has_specialization_action(args),
-        has_pattern_cli_action(args), has_antipattern_cli_action(args),
-    ]):
+        has_pattern_cli_action(args),
+    ])
+    validate_antipattern_cli_args(parser, args, has_other_actions=has_non_antipattern_action)
+    if not (has_non_antipattern_action or has_antipattern_cli_action(args)):
         parser.error(
             "Specify at least one action: --check, --hazards, --compile-index, --check-index-fresh, "
             "--scaffold-missing-caps, --coverage-report, --check-graph-imports, --check-module-coverage, "

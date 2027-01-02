@@ -147,6 +147,8 @@
         "tests/test_java_polyglot_parity.py::TestJavaPolyglotGraphImportsAndJUnitParity::test_java_graph_imports_forbidden_undeclared_sibling_and_comments_ignored",
         "tests/test_layer3_antipatterns_128.py::TestLayer3AntipatternDetectors::test_cold_audit_hardening_edge_cases_and_fail_closed_regressions",
         "tests/test_layer3_antipatterns_128.py::TestLayer3AntipatternDetectors::test_negative_ratchet_missing_corrupt_symlink_escape_and_thresholds_fail_closed",
+        "tests/test_lft_antipattern_hotspots_129.py::TestLftAntipatternHotspots::test_cold_audit_hardening_fan_in_graph_schema_cli_and_edge_cases",
+        "tests/test_lft_antipattern_hotspots_129.py::TestLftAntipatternHotspots::test_negative_invalid_top_format_catalog_symlink_and_parse_errors_fail_closed",
         "tests/test_machines.py::TestDeclarativeStateMachines::test_runtime_engine_before_after_checks_and_atomic_rollback",
         "tests/test_machines_thresholds_and_product.py::TestMachineProductVerification::test_cold_audit_hardening_block_scalar_monotonicity_global_product_and_confinement",
         "tests/test_machines_thresholds_and_product.py::TestMachineProductVerification::test_negative_forbidden_joint_state_and_deadlock_trap_fail_closed",
@@ -189,6 +191,7 @@
         "rwalsh849/rule0-sdid#126",
         "rwalsh849/rule0-sdid#127",
         "rwalsh849/rule0-sdid#128",
+        "rwalsh849/rule0-sdid#129",
         "rwalsh849/rule0-sdid#3",
         "rwalsh849/rule0-sdid#32",
         "rwalsh849/rule0-sdid#33",
@@ -249,6 +252,9 @@
         "tests/test_layer3_antipatterns_128.py::TestLayer3AntipatternDetectors::test_detector_mixed_io_domain_respects_graph_tiers_archetypes_and_aliases",
         "tests/test_layer3_antipatterns_128.py::TestLayer3AntipatternDetectors::test_detector_raw_dict_soup_intra_and_cross_module_and_negatives",
         "tests/test_layer3_antipatterns_128.py::TestLayer3AntipatternDetectors::test_detector_temporal_coupling_positive_and_clean_negatives",
+        "tests/test_lft_antipattern_hotspots_129.py::TestLftAntipatternHotspots::test_cli_antipattern_hotspots_json_markdown_top_and_audit_integration",
+        "tests/test_lft_antipattern_hotspots_129.py::TestLftAntipatternHotspots::test_markdown_rendering_determinism_top_truncation_and_empty_hotspots",
+        "tests/test_lft_antipattern_hotspots_129.py::TestLftAntipatternHotspots::test_ranked_hotspots_roi_fan_in_and_two_tier_catalog_enrichment",
         "tests/test_machines.py::TestDeclarativeStateMachines::test_exhaustive_conformance_helper",
         "tests/test_machines.py::TestDeclarativeStateMachines::test_spec_compiler_byte_identity_cli_and_cross_repo_sha256_lock",
         "tests/test_machines_thresholds_and_product.py::TestMachineProductVerification::test_check_product_passes_valid_coupled_cluster_and_pairwise_summary",
@@ -425,7 +431,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 44,
+    "issue_count": 45,
     "issues": {
       "rwalsh849/rule0-sdid#1": {
         "capabilities": [
@@ -521,6 +527,12 @@
         "decisions": []
       },
       "rwalsh849/rule0-sdid#128": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-sdid#129": {
         "capabilities": [
           "CAP-002"
         ],
@@ -721,6 +733,7 @@
       "rwalsh849/rule0-sdid#126",
       "rwalsh849/rule0-sdid#127",
       "rwalsh849/rule0-sdid#128",
+      "rwalsh849/rule0-sdid#129",
       "rwalsh849/rule0-sdid#13",
       "rwalsh849/rule0-sdid#23",
       "rwalsh849/rule0-sdid#3",

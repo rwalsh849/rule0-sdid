@@ -192,7 +192,7 @@ def _is_test_path(rel_posix: str) -> bool:
     return fname.startswith("test_") or fname.endswith("_test.py")
 
 
-def _iter_python_source_files(root: Path, cfg: ProjectConfig) -> List[Tuple[Path, str]]:
+def iter_antipattern_python_files(root: Path, cfg: ProjectConfig) -> List[Tuple[Path, str]]:
     root_res = Path(root).resolve()
     skip_dirs = set(
         getattr(cfg.rule0, "skip_dirs", ())
@@ -1651,7 +1651,7 @@ def audit_antipatterns(
     findings: List[Dict[str, Any]] = []
     dict_records: List[_DictFnRecord] = []
 
-    for fp, rel in _iter_python_source_files(root_res, cfg):
+    for fp, rel in iter_antipattern_python_files(root_res, cfg):
         try:
             src = fp.read_text(encoding="utf-8-sig", errors="replace")
             tree = ast.parse(src, filename=rel)
@@ -1881,11 +1881,24 @@ def check_antipattern_ratchet(
 
 
 def add_antipattern_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Register CLI flags for Layer-3 structural anti-pattern auditing and monotonic ratcheting (#128)."""
+    """Register CLI flags for Layer-3 structural anti-pattern auditing, hotspots, and monotonic ratcheting (#128, #129)."""
     parser.add_argument(
         "--audit-antipatterns",
         action="store_true",
         help="Run Layer-3 structural anti-pattern detectors across Python sources (enforces monotonic ratchet if manifest exists or --antipattern-ratchet is set) (#128)",
+    )
+    parser.add_argument(
+        "--antipattern-hotspots",
+        action="store_true",
+        help="Emit ROI-ranked Layer-3 anti-pattern hotspot summaries enriched with Tier-A/Tier-B pattern catalog cards for cold-context looking-for-trouble triage (#129)",
+    )
+    parser.add_argument(
+        "--top",
+        dest="antipattern_top",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --antipattern-hotspots or --audit-antipatterns, cap emitted ranked hotspots to the top N highest-ROI items (#129)",
     )
     parser.add_argument(
         "--write-antipattern-ratchet",
@@ -1909,16 +1922,49 @@ def add_antipattern_cli_args(parser: argparse.ArgumentParser) -> None:
 def has_antipattern_cli_action(args: argparse.Namespace) -> bool:
     return bool(
         getattr(args, "audit_antipatterns", False)
+        or getattr(args, "antipattern_hotspots", False)
         or getattr(args, "write_antipattern_ratchet", False)
         or getattr(args, "check_antipattern_ratchet", False)
     )
 
 
-def validate_antipattern_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if getattr(args, "antipattern_ratchet", None) is not None and not has_antipattern_cli_action(args):
+def validate_antipattern_cli_args(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    *,
+    has_other_actions: bool = False,
+) -> None:
+    has_ratchet_action = bool(
+        getattr(args, "audit_antipatterns", False)
+        or getattr(args, "write_antipattern_ratchet", False)
+        or getattr(args, "check_antipattern_ratchet", False)
+    )
+    has_hotspot_capable = bool(
+        getattr(args, "antipattern_hotspots", False) or getattr(args, "audit_antipatterns", False)
+    )
+    if getattr(args, "antipattern_ratchet", None) is not None and not has_ratchet_action:
         parser.error(
             "--antipattern-ratchet requires --audit-antipatterns, --write-antipattern-ratchet, or --check-antipattern-ratchet"
         )
+    top_val = getattr(args, "antipattern_top", None)
+    if top_val is not None:
+        if not has_hotspot_capable:
+            parser.error("--top requires --antipattern-hotspots or --audit-antipatterns")
+        if top_val < 1:
+            parser.error("--top must be a positive integer >= 1")
+    fmt_val = getattr(args, "assurance_format", None)
+    has_brief = bool(getattr(args, "export_assurance_brief", False))
+    if fmt_val is not None:
+        if not (has_brief or has_hotspot_capable):
+            parser.error("--format requires --export-assurance-brief, --antipattern-hotspots, or --audit-antipatterns")
+        if fmt_val == "markdown" and has_brief:
+            parser.error("--export-assurance-brief supports --format md or --format json (not 'markdown')")
+        if fmt_val in ("md", "markdown") and getattr(args, "json", False) and has_hotspot_capable:
+            parser.error("--format markdown/md cannot be combined with --json")
+        if fmt_val == "json" and has_hotspot_capable and (has_other_actions or has_brief) and not getattr(args, "json", False):
+            parser.error(
+                "--format json cannot be combined with other CLI actions without --json"
+            )
 
 
 def run_antipattern_cli(
@@ -1929,35 +1975,65 @@ def run_antipattern_cli(
     eff_spec_dir: Optional[str],
     json_payload: Dict[str, Any],
 ) -> Tuple[int, List[str]]:
-    """Execute `--audit-antipatterns` / `--write-antipattern-ratchet` / `--check-antipattern-ratchet` (#128)."""
+    """Execute `--audit-antipatterns`, `--antipattern-hotspots`, and ratchet CLI flags (#128, #129)."""
     if not has_antipattern_cli_action(args):
         return 0, []
 
-    if args.write_antipattern_ratchet and args.check_antipattern_ratchet:
+    from sdid._spec_antipattern_hotspots import (
+        build_antipattern_hotspots_report,
+        render_antipattern_hotspots_markdown,
+    )
+
+    do_audit = bool(
+        args.audit_antipatterns or args.write_antipattern_ratchet or args.check_antipattern_ratchet
+    )
+    fmt_arg = getattr(args, "assurance_format", None)
+    top_arg = getattr(args, "antipattern_top", None)
+    do_hotspots = bool(
+        getattr(args, "antipattern_hotspots", False)
+        or (args.audit_antipatterns and (fmt_arg is not None or top_arg is not None))
+    )
+
+    if do_audit and args.write_antipattern_ratchet and args.check_antipattern_ratchet:
         err_msg = "[AntipatternRatchetInvalid] --write-antipattern-ratchet and --check-antipattern-ratchet are mutually exclusive"
         if args.json:
             json_payload["antipatterns"] = {"ok": False, "errors": [err_msg]}
+            if do_hotspots:
+                json_payload["antipattern_hotspots"] = {"ok": False, "errors": [err_msg]}
+        elif do_hotspots and fmt_arg == "json":
+            print(json.dumps({"ok": False, "errors": [err_msg]}, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print(f"SPEC VIOLATION: {err_msg}")
         return 1, [err_msg]
 
     root_res = Path(root).resolve()
-    try:
-        ratchet_path = resolve_antipattern_ratchet_path(root_res, override=args.antipattern_ratchet)
-    except SpecGuardError as exc:
-        err_msg = f"[AntipatternRatchetInvalid] {exc}"
-        if args.json:
-            json_payload["antipatterns"] = {"ok": False, "errors": [err_msg]}
-        else:
-            print(f"SPEC VIOLATION: {err_msg}")
-        return 1, [err_msg]
+    ratchet_path: Optional[Path] = None
+    if do_audit:
+        try:
+            ratchet_path = resolve_antipattern_ratchet_path(root_res, override=args.antipattern_ratchet)
+        except SpecGuardError as exc:
+            err_msg = f"[AntipatternRatchetInvalid] {exc}"
+            if args.json:
+                json_payload["antipatterns"] = {"ok": False, "errors": [err_msg]}
+                if do_hotspots:
+                    json_payload["antipattern_hotspots"] = {"ok": False, "errors": [err_msg]}
+            elif do_hotspots and fmt_arg == "json":
+                print(json.dumps({"ok": False, "errors": [err_msg]}, indent=2, ensure_ascii=False, allow_nan=False))
+            else:
+                print(f"SPEC VIOLATION: {err_msg}")
+            return 1, [err_msg]
 
     try:
         report = build_antipattern_report(root_res, cfg, spec_dir=eff_spec_dir)
     except SpecGuardError as exc:
         err_msg = f"[AntipatternSpecInvalid] {exc}"
         if args.json:
-            json_payload["antipatterns"] = {"ok": False, "errors": [err_msg]}
+            if do_audit:
+                json_payload["antipatterns"] = {"ok": False, "errors": [err_msg]}
+            if do_hotspots:
+                json_payload["antipattern_hotspots"] = {"ok": False, "errors": [err_msg]}
+        elif do_hotspots and fmt_arg == "json":
+            print(json.dumps({"ok": False, "errors": [err_msg]}, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print(f"SPEC VIOLATION: {err_msg}")
         return 1, [err_msg]
@@ -1965,50 +2041,88 @@ def run_antipattern_cli(
     errors: List[str] = list(report.get("parse_errors") or ())
     notices: List[str] = []
     ratchet_checked = False
-    ratchet_rel = ratchet_path.relative_to(root_res).as_posix()
+    ratchet_rel = ratchet_path.relative_to(root_res).as_posix() if ratchet_path is not None else ""
 
-    if args.write_antipattern_ratchet:
-        if not errors:
-            try:
-                write_antipattern_ratchet_manifest(ratchet_path, report["ratchet_snapshot"])
-            except (SpecGuardError, OSError) as exc:
-                errors.append(f"[AntipatternRatchetInvalid] {exc}")
-            else:
-                notices.append(f"Wrote anti-pattern ratchet manifest: {ratchet_rel}")
-    else:
-        should_check = bool(
-            args.check_antipattern_ratchet
-            or args.antipattern_ratchet is not None
-            or ratchet_path.exists()
-        )
-        if should_check:
-            ratchet_checked = True
-            r_errs, r_notices = check_antipattern_ratchet(ratchet_path, report)
-            errors.extend(r_errs)
-            notices.extend(r_notices)
-        elif report["total_findings"] > 0:
-            notices.append(
-                f"No ratchet manifest at {ratchet_rel}; run `sdid spec --audit-antipatterns "
-                "--write-antipattern-ratchet` to lock baseline."
+    if do_audit and ratchet_path is not None:
+        if args.write_antipattern_ratchet:
+            if not errors:
+                try:
+                    write_antipattern_ratchet_manifest(ratchet_path, report["ratchet_snapshot"])
+                except (SpecGuardError, OSError) as exc:
+                    errors.append(f"[AntipatternRatchetInvalid] {exc}")
+                else:
+                    notices.append(f"Wrote anti-pattern ratchet manifest: {ratchet_rel}")
+        else:
+            should_check = bool(
+                args.check_antipattern_ratchet
+                or args.antipattern_ratchet is not None
+                or ratchet_path.exists()
             )
+            if should_check:
+                ratchet_checked = True
+                r_errs, r_notices = check_antipattern_ratchet(ratchet_path, report)
+                errors.extend(r_errs)
+                notices.extend(r_notices)
+            elif report["total_findings"] > 0:
+                notices.append(
+                    f"No ratchet manifest at {ratchet_rel}; run `sdid spec --audit-antipatterns "
+                    "--write-antipattern-ratchet` to lock baseline."
+                )
+
+    hotspot_report: Optional[Dict[str, Any]] = None
+    if do_hotspots:
+        try:
+            hotspot_report = build_antipattern_hotspots_report(
+                root_res,
+                cfg,
+                spec_dir=eff_spec_dir,
+                top=top_arg,
+                base_report=report,
+            )
+        except (SpecGuardError, ValueError) as exc:
+            err_msg = f"[AntipatternHotspot] {exc}"
+            errors.append(err_msg)
+            hotspot_report = {"ok": False, "errors": list(errors), "hotspots": []}
+        else:
+            for h_err in hotspot_report.get("catalog_errors") or ():
+                if h_err not in errors:
+                    errors.append(h_err)
 
     exit_code = 1 if errors else 0
     if args.json:
-        json_payload["antipatterns"] = {
-            "ok": exit_code == 0,
-            **report,
-            "ratchet_path": ratchet_rel,
-            "ratchet_checked": ratchet_checked,
-            "errors": errors,
-            "notices": notices,
-        }
+        if do_audit:
+            json_payload["antipatterns"] = {
+                "ok": exit_code == 0,
+                **report,
+                "ratchet_path": ratchet_rel,
+                "ratchet_checked": ratchet_checked,
+                "errors": errors,
+                "notices": notices,
+            }
+        if do_hotspots and hotspot_report is not None:
+            json_payload["antipattern_hotspots"] = {
+                **hotspot_report,
+                "ok": exit_code == 0,
+                "errors": errors,
+            }
+    elif do_hotspots and hotspot_report is not None:
+        if fmt_arg == "json":
+            emitted = {**hotspot_report, "ok": exit_code == 0, "errors": errors}
+            if do_audit:
+                emitted["ratchet_path"] = ratchet_rel
+                emitted["ratchet_checked"] = ratchet_checked
+                emitted["notices"] = notices
+            print(json.dumps(emitted, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            md_payload = {**hotspot_report, "errors": errors}
+            print(render_antipattern_hotspots_markdown(md_payload).rstrip())
+            for note in notices:
+                print(f"NOTE: {note}")
     else:
         counts_s = ", ".join(
             f"{k}={v}" for k, v in sorted((report.get("counts_by_smell") or {}).items())
         ) or "none"
-        print(
-            f"Layer-3 Anti-Pattern Audit: total={report['total_findings']} ({counts_s})"
-        )
+        print(f"Layer-3 Anti-Pattern Audit: total={report['total_findings']} ({counts_s})")
         for item in report["findings"]:
             print(f"  - {item['message']}")
         for note in notices:
