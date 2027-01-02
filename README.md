@@ -10,6 +10,7 @@ Pure Python (`>= 3.12`) standard-library toolkit (`dependencies = []`, `0s` star
   - **Governed Evaluation Contracts (`spec/evals/EVAL-*.md`):** Declares `eval_suite`, `eval_kind`, `grounding`, disjoint `valid_for`/`invalid_for` domain scopes, `measures_metrics`, `watch_paths` (`env_world_sha256` drift binding), `hard_case_slices`, and evaluator `anti_specs` (*how not to measure*).
   - **4-Mode Decision Resolution & Goal-Gap Tracking:** `human_choice` | `needs_data` | `metric_then_human` | `auto_by_metric` with structured `project_goals`, `objective`, `best_so_far`, and `regime_graduation` (failing closed on weak release grounding or below-goal auto-acceptance).
   - **Mechanical Cascade, Maturity & Research → Engineering Graduation Gates:** `sdid spec --stale-decisions [--node <id>]`, `sdid spec --design-maturity [--node <id>] [--fail-on-unverified-assumptions]` (covering `assumption:`, `estimate:`, and `datasheet:` evidence), `[SpecProbeImportLeak]` (`strict_src_dirs` → `probe_dirs` AST import guard), `[SpecResearchGraduation]` (`research` → `engineering` node transition gate via `--check --base-ref`), and `[SpecDistillationGoalGap]` (probe-to-production goal-gap gate).
+- **Clean-Room Polyglot Design Patterns Collection (`sdid spec --context-for`, `--check-pattern-provenance`):** Ships 28 built-in 100%-original (`Apache-2.0`, `original-clean-room`) Two-Tier Pattern Cards (Tier A Intent Card + Tier B 5-language Realization Map for Python, Rust, TypeScript, C++, and GDScript) surfaced deterministically before edits—including both in-process monotonic `circuit-breaker` (`enum.StrEnum`) and companion `persistent-ingest-circuit-breaker` (atomic per-source breaker state persisted alongside ingestion watermarks, post-parse success gating, single-probe `HALF_OPEN` recovery, and fail-closed auth separation for scheduled multi-source ingest/connector/harvester/sync pipelines).
 - **Append-Only Experiment Ledger & Split-Leakage Guard (`sdid ledger`, `sdid split-audit`):** Hash-chained JSONL ledger, golden checkpoint vault verification, `env_provenance`, P/R/F1 consistency, and train/val/test group disjointness verification.
 - **Seamless `rule0` Interoperability:** Zero hard dependency on `rule0`; automatically registers `[project.entry-points."rule0.plugins"]` (`sdid = "sdid.rule0_plugin:create_plugin"`) when both packages are installed, and supports zero-install Git submodule loading via `rule0.plugin_modules: [".sdid/sdid/rule0_plugin.py"]`.
 
@@ -34,8 +35,8 @@ pip install rule0-sdid
 # Or install paired with rule0 (starting in rule0 v1.0.1)
 pip install "rule0[sdid]"
 
-# Validate specs and compile deterministic indexes
-sdid spec --repo-root . --check --check-index-fresh
+# Validate specs, verify clean-room pattern provenance, and compile deterministic indexes
+sdid spec --repo-root . --check --check-index-fresh --check-pattern-provenance
 
 # Inspect Design Development staleness, epistemic maturity & design-redo scorecard
 sdid spec --repo-root . --stale-decisions

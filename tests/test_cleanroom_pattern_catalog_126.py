@@ -104,6 +104,7 @@ class TestCleanRoomPatternCatalogAndProvenance(unittest.TestCase):
         }
         required_resilience_cards = {
             "circuit-breaker",
+            "persistent-ingest-circuit-breaker",
             "bulkhead",
             "transactional-outbox",
             "retry-backoff",
@@ -122,7 +123,7 @@ class TestCleanRoomPatternCatalogAndProvenance(unittest.TestCase):
         expected_new = required_gof_cards | required_resilience_cards | required_safety_cards
         self.assertTrue(expected_new.issubset(set(EXTENDED_BUILTIN_PATTERN_CATALOG.keys())))
         self.assertTrue(expected_new.issubset(set(BUILTIN_PATTERN_CATALOG.keys())))
-        self.assertGreaterEqual(len(BUILTIN_PATTERN_CATALOG), 27)
+        self.assertGreaterEqual(len(BUILTIN_PATTERN_CATALOG), 28)
 
         # Deep-copy helper isolation
         ext_copy = build_extended_builtin_pattern_catalog()
@@ -617,6 +618,178 @@ class TestCleanRoomPatternCatalogAndProvenance(unittest.TestCase):
             loaded = load_pattern_catalog(root / "spec", root, "spec", errs)
             self.assertEqual(errs, [])
             self.assertNotIn("provenance", loaded["strategy"])
+
+    def test_persistent_ingest_circuit_breaker_schema_strenum_and_context_triggers_136(self) -> None:
+        # 1. Verify both circuit-breaker and persistent-ingest-circuit-breaker use enum.StrEnum in Python
+        for pid in ("circuit-breaker", "persistent-ingest-circuit-breaker"):
+            self.assertIn(pid, BUILTIN_PATTERN_CATALOG)
+            card = BUILTIN_PATTERN_CATALOG[pid]
+            validated = validate_pattern_card(card, source=f"builtin:{pid}", allow_source_meta=True)
+            self.assertEqual(validated["category"], "resilience")
+            self.assertEqual(validated["provenance"]["license"], "Apache-2.0")
+            self.assertEqual(validated["provenance"]["authorship"], CLEAN_ROOM_AUTHORSHIP_CANONICAL)
+            self.assertEqual(
+                validate_pattern_provenance(validated, source=f"builtin:{pid}", require_clean_room=True),
+                [],
+            )
+            self.assertEqual(set(validated["realizations"].keys()), VALID_PATTERN_LANGUAGES)
+            self.assertIn("enum.StrEnum", validated["python_idiom"])
+            py_real = validated["realizations"]["python"]
+            self.assertIn("enum.StrEnum", py_real["guidance"])
+            self.assertIn("enum.StrEnum", py_real["stdlib_primitives"])
+            self.assertNotIn("enum.Enum", py_real["stdlib_primitives"])
+
+        picb = BUILTIN_PATTERN_CATALOG["persistent-ingest-circuit-breaker"]
+        self.assertEqual(
+            set(picb["structural_smells"]),
+            {
+                "ephemeral-breaker-in-scheduled-job",
+                "premature-header-only-breaker-success",
+                "cursor-advance-on-tripped-breaker",
+                "shared-cross-source-breaker",
+                "auth-expiry-swallowed-by-breaker",
+            },
+        )
+        self.assertIn("persistent-ingest-circuit-breaker", BUILTIN_PATTERN_CATALOG["circuit-breaker"]["when_not_to_use"])
+        self.assertIn("circuit-breaker", picb["when_not_to_use"])
+
+        # 2. Positive --context-for triggers across ingestion, connector, harvester, watermark-store, sync, and AST/Rust signals
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _scaffold_spec_repo(root)
+
+            # Path-glob targets across Python + Rust + TypeScript + C++ + GDScript
+            glob_targets = [
+                ("src/ingest/pipeline.py", "python"),
+                ("src/connectors/upstream_feed.py", "python"),
+                ("src/harvester_job.py", "python"),
+                ("src/watermark_store.py", "python"),
+                ("src/incremental_sync.py", "python"),
+                ("src/sync_worker.py", "python"),
+                ("rust_core/connectors/rss.rs", "rust"),
+                ("web/watermark_store.ts", "typescript"),
+                ("cpp_core/ingest_runner.cpp", "cpp"),
+                ("scenes/feed_ingest.gd", "gdscript"),
+            ]
+            for rel_path, expected_lang in glob_targets:
+                _write(root / rel_path, "// stub\n" if not rel_path.endswith(".py") else "x = 1\n")
+                ctx = query_spec_context(root, [rel_path])
+                self.assertTrue(ctx["ok"], (rel_path, ctx))
+                pats = {p["id"]: p for p in ctx["design_patterns"]}
+                self.assertIn("persistent-ingest-circuit-breaker", pats, (rel_path, pats.keys()))
+                card_out = pats["persistent-ingest-circuit-breaker"]
+                self.assertEqual(list(card_out["realizations"].keys()), [expected_lang], rel_path)
+                self.assertIn(f"path_glob:{rel_path}", card_out["triggered_by"])
+
+            # Python AST trigger on generic filename (no path-glob match) combining breaker + atomic persistence
+            _write(
+                root / "src/feed_job.py",
+                "from enum import StrEnum\n"
+                "import os\n"
+                "class State(StrEnum):\n"
+                "    CLOSED = 'closed'\n"
+                "    OPEN = 'open'\n"
+                "    HALF_OPEN = 'half_open'\n"
+                "def save_state(tmp_path: str, dst_path: str) -> None:\n"
+                "    os.replace(tmp_path, dst_path)\n",
+            )
+            ctx_py_ast = query_spec_context(root, ["src/feed_job.py"])
+            self.assertTrue(ctx_py_ast["ok"], ctx_py_ast)
+            py_ast_pats = {p["id"]: p for p in ctx_py_ast["design_patterns"]}
+            self.assertIn("persistent-ingest-circuit-breaker", py_ast_pats)
+            self.assertIn(
+                "python_persistent_ingest_breaker:src/feed_job.py",
+                py_ast_pats["persistent-ingest-circuit-breaker"]["triggered_by"],
+            )
+
+            # Rust token trigger on generic filename combining HalfOpen + atomic rename/watermark
+            _write(
+                root / "rust_core/feed_job.rs",
+                "pub enum State { Closed, Open, HalfOpen }\n"
+                "pub fn persist(tmp: &str, dst: &str) { let _ = std::fs::rename(tmp, dst); }\n",
+            )
+            ctx_rs_tok = query_spec_context(root, ["rust_core/feed_job.rs"])
+            self.assertTrue(ctx_rs_tok["ok"], ctx_rs_tok)
+            rs_tok_pats = {p["id"]: p for p in ctx_rs_tok["design_patterns"]}
+            self.assertIn("persistent-ingest-circuit-breaker", rs_tok_pats)
+            self.assertIn(
+                "rust_persistent_ingest_breaker:rust_core/feed_job.rs",
+                rs_tok_pats["persistent-ingest-circuit-breaker"]["triggered_by"],
+            )
+
+            # Markdown rendering surfaces Python enum.StrEnum realization cleanly
+            md = render_context_markdown(ctx_py_ast)
+            self.assertIn("persistent-ingest-circuit-breaker", md)
+            self.assertIn("enum.StrEnum", md)
+
+    def test_negative_persistent_ingest_circuit_breaker_avoids_noisy_false_positives_136(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _scaffold_spec_repo(root)
+
+            # Unrelated pure math, async/sync utilities, metrics, and in-process RPC circuit breakers
+            # MUST NOT trigger persistent-ingest-circuit-breaker.
+            _write(root / "src/math_utils.py", "def add(a: int, b: int) -> int:\n    return a + b\n")
+            _write(root / "src/async_helper.py", "async def ping() -> bool:\n    return True\n")
+            _write(root / "src/sync_utils.py", "def normalize(items: list[str]) -> list[str]:\n    return sorted(items)\n")
+            _write(
+                root / "src/metrics_db.py",
+                "import sqlite3\n"
+                "def record_success(conn: sqlite3.Connection) -> None:\n"
+                "    conn.execute('SELECT 1')\n",
+            )
+            _write(
+                root / "src/rpc_circuit_breaker.py",
+                "from enum import StrEnum\n"
+                "import threading\n"
+                "import time\n"
+                "class BreakerState(StrEnum):\n"
+                "    CLOSED = 'closed'\n"
+                "    OPEN = 'open'\n"
+                "    HALF_OPEN = 'half_open'\n"
+                "def record_success() -> float:\n"
+                "    return time.monotonic()\n"
+                "def record_failure() -> threading.Lock:\n"
+                "    return threading.Lock()\n",
+            )
+            _write(
+                root / "rust_core/rpc_breaker.rs",
+                "use std::time::Instant;\n"
+                "pub enum BreakerState { Closed, Open { until: Instant }, HalfOpen { probes: u32 } }\n"
+                "pub fn record_success() {}\n"
+                "pub fn record_failure() {}\n",
+            )
+            _write(
+                root / "rust_core/math_utils.rs",
+                "// HalfOpen and std::fs::rename inside comments MUST NOT trigger\n"
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            )
+
+            non_trigger_paths = [
+                "src/math_utils.py",
+                "src/async_helper.py",
+                "src/sync_utils.py",
+                "src/metrics_db.py",
+                "src/rpc_circuit_breaker.py",
+                "rust_core/rpc_breaker.rs",
+                "rust_core/math_utils.rs",
+            ]
+            for rel_path in non_trigger_paths:
+                ctx = query_spec_context(root, [rel_path])
+                self.assertTrue(ctx["ok"], (rel_path, ctx))
+                pats = ctx.get("design_patterns") or ()
+                pat_ids = {p["id"] for p in pats}
+                self.assertNotIn(
+                    "persistent-ingest-circuit-breaker",
+                    pat_ids,
+                    f"False positive persistent-ingest-circuit-breaker on {rel_path}: {pats}",
+                )
+
+            # Confirm in-process RPC breakers still trigger `circuit-breaker` cleanly
+            rpc_py = query_spec_context(root, ["src/rpc_circuit_breaker.py"])
+            self.assertIn("circuit-breaker", {p["id"] for p in (rpc_py.get("design_patterns") or ())})
+            rpc_rs = query_spec_context(root, ["rust_core/rpc_breaker.rs"])
+            self.assertIn("circuit-breaker", {p["id"] for p in (rpc_rs.get("design_patterns") or ())})
 
 
 if __name__ == "__main__":
